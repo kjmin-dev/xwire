@@ -811,3 +811,208 @@ fn disposal_invalidates_watched_and_unwatched_derivations() {
     assert!(s.dispose(atom));
     assert_eq!(s.get(c), None);
 }
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_recovers_from_compute_and_eq_panics() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::SyncScope;
+
+    #[derive(Clone, Debug)]
+    struct FlakyEq {
+        val: i64,
+        fail: Arc<AtomicBool>,
+    }
+    impl PartialEq for FlakyEq {
+        fn eq(&self, other: &Self) -> bool {
+            assert!(!self.fail.load(Ordering::SeqCst), "sync eq boom");
+            self.val == other.val
+        }
+    }
+
+    // 1. Multi-hop chain a -> b -> c -> subscriber: compute panic marks F_DIRTY | F_ERROR
+    //    so downstream subscriber recovers and receives the next valid update.
+    let scope = SyncScope::new();
+    let a = scope.atom(1i64);
+    let b = scope.computed(move |cx| {
+        let v = cx.get(a);
+        assert!(v != 0, "sync compute boom");
+        v * 2
+    });
+    let c = scope.computed(move |cx| cx.get(b) + 1);
+    assert_eq!(scope.get(c), 3);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _sub = scope.subscribe(c, move |v| sink.lock().unwrap().push(*v));
+
+    let err = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        scope.set(a, 0);
+    }));
+    assert!(err.is_err());
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Subsequent valid write must propagate through b -> c -> subscriber.
+    scope.set(a, 5);
+    assert_eq!(scope.get(c), 11);
+    assert_eq!(&*seen.lock().unwrap(), &[11]);
+
+    // 2. Custom PartialEq panic during SyncComputed update_computed and SyncAtom set.
+    let fail_atom_eq = Arc::new(AtomicBool::new(false));
+    let atom_flaky = scope.atom(FlakyEq {
+        val: 1,
+        fail: Arc::clone(&fail_atom_eq),
+    });
+    fail_atom_eq.store(true, Ordering::SeqCst);
+    let atom_err = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        scope.set(
+            atom_flaky,
+            FlakyEq {
+                val: 2,
+                fail: Arc::clone(&fail_atom_eq),
+            },
+        );
+    }));
+    assert!(atom_err.is_err());
+    assert_eq!(scope.get(atom_flaky).val, 1);
+    fail_atom_eq.store(false, Ordering::SeqCst);
+    scope.set(
+        atom_flaky,
+        FlakyEq {
+            val: 2,
+            fail: Arc::clone(&fail_atom_eq),
+        },
+    );
+    assert_eq!(scope.get(atom_flaky).val, 2);
+
+    let fail_comp_eq = Arc::new(AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_comp_eq);
+    let src = scope.atom(10i64);
+    let comp = scope.computed(move |cx| FlakyEq {
+        val: cx.get(src) * 3,
+        fail: Arc::clone(&fail_flag),
+    });
+    assert_eq!(scope.get(comp).val, 30);
+
+    let comp_seen = Arc::new(Mutex::new(Vec::new()));
+    let comp_sink = Arc::clone(&comp_seen);
+    let _comp_sub = scope.subscribe(comp, move |v| comp_sink.lock().unwrap().push(v.val));
+
+    fail_comp_eq.store(true, Ordering::SeqCst);
+    let comp_err = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        scope.set(src, 20);
+    }));
+    assert!(comp_err.is_err());
+    assert!(comp_seen.lock().unwrap().is_empty());
+
+    fail_comp_eq.store(false, Ordering::SeqCst);
+    scope.set(src, 30);
+    assert_eq!(scope.get(comp).val, 90);
+    assert_eq!(&*comp_seen.lock().unwrap(), &[90]);
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_rolls_back_failed_watch_activation() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+
+    use crate::{SyncComputed, SyncScope};
+
+    // 1. Subscribing to a cyclic or panicking SyncComputed rolls back without leaking nodes/links.
+    {
+        let scope = SyncScope::new();
+        let holder: Arc<Mutex<Option<SyncComputed<i64>>>> = Arc::new(Mutex::new(None));
+        let holder_c = Arc::clone(&holder);
+        let cyclic = scope.computed(move |cx| {
+            let self_handle = holder_c.lock().unwrap().expect("handle set");
+            cx.get(self_handle)
+        });
+        *holder.lock().unwrap() = Some(cyclic);
+        let base_nodes_cyclic = scope.live_node_count();
+        let cyc_res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            let _sub = scope.subscribe(cyclic, |_| {});
+        }));
+        assert!(cyc_res.is_err());
+        assert_eq!(scope.live_node_count(), base_nodes_cyclic);
+        assert_eq!(scope.sub_link_count(cyclic.id()), 0);
+
+        // Foreign handle returns noop without allocating an effect node.
+        let other = SyncScope::new();
+        let foreign = other.atom(42i64);
+        let _foreign_sub = scope.subscribe(foreign, |_| {});
+        assert_eq!(scope.live_node_count(), base_nodes_cyclic);
+
+        let boom_a = scope.atom(0i64);
+        let boom_c = scope.computed(move |cx| {
+            let v = cx.get(boom_a);
+            assert!(v != 0, "activation boom");
+            v * 2
+        });
+        let base_nodes = scope.live_node_count();
+        let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            let _sub = scope.subscribe(boom_c, |_| {});
+        }));
+        assert!(res.is_err());
+        assert_eq!(scope.live_node_count(), base_nodes);
+        assert_eq!(scope.sub_link_count(boom_a.id()), 0);
+        assert_eq!(scope.sub_link_count(boom_c.id()), 0);
+    }
+
+    // 2. Concurrent post-link pull panic during subscribe rolls back the effect and
+    //    demotes the unwatched computed cleanly with zero leaked nodes/links.
+    {
+        let scope = SyncScope::new();
+        let a = scope.atom(1i64);
+        let c = scope.computed(move |cx| {
+            let v = cx.get(a);
+            assert!(v != 0, "post-link pull boom");
+            v * 10
+        });
+        assert_eq!(scope.get(c), 10);
+        let base_nodes = scope.live_node_count();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let sc_w = scope.clone();
+        let bar = Arc::new(Barrier::new(2));
+        let bar_w = Arc::clone(&bar);
+
+        let writer = thread::spawn(move || {
+            bar_w.wait();
+            let mut flip = 0i64;
+            while !done_w.load(Ordering::Relaxed) {
+                drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
+                    || {
+                        sc_w.set(a, flip);
+                    },
+                )));
+                flip = 1 - flip;
+                thread::yield_now();
+            }
+        });
+
+        bar.wait();
+        for _ in 0..80 {
+            drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
+                || {
+                    let sub = scope.subscribe(c, |_| {});
+                    drop(sub);
+                },
+            )));
+        }
+        done.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        assert_eq!(scope.live_node_count(), base_nodes);
+        assert_eq!(scope.sub_link_count(a.id()), 0);
+        assert_eq!(scope.sub_link_count(c.id()), 0);
+
+        // Recovery works cleanly after all failed activations
+        scope.set(a, 7);
+        assert_eq!(scope.get(c), 70);
+    }
+}

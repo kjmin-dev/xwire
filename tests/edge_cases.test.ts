@@ -7,13 +7,19 @@ import {
   type Atom,
   type WritableSignal,
 } from '../src/index.ts';
-import type { AtomNode, Link, ScopeImpl } from '../src/core/internal.ts';
+import {
+  scheduleFlushHook,
+  type AtomNode,
+  type Link,
+  type ScopeImpl,
+} from '../src/core/internal.ts';
 import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
 import { StmConflictError, createDraft, createOptimisticLayer } from '../src/transactions/index.ts';
 import { createAtomMap, focus, type DeepPath, type DeepValue } from '../src/optics/index.ts';
 import { createObjectStore } from '../src/object/index.ts';
 import { createDeepStore } from '../src/compat/index.ts';
 import { createCollection } from '../src/collections/index.ts';
+import { attachInspector } from '../src/protocol/index.ts';
 
 function subLinkCount(node: unknown): number {
   let n = 0;
@@ -695,9 +701,138 @@ function testScopedStoreInteropDraftAndHydratable(): void {
   assert.throws(() => hydratable({} as unknown as WritableSignal<number>, 'bad'), TypeError);
 }
 
+function testThrowingErrorReporterIsolation(): void {
+  // 1. Throwing onError reporter during effect flush must still drain sibling effects
+  //    and rethrow the original effect error.
+  {
+    const scope = createScope();
+    const a = scope.atom(1);
+    const seen: number[] = [];
+    const reported: string[] = [];
+
+    const stopInspector = attachInspector(scope, {
+      onError(err, source) {
+        reported.push(`${source}:${err instanceof Error ? err.message : String(err)}`);
+        throw new Error('reporter-boom');
+      },
+    });
+
+    const stop1 = scope.subscribe(a, (v) => {
+      if (v === 2) throw new Error('effect-boom');
+    });
+    const stop2 = scope.subscribe(a, (v) => {
+      seen.push(v);
+    });
+
+    assert.throws(() => a.set(2), /effect-boom/);
+    assert.deepStrictEqual(seen, [2]);
+    assert.deepStrictEqual(reported, ['effect:effect-boom']);
+
+    // Scope remains healthy for subsequent writes
+    a.set(3);
+    assert.deepStrictEqual(seen, [2, 3]);
+
+    stop1();
+    stop2();
+    stopInspector();
+  }
+
+  // 2. Throwing onError reporter during computed evaluation & custom comparator failure
+  //    (both standalone read and inside flushScope with sibling effects).
+  {
+    const scope = createScope();
+    const a = scope.atom(1);
+    let failEq = false;
+    const derived = scope.computed(
+      () => {
+        const v = a.get();
+        if (v === 0) throw new Error('compute-boom');
+        return v * 10;
+      },
+      {
+        equals(prev, next) {
+          if (failEq) throw new Error('eq-boom');
+          return Object.is(prev, next);
+        },
+      },
+    );
+    assert.strictEqual(derived.get(), 10);
+
+    const siblingSeen: number[] = [];
+    const derivedSeen: number[] = [];
+    const reported: string[] = [];
+    const stopInspector = attachInspector(scope, {
+      onError(err, source) {
+        reported.push(`${source}:${err instanceof Error ? err.message : String(err)}`);
+        throw new Error('reporter-boom');
+      },
+    });
+
+    const stopD = scope.subscribe(derived, (v) => derivedSeen.push(v));
+    const stopS = scope.subscribe(a, (v) => siblingSeen.push(v));
+
+    // Compute throws during flush while reporter also throws
+    assert.throws(() => a.set(0), /compute-boom/);
+    assert.deepStrictEqual(siblingSeen, [0]);
+    assert.deepStrictEqual(reported, ['compute:compute-boom']);
+
+    // Recovers cleanly when upstream returns to valid input
+    a.set(2);
+    assert.deepStrictEqual(derivedSeen, [20]);
+    assert.deepStrictEqual(siblingSeen, [0, 2]);
+
+    // Comparator throws during flush while reporter also throws
+    failEq = true;
+    assert.throws(() => a.set(3), /eq-boom/);
+    assert.deepStrictEqual(siblingSeen, [0, 2, 3]);
+    assert.deepStrictEqual(reported, ['compute:compute-boom', 'compute:eq-boom']);
+
+    // Recovers cleanly once comparator stops throwing
+    failEq = false;
+    assert.strictEqual(derived.get(), 30);
+    a.set(4);
+    assert.deepStrictEqual(derivedSeen, [20, 40]);
+
+    stopD();
+    stopS();
+    stopInspector();
+  }
+
+  // 3. Throwing onError reporter during flushHook failure must still drain queued effects.
+  {
+    const scope = createScope();
+    const a = scope.atom(1);
+    const seen: number[] = [];
+    const reported: string[] = [];
+    const stopInspector = attachInspector(scope, {
+      onError(err, source) {
+        reported.push(`${source}:${err instanceof Error ? err.message : String(err)}`);
+        throw new Error('reporter-boom');
+      },
+    });
+    const stopSub = scope.subscribe(a, (v) => seen.push(v));
+
+    assert.throws(() => {
+      scope.batch(() => {
+        scheduleFlushHook(scope as ScopeImpl, () => {
+          throw new Error('hook-boom');
+        });
+        a.set(2);
+      });
+    }, /hook-boom/);
+
+    assert.deepStrictEqual(seen, [2]);
+    assert.deepStrictEqual(reported, ['flushHook:hook-boom']);
+
+    stopSub();
+    stopInspector();
+  }
+}
+
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
   testObjectAndCompatEdgeCases();
   testScopedStoreInteropDraftAndHydratable();
+  testThrowingErrorReporterIsolation();
 }
