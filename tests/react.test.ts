@@ -11,6 +11,7 @@ import { createDeepStore } from '@xwire/core/compat';
 import {
   ScopeProvider,
   SelectorStabilizer,
+  useAtom,
   useAtomValue,
   useDeferredAtomValue,
   useDeferredSignal,
@@ -487,6 +488,41 @@ async function testClientHooksWithDom(): Promise<void> {
     });
     assert.strictEqual(subLinkCount(clientTitle), 0);
     assert.strictEqual(subLinkCount(clientClicks), 0);
+
+    // useAtom returns [value, setValue] tuple and triggers clean re-renders
+    const atomScope = createScope();
+    const counter = atomScope.atom(10);
+    function AtomEditor(): ReactElement {
+      const [val, setVal] = useAtom(counter);
+      return createElement(
+        'button',
+        {
+          id: 'atom-editor',
+          onClick: () => {
+            setVal((n) => n + 5);
+          },
+        },
+        String(val),
+      );
+    }
+    const atomDiv = document.createElement('div');
+    document.body.appendChild(atomDiv);
+    const atomRoot = createRoot(atomDiv);
+    await act(async () => {
+      atomRoot.render(
+        createElement(ScopeProvider, { scope: atomScope }, createElement(AtomEditor)),
+      );
+    });
+    assert.strictEqual(atomDiv.textContent, '10');
+    await act(async () => {
+      (atomDiv.querySelector('#atom-editor') as HTMLButtonElement).click();
+    });
+    assert.strictEqual(atomDiv.textContent, '15');
+    assert.strictEqual(counter.get(), 15);
+    await act(async () => {
+      atomRoot.unmount();
+    });
+    assert.strictEqual(subLinkCount(counter), 0);
   } finally {
     for (const key of domKeys) {
       const desc = savedDescriptors.get(key);

@@ -25,6 +25,7 @@ import { createDeepStore } from '@xwire/core/compat';
 import {
   ScopeContext,
   ScopeProvider,
+  useAtom,
   useAtomValue,
   useSelector,
   useSignal,
@@ -299,6 +300,36 @@ try {
   assert.strictEqual(subLinkCount(scaled), 0);
   assert.strictEqual(subLinkCount((tearStore as unknown as { _dep: unknown })._dep), 0);
   assert.strictEqual(subLinkCount((deepStore as unknown as { _dep: unknown })._dep), 0);
+
+  // 8) useAtom returns [accessor, setter] tuple supporting both static and reactive targets
+  const a1 = sc1.atom(1);
+  const a2 = sc1.atom(100);
+  const [which, setWhich] = createSignal<Atom<number>>(a1);
+  let setValFn!: (next: number | ((prev: number) => number)) => void;
+  const atomView = mount(() =>
+    provide(sc1, () =>
+      createComponent(() => {
+        const [val, setVal] = useAtom(which);
+        setValFn = setVal;
+        return text(() => String(val()));
+      }, {}),
+    ),
+  );
+  assert.strictEqual(atomView.el.textContent, '1');
+  setValFn((n) => n + 4);
+  flush();
+  assert.strictEqual(atomView.el.textContent, '5');
+  assert.strictEqual(a1.get(), 5);
+  setWhich(a2);
+  flush();
+  assert.strictEqual(atomView.el.textContent, '100');
+  setValFn(250);
+  flush();
+  assert.strictEqual(atomView.el.textContent, '250');
+  assert.strictEqual(a2.get(), 250);
+  atomView.dispose();
+  assert.strictEqual(subLinkCount(a1), 0);
+  assert.strictEqual(subLinkCount(a2), 0);
 
   // Solid's development build must not have reported any diagnostic (owned write, strict read, ...)
   assert.deepStrictEqual(diagnostics.messages, []);

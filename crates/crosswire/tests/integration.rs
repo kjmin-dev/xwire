@@ -148,7 +148,15 @@ fn scope_drops_without_rc_reference_cycles_across_all_layers() {
 
         let col = ReactiveCollection::new(&scope, |e: &Entry| e.id, |x, y| y.score.cmp(&x.score));
         let top2 = col.top_k_signal(2);
+        let page = col.range_signal(0, 2);
+        let sz = col.size_signal();
+        let isz = col.indexed_size_signal();
+        let it = col.item_signal(1);
         scope.subscribe(top2, |_| {}).detach();
+        scope.subscribe(page, |_| {}).detach();
+        scope.subscribe(sz, |_| {}).detach();
+        scope.subscribe(isz, |_| {}).detach();
+        scope.subscribe(it, |_| {}).detach();
         col.upsert(Entry { id: 1, score: 10 });
 
         assert!(w.upgrade().is_some());
@@ -204,4 +212,61 @@ fn reactive_collection_disposes_and_prunes_top_k_signals() {
     assert!(scope.dispose(top2));
     col.upsert(Entry { id: 2, score: 20 });
     assert!(scope.try_get(top2).is_err());
+}
+
+#[test]
+fn reactive_collection_range_size_item_signals_and_iter_sorted() {
+    let scope = Scope::new();
+    let col = ReactiveCollection::with_filter(
+        &scope,
+        |e: &Entry| e.id,
+        |a, b| b.score.cmp(&a.score),
+        |e| e.score >= 50,
+    );
+    col.upsert_many([
+        Entry { id: 1, score: 300 },
+        Entry { id: 2, score: 200 },
+        Entry { id: 3, score: 100 },
+        Entry { id: 4, score: 10 }, // filtered out
+    ]);
+
+    let sz = col.size_signal();
+    let isz = col.indexed_size_signal();
+    let page = col.range_signal(1, 2);
+    let item2 = col.item_signal(2);
+
+    assert_eq!(scope.get(sz), 4);
+    assert_eq!(scope.get(isz), 3);
+    assert_eq!(
+        scope.get(page),
+        vec![Entry { id: 2, score: 200 }, Entry { id: 3, score: 100 }]
+    );
+    assert_eq!(
+        col.iter_sorted(),
+        vec![
+            Entry { id: 1, score: 300 },
+            Entry { id: 2, score: 200 },
+            Entry { id: 3, score: 100 }
+        ]
+    );
+    assert_eq!(scope.get(item2), Some(Entry { id: 2, score: 200 }));
+
+    let item2_hits = Rc::new(Cell::new(0usize));
+    let i2h = Rc::clone(&item2_hits);
+    let _sub_item2 = scope.subscribe(item2, move |_| i2h.set(i2h.get() + 1));
+
+    // Mutating unrelated item 4 must not trigger item2 subscriber
+    col.upsert(Entry { id: 4, score: 250 });
+    assert_eq!(item2_hits.get(), 0);
+    assert_eq!(scope.get(sz), 4);
+    assert_eq!(scope.get(isz), 4);
+    assert_eq!(
+        col.get_range(1, 2),
+        vec![Entry { id: 4, score: 250 }, Entry { id: 2, score: 200 }]
+    );
+
+    // Updating item 2 notifies item2 subscriber once
+    col.upsert(Entry { id: 2, score: 220 });
+    assert_eq!(item2_hits.get(), 1);
+    assert_eq!(scope.get(item2), Some(Entry { id: 2, score: 220 }));
 }

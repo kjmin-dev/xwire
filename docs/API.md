@@ -1,6 +1,6 @@
 # `@xwire/core` & `crosswire` API Reference
 
-Complete API reference covering all **8 `@xwire/core` TypeScript ESM subpaths**, **4 `@xwire/*` framework adapter packages**, and all **5 native Rust crates** (`crosswire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`).
+Complete API reference covering all **9 `@xwire/core` TypeScript ESM subpaths**, **4 `@xwire/*` framework adapter packages**, and all **5 native Rust crates** (`crosswire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`).
 
 ---
 
@@ -15,10 +15,11 @@ Complete API reference covering all **8 `@xwire/core` TypeScript ESM subpaths**,
   6. [`@xwire/core/compat`](#6-xwirecorecompat)
   7. [`@xwire/core/protocol`](#7-xwirecoreprotocol)
   8. [`@xwire/core/collections`](#8-xwirecorecollections)
-  9. [`@xwire/react`](#9-xwirereact)
-     - [9.1 `@xwire/vue`](#91-xwirevue)
-     - [9.2 `@xwire/solid`](#92-xwiresolid)
-     - [9.3 `@xwire/svelte`](#93-xwiresvelte)
+  9. [`@xwire/core/async`](#9-xwirecoreasync)
+  10. [`@xwire/react`](#10-xwirereact)
+      - [10.1 `@xwire/vue`](#101-xwirevue)
+      - [10.2 `@xwire/solid`](#102-xwiresolid)
+      - [10.3 `@xwire/svelte`](#103-xwiresvelte)
 - **Part II — Rust (`crosswire` Workspace)**
   10. [`crosswire-core`](#10-crosswire-core)
   11. [`crosswire-tx`](#11-crosswire-tx)
@@ -125,8 +126,8 @@ Fine-grained keyed atom maps and type-safe subscribable lenses.
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`). Supports automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `equals`, `ttl`). |
-| `focus` | `focus<T extends object, const P extends DeepPath<T>>(root: WritableSignal<T>, ...path: P): Atom<DeepValue<T, P>>` | Recursive type-safe subscribable lens (`ComputedNode` + `WritableSignal` + `_lift` for `OptimisticLayer` and `SyncBridge` interop). Handles arrays via immutable `Array.prototype.with`, null-prototype objects, and `__proto__` keys safely. |
+| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`). Supports automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `equals`, `ttl`, `maxEntries` LRU eviction protecting watched & optimistic entries). |
+| `focus` | `focus<T extends object, const P extends DeepPath<T>>(root: WritableSignal<T>, ...path: P): Atom<DeepValue<T, P>>` | Recursive type-safe subscribable lens (`ComputedNode` + `WritableSignal` + `_lift` for `OptimisticLayer` and `SyncBridge` interop over both `Atom` and `ObjectStore`). Handles arrays via immutable `Array.prototype.with`, null-prototype objects, and `__proto__` keys safely. |
 
 ---
 
@@ -136,7 +137,7 @@ Flat fine-grained object store with lazy key allocation, `O(1)` swap-remove prun
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createObjectStore` | `createObjectStore<T extends Record<string, any>>(initial: T, scope?): ObjectStore<T>` / `createObjectStore(scope, initial): ObjectStore<T>` | Creates an `ObjectStore<T>` implementing `Atom<T>` plus `setKey(key, value)`, `field(key): Atom<T[K]>` (composable with `OptimisticLayer`/`Draft`), and `subscribeField(selector, listener, { equals? })` (tracks only accessed keys, including `in` / `Object.keys` / `Object.getOwnPropertyDescriptor`). |
+| `createObjectStore` | `createObjectStore<T extends Record<string, any>>(initial: T, scope?): ObjectStore<T>` / `createObjectStore(scope, initial): ObjectStore<T>` | Creates an `ObjectStore<T>` implementing `Atom<T>` plus `setKey(key, value)`, `deleteKey(key)`, `field(key): Atom<T[K]>` (composable with `OptimisticLayer`/`Draft` and `focus()`), and `subscribeField(selector, listener, { equals? })` (tracks only accessed keys, including `in` / `Object.keys` / `Object.getOwnPropertyDescriptor`). |
 
 ---
 
@@ -146,7 +147,7 @@ Opt-in deep auto-tracking `PathTrie` proxy store for migrating legacy deeply nes
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createDeepStore` | `createDeepStore<T extends Record<string, any>>(initial: T, scope?): DeepStore<T>` / `createDeepStore(scope, initial): DeepStore<T>` | Creates a `DeepStore<T>` implementing `Atom<T>` plus `setKey(key, value)`, `select(selector, { equals? }): Computed<R>`, and `subscribeField(selector, listener, { equals? })`. Unwraps proxies cleanly and handles `Date`, `Map`, `Set`, frozen objects, and cyclic graphs safely. |
+| `createDeepStore` | `createDeepStore<T extends Record<string, any>>(initial: T, scope?): DeepStore<T>` / `createDeepStore(scope, initial): DeepStore<T>` | Creates a `DeepStore<T>` implementing `Atom<T>` plus `setKey(key, value)`, `deleteKey(key)`, `select(selector, { equals? }): Computed<R>`, and `subscribeField(selector, listener, { equals? })`. Unwraps proxies cleanly and handles `Date`, `Map`, `Set`, frozen objects, and cyclic graphs safely. |
 
 ---
 
@@ -157,8 +158,10 @@ Open push/pull external source bridge, coalesced state sync bridge, and zero-cos
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `fromExternalSource` | `fromExternalSource<TView>(source: ExternalSource<TView>, optionsOrScope?): Computed<TView>` | Bridges any push/pull external store (`{ getSnapshot(), subscribe(onUpdate) }`) into a reactive `Computed<TView>` (`F_EXTERNAL` pulls fresh snapshots when unwatched and subscribes lazily on watch). |
-| `createSyncBridge` | `createSyncBridge(scope, adapter, options?): SyncBridgeHandle` / `createSyncBridge(adapter, options?): SyncBridgeHandle` | Coalesces local committed writes per batch into `StatePatch[]` pushed to `adapter.push`, suppresses remote echo loops, applies incoming remote patches into `scope` (rebasing active optimistic layers), and buffers unregistered keys in `scope._hydrated`. |
-| `attachInspector` | `attachInspector(scope, inspector: InspectorHook): Unsubscribe` / `attachInspector(inspector): Unsubscribe` | Attaches zero-cost-when-detached tracing callbacks (`onWrite`, `onCompute`, `onFlush`, `onError(err, 'compute' \| 'effect' \| 'flushHook')`). Multiple inspectors compose safely via an internal `InstHub`. |
+| `createSyncBridge` | `createSyncBridge(scope, adapter, options?): SyncBridgeHandle` / `createSyncBridge(adapter, options?): SyncBridgeHandle` | Coalesces local committed writes per batch into `StatePatch[]` pushed to `adapter.push`, deduplicates echoed `txId`s (256-entry FIFO ring, `dedupeTxIds` default `true`), supports `onPushError(err, patches, retry)`, applies incoming remote patches into `scope` (rebasing active optimistic layers), and buffers unregistered keys in `scope._hydrated`. |
+| `createBroadcastAdapter` | `createBroadcastAdapter(channelName: string, options?: BroadcastAdapterOptions): SyncAdapter` | Zero-dependency multi-tab `BroadcastChannel` transport adapter for `createSyncBridge` (graceful SSR no-op). |
+| `createStorageAdapter` | `createStorageAdapter(storage: StorageLike \| undefined, key: string, options?: StorageAdapterOptions): SyncAdapter` | Zero-dependency `localStorage`/`Storage` persistence & cross-tab `'storage'` event sync adapter for `createSyncBridge`. |
+| `attachInspector` | `attachInspector(scope, inspector: InspectorHook): Unsubscribe` / `attachInspector(inspector): Unsubscribe` | Attaches zero-cost-when-detached tracing callbacks (`onWrite`, `onCompute`, `onFlush`, `onLayerEvent`, `onError(err, 'compute' \| 'effect' \| 'flushHook')`). Multiple inspectors compose safely via an internal `InstHub`. |
 
 ---
 
@@ -168,13 +171,24 @@ Generalized 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deter
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createCollection` | `createCollection<T, K = number>(options: CollectionOptions<T, K>): Collection<T, K>` | Creates an incrementally maintained filtered + sorted collection (`get`, `has`, `insert`, `insertMany`, `upsert`, `upsertMany`, `update`, `delete`, `clear`, `size`, `indexedSize`). |
-| `col.topK` | `col.topK(k: number, options?: TopKOptions<T>): Computed<readonly T[]>` | Returns a first-class reactive `Computed<readonly T[]>` signal updated once per batch (`F_EXTERNAL`-aware, safe inside `computed()` and `createDraft()`). |
-| `col.getTopK` / `col.subscribeTopK` | `getTopK(k, opts?)` / `subscribeTopK(k, listener, opts?)` | Imperative snapshot read and direct subscription helper. |
+| `createCollection` | `createCollection<T, K = number>(options: CollectionOptions<T, K>): Collection<T, K>` | Creates an incrementally maintained filtered + sorted collection (`get`, `has`, `insert`, `insertMany`, `upsert`, `upsertMany`, `update`, `delete`, `clear`, `size`, `indexedSize`, `sizeSignal`, `indexedSizeSignal`, `item(id)`, `itemAtom(id)`, `values()`, `iterSorted()`, `[Symbol.iterator]()`). |
+| `col.topK` / `col.range` | `col.topK(k, opts?)` / `col.range(offset, limit, opts?): Computed<readonly T[]>` | Returns a first-class reactive `Computed<readonly T[]>` signal updated once per batch with `O(1)` boundary pruning (`F_EXTERNAL`-aware, safe inside `computed()` and `createDraft()`). |
+| `col.getTopK` / `col.getRange` | `getTopK(k, opts?)` / `getRange(offset, limit, opts?)` / `subscribeTopK` / `subscribeRange` | Imperative snapshot reads (with block-length offset skipping) and direct subscription helpers. |
+| `col.item` / `col.itemAtom` | `col.item(id): Computed<T \| undefined>` / `col.itemAtom(id): WritableSignal<T \| undefined>` | Fine-grained per-key reactive read signal (`item`) and optimistic-composable writable handle (`itemAtom`, rebasing seamlessly with `OptimisticLayer`). |
 
 ---
 
-## 9. `@xwire/react`
+## 9. `@xwire/core/async`
+
+Opt-in reactive async resource primitive with automatic `AbortController` race-condition cancellation and SSR hydration support (0 bytes added to `@xwire/core`).
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `createResource` | `createResource<T, S>(source, fetcher, options?): Resource<T>` / `createResource<T>(fetcher, options?): Resource<T>` | Tracks reactive `source` (`ReadableSignal<S>` or `() => S`), cancels superseded in-flight fetches via `AbortSignal`, exposes `ResourceState<T>` + derived `.data`/`.error`/`.loading`/`.status` signals, imperative `.refetch()`/`.mutate()`/`.abort()`/`.dispose()`, optional `{ key }` SSR hydration, and automatic teardown on `scope.dispose()`. |
+
+---
+
+## 10. `@xwire/react`
 
 React 18/19 Compiler-safe hooks (`peerDependencies: { "@xwire/core": "^0.1.0", "react": ">=18.0.0" }`).
 
@@ -183,13 +197,14 @@ React 18/19 Compiler-safe hooks (`peerDependencies: { "@xwire/core": "^0.1.0", "
 | `ScopeProvider` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant hooks (enables per-request SSR isolation). |
 | `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the nearest `ScopeProvider` scope, or `defaultScope`. |
 | `useSignal` / `useAtomValue` | `useSignal<T>(signal: ReadableSignal<T>, scope?): T` | Urgent tearing-free `useSyncExternalStore` read. |
+| `useAtom` | `useAtom<T>(signal: WritableSignal<T>, scope?): readonly [T, (next: T \| ((prev: T) => T)) => void]` | Two-way `[value, setValue]` tuple hook matching React `useState` ergonomics. |
 | `useDeferredSignal` / `useDeferredAtomValue` | `useDeferredSignal<T>(signal: ReadableSignal<T>, scope?): DeferredSignalResult<T>` | Concurrent `useDeferredValue`-backed read returning `{ value, isPending }` with zero tearing. |
 | `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect` (immune to aborted concurrent render corruption). |
 | `SelectorStabilizer` | `class SelectorStabilizer<T, S>` | Pure state holder separating render-phase snapshot memoization from committed subscription comparison. |
 
 The Vue, Solid and Svelte adapter packages below share the same vocabulary and depend only on `@xwire/core`'s public API. All of them read through to `signal.get()`, accept a reactive source (ref / accessor / getter) wherever a signal is expected, and release their subscriptions with the owning component or effect scope, including after server rendering.
 
-### 9.1 `@xwire/vue`
+### 10.1 `@xwire/vue`
 
 Vue 3 composables (`peerDependencies: { "@xwire/core": "^0.1.0", "vue": ">=3.5.0" }`).
 
@@ -203,7 +218,7 @@ Vue 3 composables (`peerDependencies: { "@xwire/core": "^0.1.0", "vue": ">=3.5.0
 | `useAtom` | `useAtom<T>(signal: MaybeRefOrGetter<WritableSignal<T>>, scope?): Ref<T>` | Two-way ref for `v-model`; assignment stores the value literally (function values included). |
 | `useSelector` | `useSelector<T, S>(source: MaybeRefOrGetter<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): ComputedRef<S>` | Lazy `computed` slice; an equal slice keeps its previous reference so dependents do not re-run. |
 
-### 9.2 `@xwire/solid`
+### 10.2 `@xwire/solid`
 
 Solid 2 primitives (`peerDependencies: { "@xwire/core": "^0.1.0", "solid-js": ">=2.0.0" }`, `engines.node >= 22.12.0`).
 
@@ -213,9 +228,10 @@ Solid 2 primitives (`peerDependencies: { "@xwire/core": "^0.1.0", "solid-js": ">
 | `ScopeContext` | `const ScopeContext: Context<ReactiveScope>` | The underlying context, usable directly as `<ScopeContext value={scope}>`. |
 | `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the nearest provided scope, or `defaultScope`. |
 | `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, scope?): Accessor<T>` | Read-through accessor. The subscription is owned by the current owner (`onCleanup`); notifications use an `ownedWrite` signal, so `atom.set()` is safe from inside memos and effects. |
+| `useAtom` | `useAtom<T>(signal: MaybeAccessor<WritableSignal<T>>, scope?): readonly [Accessor<T>, (next: T \| ((prev: T) => T)) => void]` | `[accessor, setter]` tuple matching Solid's `createSignal` ergonomics. |
 | `useSelector` | `useSelector<T, S>(source: MaybeAccessor<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): Accessor<S>` | `createMemo` slice with `equals` (default `Object.is`) as its cutoff. |
 
-### 9.3 `@xwire/svelte`
+### 10.3 `@xwire/svelte`
 
 Svelte 5 runes-compatible refs and store adapters (`peerDependencies: { "@xwire/core": "^0.1.0", "svelte": ">=5.7.0" }`). Plain TypeScript: no Svelte compiler step is required to consume the package.
 
@@ -268,7 +284,7 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 - **`Collection<T, K, Cmp, Flt>`:** Standalone 2-level Chunked B-Tree (`BLOCK_TARGET = 128`, single-copy generational slot arena — no `T: Clone` required!).
   - Constructors: `Collection::new(get_id, compare)`, `Collection::with_filter(get_id, compare, filter)`
   - Mutations: `insert`, `upsert`, `upsert_many`, `update`, `mutate`, `delete`, `clear`
-  - Queries & incremental views: `get`, `get_with_revision`, `contains_key`, `iter_sorted`, `len`, `indexed_len`, `top_k(k)`, `top_k_refs(k)`, `top_k_filtered_refs(k, pred)`, `watch_top_k(k) -> TopKViewId`, `watch_top_k_filtered(k, pred) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `sync_dirty_views()`
+  - Queries & incremental views: `get`, `get_with_revision`, `contains_key`, `iter_sorted`, `len`, `indexed_len`, `top_k(k)`, `top_k_refs(k)`, `top_k_filtered_refs(k, pred)`, `range(offset, limit)`, `range_refs(offset, limit)`, `range_filtered_refs(offset, limit, pred)`, `watch_top_k(k) -> TopKViewId`, `watch_top_k_filtered(k, pred) -> TopKViewId`, `watch_range(offset, limit) -> TopKViewId`, `watch_range_filtered(offset, limit, pred) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `sync_dirty_views()`
 
 ## 13. `crosswire-protocol`
 
@@ -276,14 +292,14 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 - **Zero-dep RFC-8259 JSON Codec:** `WireValue::{Null, Bool, Int(i64), Float(f64), String(String), Array(Vec<WireValue>), Object(BTreeMap<String, WireValue>)}` with deterministic sorted-key `to_json()` and strict `from_json()` (`JsonError`), plus `WireCodec` trait (`bool`, `i64`, `u64`, `f64`, `String`, `Option<T>`, `Vec<T>`, `WireValue`).
 - **SSR Hydration:** `hydratable(&scope, key, initial)`, `register_hydratable`, `dehydrate(&scope)`, `dehydrate_json(&scope)`, `hydrate(&scope, state)`, `hydrate_json(&scope, json)`.
 - **External Sources:** `from_external_source(&scope, source)` / `from_external_source_with_eq` implementing `ExternalSource<T>`.
-- **Sync Bridge:** `create_sync_bridge(&scope, adapter, SyncBridgeOptions)` producing RAII `SyncBridge` (`pending_count()`, `flush()`, `dispose()`); `StatePatch` (`PatchOrigin::{Local, Remote}`, `slice_to_json`, `vec_from_json`).
+- **Sync Bridge:** `create_sync_bridge(&scope, adapter, SyncBridgeOptions)` producing RAII `SyncBridge` (`pending_count()`, `flush()`, `dispose()`, with `dedupe_tx_ids(bool)` default `true` 256-entry echo ring); `StatePatch` (`PatchOrigin::{Local, Remote}`, `slice_to_json`, `vec_from_json`).
 - **Inspector:** `attach_inspector(&scope, InspectorHook) -> HookGuard` (`on_write`, `on_compute`, `on_flush`, `on_error`).
 
 ## 14. `crosswire` (Umbrella & `ReactiveCollection`)
 
 - **Cargo features:** `default = ["std", "sync", "core", "tx", "collections", "protocol"]`.
   - Pure `no_std + alloc` / `wasm32-unknown-unknown`: `default-features = false, features = ["core", "tx", "collections", "protocol"]`.
-- **`ReactiveCollection<T, K>`:** Bridges `crosswire-collections` + `crosswire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k) -> Computed<Vec<T>>`, `col.top_k_filtered_signal(k, pred)`, and `col.dispose_top_k_signal(sig)` with 1x/batch coalesced materialization and STM `Draft` compatibility.
+- **`ReactiveCollection<T, K>`:** Bridges `crosswire-collections` + `crosswire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k)`, `col.top_k_filtered_signal(k, pred)`, `col.range_signal(offset, limit)`, `col.range_filtered_signal(offset, limit, pred)`, `col.size_signal()`, `col.indexed_size_signal()`, `col.item_signal(id)`, `col.iter_sorted()`, `col.get_range(offset, limit)`, and `col.dispose_top_k_signal(sig)` with 1x/batch coalesced materialization and STM `Draft` compatibility.
 - **`crosswire::prelude::*`:** Ergonomic re-export of all enabled crates' primary types and functions.
 
 ---
@@ -299,5 +315,6 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 Covered parity domains:
 1. **`optimisticRebaseCases`:** Overlapping layer rebasing, out-of-order intent insertion, surgical revert, zero-flicker settle, atomic rollback on failed `settle` / `try_settle` preserving sibling layers, and 3-layer interleaved server pushes.
 2. **`stmDraftCases`:** `DraftBase::Committed` vs. `DraftBase::Effective` reads under active optimistic layers, read-set conflict detection (`StmConflictError` / `DraftError::StmConflict`), and verified commit rebasing.
-3. **`collectionTopKCases`:** Deterministic ID tie-breaking, filter promotion/demotion, boundary pruning, duplicate-ID initial deduplication, and empty Top-K transitions.
-4. **`wireFixtures`:** Exact sorted-key JSON hydration/dehydration, `StatePatch[]` wire format (`{ key, origin, txId, value }`), and nested escaped/Unicode JSON round-trips.
+3. **`collectionTopKCases` & `collectionRangeCases`:** Deterministic ID tie-breaking, filter promotion/demotion, boundary pruning, paginated window offsets, duplicate-ID initial deduplication, and empty view transitions.
+4. **`syncBridgeEchoDedupeCases`:** Cross-language `txId` echo suppression vs distinct remote patch application in `createSyncBridge` / `create_sync_bridge`.
+5. **`wireFixtures`:** Exact sorted-key JSON hydration/dehydration, `StatePatch[]` wire format (`{ key, origin, txId, value }`), and nested escaped/Unicode JSON round-trips.

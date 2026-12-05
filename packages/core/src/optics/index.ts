@@ -25,6 +25,7 @@ export interface AtomMapOptions<V = any> {
   eviction?: AtomMapEviction;
   equals?: EqualityFn<V>;
   ttl?: number;
+  maxEntries?: number;
 }
 
 export interface AtomMap<K, V> {
@@ -141,6 +142,26 @@ function tryEvict<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
   }
 }
 
+function enforceMaxEntries<K, V>(m: AtomMapImpl<K, V>, skipKey: K): void {
+  const mx = m._mx;
+  if (mx <= 0 || m._m.size <= mx) return;
+  for (const [k, a] of m._m) {
+    if (Object.is(k, skipKey)) continue;
+    if (a.flags & F_WATCHING) continue;
+    if (a._ext !== undefined && a._ext.intents !== undefined && a._ext.intents.length > 0) {
+      continue;
+    }
+    clearTimer(m, k);
+    m._m.delete(k);
+    m._in?.delete(k);
+    if (m._la === a) {
+      m._lk = UNSET;
+      m._la = undefined;
+    }
+    if (m._m.size <= mx) break;
+  }
+}
+
 function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
   const init = m._fn(key);
   let atom!: AtomNode<V>;
@@ -171,6 +192,7 @@ function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
   }
   atom = m._sc.atom(init, opts);
   m._m.set(key, atom);
+  if (m._mx > 0 && m._m.size > m._mx) enforceMaxEntries(m, key);
   return atom;
 }
 
@@ -180,6 +202,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   declare _ev: AtomMapEviction;
   declare _eq: EqualityFn<V> | undefined;
   declare _tl: number;
+  declare _mx: number;
   declare _m: Map<K, AtomNode<V>>;
   declare _in: Map<K, V> | undefined;
   declare _tm: Map<K, ReturnType<typeof setTimeout>> | undefined;
@@ -192,6 +215,8 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     this._ev = opts?.eviction ?? 'unchanged';
     this._eq = opts?.equals;
     this._tl = opts?.ttl !== undefined && opts.ttl > 0 ? opts.ttl : 0;
+    this._mx =
+      opts?.maxEntries !== undefined && opts.maxEntries > 0 ? Math.floor(opts.maxEntries) : 0;
     this._m = new Map();
     this._in = undefined;
     this._tm = undefined;
@@ -209,10 +234,19 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   get(key: K): Atom<V> {
-    if (this._la !== undefined && this._lk === key) return this._la;
+    if (this._la !== undefined && this._lk === key) {
+      if (this._mx > 0) {
+        this._m.delete(key);
+        this._m.set(key, this._la);
+      }
+      return this._la;
+    }
     let atom = this._m.get(key);
     if (atom === undefined) {
       atom = createMapEntry(this, key);
+    } else if (this._mx > 0) {
+      this._m.delete(key);
+      this._m.set(key, atom);
     }
     this._lk = key;
     this._la = atom;
@@ -380,12 +414,27 @@ class FocusedSignal<T extends object, V>
     updater: (prev: V) => V,
   ): { atom: AtomNode<any>; updater: (prevRoot: any) => any } | undefined {
     const p = this._p;
-    const liftUp = (prevRoot: T): T => setAt(prevRoot, p, updater(getAt(prevRoot, p) as V));
     const r = this._rt;
     if (r instanceof AtomNode) {
-      return { atom: r, updater: liftUp };
+      return {
+        atom: r,
+        updater: (prevRoot: T): T => setAt(prevRoot, p, updater(getAt(prevRoot, p) as V)),
+      };
     }
-    return (r as LiftedWritableSignal<T>)._lift?.(liftUp);
+    const liftedR = r as LiftedWritableSignal<T>;
+    if (typeof liftedR._liftField === 'function' && p.length > 0) {
+      const fieldAtom = liftedR._liftField(p[0]!);
+      if (p.length === 1) return { atom: fieldAtom, updater };
+      const rest = p.slice(1);
+      return {
+        atom: fieldAtom,
+        updater: (prevField: any): any =>
+          setAt(prevField, rest, updater(getAt(prevField, rest) as V)),
+      };
+    }
+    return liftedR._lift?.((prevRoot: T): T =>
+      setAt(prevRoot, p, updater(getAt(prevRoot, p) as V)),
+    );
   }
 
   _rootSignal(): WritableSignal<any> {

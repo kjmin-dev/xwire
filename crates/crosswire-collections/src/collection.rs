@@ -51,6 +51,7 @@ struct Entry<T, K> {
 
 struct TopKWatch<T> {
     generation: u32,
+    offset: usize,
     k: usize,
     filter: Option<Box<dyn Fn(&T) -> bool>>,
     /// Cached `(slot_idx, entry_rev)` pairs for exact membership + payload change detection.
@@ -513,20 +514,7 @@ where
 
     /// Extracts references to the top `k` indexed items in `O(k)`.
     pub fn top_k_refs(&self, k: usize) -> Vec<&T> {
-        if k == 0 || self.indexed_len == 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(k.min(self.indexed_len));
-        for blk in &self.blocks {
-            if out.len() >= k {
-                break;
-            }
-            let take = blk.len().min(k - out.len());
-            for &slot in &blk[..take] {
-                out.push(&self.entry(slot).value);
-            }
-        }
-        out
+        self.range_refs(0, k)
     }
 
     /// Extracts cloned copies of the top `k` indexed items in `O(k)`.
@@ -534,25 +522,75 @@ where
     where
         T: Clone,
     {
-        self.top_k_refs(k).into_iter().cloned().collect()
+        self.range(0, k)
     }
 
     /// Extracts references to the top `k` indexed items matching an additional predicate `pred`.
-    pub fn top_k_filtered_refs<P>(&self, k: usize, mut pred: P) -> Vec<&T>
+    pub fn top_k_filtered_refs<P>(&self, k: usize, pred: P) -> Vec<&T>
     where
         P: FnMut(&T) -> bool,
     {
-        if k == 0 || self.indexed_len == 0 {
+        self.range_filtered_refs(0, k, pred)
+    }
+
+    /// Extracts references to indexed items in the sorted window `[offset, offset + limit)` by
+    /// skipping whole chunked blocks in `O(offset / B + limit)`.
+    pub fn range_refs(&self, offset: usize, limit: usize) -> Vec<&T> {
+        if limit == 0 || self.indexed_len == 0 || offset >= self.indexed_len {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(k.min(self.indexed_len));
+        let mut out = Vec::with_capacity(limit.min(self.indexed_len - offset));
+        let mut skip = offset;
+        for blk in &self.blocks {
+            if out.len() >= limit {
+                break;
+            }
+            if skip >= blk.len() {
+                skip -= blk.len();
+                continue;
+            }
+            let start = skip;
+            skip = 0;
+            let take = (blk.len() - start).min(limit - out.len());
+            for &slot in &blk[start..start + take] {
+                out.push(&self.entry(slot).value);
+            }
+        }
+        out
+    }
+
+    /// Extracts cloned copies of indexed items in `[offset, offset + limit)`.
+    pub fn range(&self, offset: usize, limit: usize) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.range_refs(offset, limit)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Extracts references to indexed items in `[offset, offset + limit)` matching `pred`.
+    pub fn range_filtered_refs<P>(&self, offset: usize, limit: usize, mut pred: P) -> Vec<&T>
+    where
+        P: FnMut(&T) -> bool,
+    {
+        if limit == 0 || self.indexed_len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(limit.min(self.indexed_len));
+        let mut skip = offset;
         'outer: for blk in &self.blocks {
             for &slot in blk {
                 let item = &self.entry(slot).value;
                 if pred(item) {
-                    out.push(item);
-                    if out.len() >= k {
-                        break 'outer;
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        out.push(item);
+                        if out.len() >= limit {
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -564,7 +602,7 @@ where
     ///
     /// Immediately materializes the initial Top-K snapshot so [`Self::view_items`] is ready to read.
     pub fn watch_top_k(&mut self, k: usize) -> TopKViewId {
-        self.watch_top_k_inner(k, None)
+        self.watch_range_inner(0, k, None)
     }
 
     /// Registers an incremental Top-K view with an additional per-view filter predicate.
@@ -572,15 +610,36 @@ where
     where
         P: Fn(&T) -> bool + 'static,
     {
-        self.watch_top_k_inner(k, Some(Box::new(predicate)))
+        self.watch_range_inner(0, k, Some(Box::new(predicate)))
     }
 
-    fn watch_top_k_inner(
+    /// Registers an incremental paginated range view `[offset, offset + limit)` with `O(1)`
+    /// right-boundary pruning.
+    pub fn watch_range(&mut self, offset: usize, limit: usize) -> TopKViewId {
+        self.watch_range_inner(offset, limit, None)
+    }
+
+    /// Registers an incremental paginated range view `[offset, offset + limit)` with an additional
+    /// per-view filter predicate.
+    pub fn watch_range_filtered<P>(
         &mut self,
+        offset: usize,
+        limit: usize,
+        predicate: P,
+    ) -> TopKViewId
+    where
+        P: Fn(&T) -> bool + 'static,
+    {
+        self.watch_range_inner(offset, limit, Some(Box::new(predicate)))
+    }
+
+    fn watch_range_inner(
+        &mut self,
+        offset: usize,
         k: usize,
         filter: Option<Box<dyn Fn(&T) -> bool>>,
     ) -> TopKViewId {
-        let slots = self.extract_slots(k, filter.as_deref());
+        let slots = self.extract_slots(offset, k, filter.as_deref());
         let (index, generation) = if let Some(idx) = self.free_views.pop() {
             let generation = self.view_gens[idx as usize];
             (idx, generation)
@@ -593,6 +652,7 @@ where
 
         self.views[index as usize] = Some(TopKWatch {
             generation,
+            offset,
             k,
             filter,
             slots,
@@ -634,8 +694,8 @@ where
     /// revisions actually changed.
     pub fn sync_view(&mut self, id: TopKViewId) -> bool {
         let idx = id.index as usize;
-        let (k, dirty) = match self.views.get(idx) {
-            Some(Some(v)) if v.generation == id.generation => (v.k, v.dirty),
+        let (offset, k, dirty) = match self.views.get(idx) {
+            Some(Some(v)) if v.generation == id.generation => (v.offset, v.k, v.dirty),
             _ => return false,
         };
         if !dirty {
@@ -644,7 +704,7 @@ where
 
         // Temporarily take view to borrow `self` cleanly without unsafe or cloning filter
         let mut view = self.views[idx].take().expect("checked above");
-        let next_slots = self.extract_slots(k, view.filter.as_deref());
+        let next_slots = self.extract_slots(offset, k, view.filter.as_deref());
         view.dirty = false;
         let changed = view.slots != next_slots;
         if changed {
@@ -882,21 +942,29 @@ where
 
     fn extract_slots(
         &self,
+        offset: usize,
         k: usize,
         extra_filter: Option<&dyn Fn(&T) -> bool>,
     ) -> Vec<(u32, u64)> {
-        if k == 0 || self.indexed_len == 0 {
+        if k == 0 || self.indexed_len == 0 || offset >= self.indexed_len {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(k.min(self.indexed_len));
+        let mut out = Vec::with_capacity(k.min(self.indexed_len - offset));
+        let mut skip = offset;
         match extra_filter {
             None => {
                 for blk in &self.blocks {
                     if out.len() >= k {
                         break;
                     }
-                    let take = blk.len().min(k - out.len());
-                    for &slot in &blk[..take] {
+                    if skip >= blk.len() {
+                        skip -= blk.len();
+                        continue;
+                    }
+                    let start = skip;
+                    skip = 0;
+                    let take = (blk.len() - start).min(k - out.len());
+                    for &slot in &blk[start..start + take] {
                         out.push((slot, self.entry(slot).rev));
                     }
                 }
@@ -906,9 +974,13 @@ where
                     for &slot in blk {
                         let e = self.entry(slot);
                         if ef(&e.value) {
-                            out.push((slot, e.rev));
-                            if out.len() >= k {
-                                break 'outer;
+                            if skip > 0 {
+                                skip -= 1;
+                            } else {
+                                out.push((slot, e.rev));
+                                if out.len() >= k {
+                                    break 'outer;
+                                }
                             }
                         }
                     }

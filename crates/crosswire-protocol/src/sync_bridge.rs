@@ -1,6 +1,6 @@
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -140,13 +140,26 @@ pub trait SyncAdapter: 'static {
 }
 
 /// Configuration options for [`create_sync_bridge`].
-#[derive(Default)]
 pub struct SyncBridgeOptions {
     explicit_by_key: BTreeMap<String, NodeId>,
     explicit_by_id: BTreeMap<NodeId, String>,
     explicit_codecs: Vec<(NodeId, Box<dyn Fn(&WireRegistry)>)>,
     filter: Option<Rc<dyn Fn(&str) -> bool>>,
     create_tx_id: Option<Rc<dyn Fn() -> String>>,
+    dedupe_tx_ids: bool,
+}
+
+impl Default for SyncBridgeOptions {
+    fn default() -> Self {
+        Self {
+            explicit_by_key: BTreeMap::new(),
+            explicit_by_id: BTreeMap::new(),
+            explicit_codecs: Vec::new(),
+            filter: None,
+            create_tx_id: None,
+            dedupe_tx_ids: true,
+        }
+    }
 }
 
 impl core::fmt::Debug for SyncBridgeOptions {
@@ -155,6 +168,7 @@ impl core::fmt::Debug for SyncBridgeOptions {
             .field("explicit_keys", &self.explicit_by_key.len())
             .field("has_filter", &self.filter.is_some())
             .field("has_tx_id_fn", &self.create_tx_id.is_some())
+            .field("dedupe_tx_ids", &self.dedupe_tx_ids)
             .finish_non_exhaustive()
     }
 }
@@ -189,6 +203,13 @@ impl SyncBridgeOptions {
     /// Customizes transaction ID generation for outgoing local patch batches.
     pub fn create_tx_id(mut self, f: impl Fn() -> String + 'static) -> Self {
         self.create_tx_id = Some(Rc::new(f));
+        self
+    }
+
+    /// Controls whether incoming remote patches whose `tx_id` matches a recently pushed local
+    /// batch (256-entry FIFO ring) are ignored as echoed reflections. Defaults to `true`.
+    pub const fn dedupe_tx_ids(mut self, enabled: bool) -> Self {
+        self.dedupe_tx_ids = enabled;
         self
     }
 }
@@ -288,6 +309,9 @@ pub fn create_sync_bridge<A: SyncAdapter>(
     };
 
     let pending: Rc<RefCell<BTreeMap<String, WireValue>>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let sent_tx_ids: Option<Rc<RefCell<(BTreeSet<String>, VecDeque<String>)>>> = options
+        .dedupe_tx_ids
+        .then(|| Rc::new(RefCell::new((BTreeSet::new(), VecDeque::new()))));
     let applying_remote = Rc::new(Cell::new(false));
     let disposed = Rc::new(Cell::new(false));
     let flush_token = alloc_token(scope);
@@ -297,12 +321,24 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         let pending = Rc::clone(&pending);
         let adapter = Rc::clone(&adapter);
         let mk_tx_id = Rc::clone(&mk_tx_id);
+        let sent_tx_ids = sent_tx_ids.as_ref().map(Rc::clone);
         Rc::new(move || {
             if disposed.get() || pending.borrow().is_empty() {
                 return;
             }
             let entries = core::mem::take(&mut *pending.borrow_mut());
             let tx_id = mk_tx_id();
+            if let Some(dedupe) = &sent_tx_ids {
+                let mut guard = dedupe.borrow_mut();
+                if guard.0.insert(tx_id.clone()) {
+                    guard.1.push_back(tx_id.clone());
+                    if guard.1.len() > 256
+                        && let Some(oldest) = guard.1.pop_front()
+                    {
+                        guard.0.remove(&oldest);
+                    }
+                }
+            }
             let patches: Vec<StatePatch> = entries
                 .into_iter()
                 .map(|(key, value)| StatePatch {
@@ -366,6 +402,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         let explicit_by_key = Rc::clone(&explicit_by_key);
         let filter = filter.clone();
         let reg = Rc::clone(&reg);
+        let sent_tx_ids = sent_tx_ids.as_ref().map(Rc::clone);
 
         adapter.subscribe(Box::new(move |patches: &[StatePatch]| {
             if disposed.get() || patches.is_empty() {
@@ -379,6 +416,11 @@ pub fn create_sync_bridge<A: SyncAdapter>(
 
             sc.batch(|| {
                 for patch in patches {
+                    if let Some(dedupe) = &sent_tx_ids
+                        && dedupe.borrow().0.contains(&patch.tx_id)
+                    {
+                        continue;
+                    }
                     if let Some(f) = &filter
                         && !f(&patch.key)
                     {

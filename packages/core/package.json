@@ -64,6 +64,10 @@
       "types": "./dist/collections/index.d.ts",
       "default": "./dist/collections/index.js"
     },
+    "./async": {
+      "types": "./dist/async/index.d.ts",
+      "default": "./dist/async/index.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {

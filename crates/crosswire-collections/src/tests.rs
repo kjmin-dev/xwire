@@ -335,3 +335,73 @@ fn randomized_parity_against_naive_filter_sort_with_block_splits_and_merges() {
         expected.iter().take(20).copied().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn paginated_range_views_boundary_pruning_and_block_skipping() {
+    let mut col = Collection::new(|r: &Row| r.id, |a, b| b.score.cmp(&a.score));
+    // Insert 400 rows to span multiple chunked blocks (> BLOCK_TARGET)
+    let rows: Vec<Row> = (0..400u32)
+        .map(|i| Row {
+            id: i,
+            score: i32::try_from(10_000 - i * 10).unwrap(),
+            active: true,
+            tag: String::new(),
+        })
+        .collect();
+    col.upsert_many(rows);
+
+    let page = col.watch_range(150, 5);
+    assert_eq!(
+        col.view_items(page)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![150, 151, 152, 153, 154]
+    );
+    assert_eq!(
+        col.range(150, 5)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![150, 151, 152, 153, 154]
+    );
+
+    // Mutation strictly past right boundary (id=399) must NOT dirty the page view
+    col.upsert(Row {
+        id: 399,
+        score: 1,
+        active: true,
+        tag: String::new(),
+    });
+    assert!(!col.is_view_dirty(page));
+
+    // Inserting before offset shifts window right by 1
+    col.upsert(Row {
+        id: 999,
+        score: 20_000,
+        active: true,
+        tag: String::new(),
+    });
+    assert!(col.is_view_dirty(page));
+    assert!(col.sync_view(page));
+    assert_eq!(
+        col.view_items(page)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![149, 150, 151, 152, 153]
+    );
+
+    // Filtered range view
+    let even_page = col.watch_range_filtered(2, 3, |r| r.id % 2 == 0);
+    assert_eq!(
+        col.view_items(even_page)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![4, 6, 8]
+    );
+
+    // Out-of-bounds offset yields empty
+    assert_eq!(col.range(10_000, 5), []);
+}

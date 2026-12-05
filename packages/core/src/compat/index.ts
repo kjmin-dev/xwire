@@ -25,6 +25,7 @@ export interface DeepStore<T extends Record<string, any>> extends Atom<T> {
   set(next: T | ((prev: T) => T)): void;
   setValue(value: T): void;
   setKey<K extends keyof T>(key: K, value: T[K]): void;
+  deleteKey(key: keyof T): void;
   select<R>(selector: (state: T) => R, options?: DeepSelectOptions<R>): Computed<R>;
   subscribeField<R>(
     selector: (state: T) => R,
@@ -494,6 +495,43 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
       bumpSig(rt._sig);
       if (child !== undefined) {
         diffTrie(child, prevVal, value, !hadKey);
+      }
+      if (onSW !== undefined) onSW(this, prev, next);
+    });
+  }
+
+  deleteKey(key: keyof T): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      const dk = normKey(key);
+      d.writeStore(this, (prev) => {
+        if (!Object.hasOwn(prev, dk)) return prev;
+        const copy = { ...prev } as Record<PropertyKey, unknown>;
+        delete copy[dk];
+        return copy as T;
+      });
+      return;
+    }
+    const k = normKey(key);
+    const prev = this._d;
+    if (!Object.hasOwn(prev, k)) return;
+    const prevVal = (prev as any)[k];
+    const next = { ...prev } as Record<PropertyKey, unknown>;
+    delete next[k];
+    this._d = next as T;
+
+    const rt = this._rt;
+    const child = rt._ch?.get(k);
+    const onSW = this._sc._inst?.onStoreWrite;
+    if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
+      rt._sig._val++;
+      rt._sig._version++;
+      return;
+    }
+    this._sc.batch(() => {
+      bumpSig(rt._sig);
+      if (child !== undefined) {
+        diffTrie(child, prevVal, undefined, true);
       }
       if (onSW !== undefined) onSW(this, prev, next);
     });

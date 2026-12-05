@@ -29,7 +29,14 @@ import {
 import { createObjectStore } from '../packages/core/src/object/index.ts';
 import { createDeepStore } from '../packages/core/src/compat/index.ts';
 import { createCollection } from '../packages/core/src/collections/index.ts';
-import { attachInspector, createSyncBridge } from '../packages/core/src/protocol/index.ts';
+import {
+  attachInspector,
+  createBroadcastAdapter,
+  createStorageAdapter,
+  createSyncBridge,
+  type StatePatch,
+} from '../packages/core/src/protocol/index.ts';
+import { createResource } from '../packages/core/src/async/index.ts';
 
 function subLinkCount(node: unknown): number {
   let n = 0;
@@ -41,6 +48,27 @@ type AssertExact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : fa
 
 const returnOne = (): number => 1;
 const returnTwo = (): number => 2;
+
+function mkTestBroadcastChannel(
+  own: Set<(ev: { data: unknown }) => void>,
+  peer: Set<(ev: { data: unknown }) => void>,
+) {
+  return {
+    postMessage(msg: unknown) {
+      for (const fn of peer) fn({ data: msg });
+      for (const fn of own) fn({ data: msg }); // simulate echoing transport
+    },
+    addEventListener(_t: 'message', fn: (ev: { data: unknown }) => void) {
+      own.add(fn);
+    },
+    removeEventListener(_t: 'message', fn: (ev: { data: unknown }) => void) {
+      own.delete(fn);
+    },
+    close() {
+      own.clear();
+    },
+  };
+}
 
 function testOpticsEdgeCasesAndTypes(): void {
   // Compile-time DeepPath / DeepValue assertions (objects, tuples, arrays, optional, builtins)
@@ -1277,7 +1305,429 @@ function testP1LifecycleEffectsAndGuards(): void {
   }
 }
 
-export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
+async function testP2CollectionsAsyncProtocolDx(): Promise<void> {
+  // 1. Collection range(), metadata signals, per-item signals, iterators, and optimistic itemAtom()
+  {
+    const sc = createScope();
+    interface Row {
+      id: number;
+      score: number;
+      active: boolean;
+    }
+    const col = createCollection<Row, number>({
+      scope: sc,
+      getId: (r) => r.id,
+      compare: (a, b) => b.score - a.score,
+      filter: (r) => r.active,
+      initial: [
+        { id: 1, score: 500, active: true },
+        { id: 2, score: 400, active: true },
+        { id: 3, score: 300, active: true },
+        { id: 4, score: 200, active: true },
+        { id: 5, score: 100, active: true },
+        { id: 6, score: 50, active: true },
+        { id: 7, score: 999, active: false },
+      ],
+    });
+
+    // Iterators: [Symbol.iterator] & iterSorted yield sorted indexed items; values() yields all
+    assert.deepStrictEqual(
+      Array.from(col).map((r) => r.id),
+      [1, 2, 3, 4, 5, 6],
+    );
+    assert.strictEqual(Array.from(col.values()).length, 7);
+
+    // Reactive metadata signals
+    const sizes: number[] = [];
+    const idxSizes: number[] = [];
+    const stopSz = col.sizeSignal.subscribe((n) => sizes.push(n));
+    const stopIdxSz = col.indexedSizeSignal.subscribe((n) => idxSizes.push(n));
+    assert.strictEqual(col.sizeSignal.get(), 7);
+    assert.strictEqual(col.indexedSizeSignal.get(), 6);
+
+    // Paginated range(2, 2) => ranks [2, 3] => ids [3, 4]
+    const page2 = col.range(2, 2);
+    const page2Updates: number[][] = [];
+    const stopPage2 = page2.subscribe((rows) => page2Updates.push(rows.map((r) => r.id)));
+    assert.deepStrictEqual(
+      page2.get().map((r) => r.id),
+      [3, 4],
+    );
+
+    // Updating item strictly after right boundary (id=6: 50 -> 60) must be O(1) pruned (no emission)
+    col.upsert({ id: 6, score: 60, active: true });
+    assert.strictEqual(page2Updates.length, 0);
+
+    // Updating item strictly before left boundary without changing rank (id=1: 500 -> 510) is pruned
+    col.upsert({ id: 1, score: 510, active: true });
+    assert.strictEqual(page2Updates.length, 0);
+
+    // Filtered range
+    const evenPage = col.range(1, 2, { filter: (r) => r.id % 2 === 0 });
+    assert.deepStrictEqual(
+      evenPage.get().map((r) => r.id),
+      [4, 6],
+    );
+
+    // Per-item signal fires ONLY when its bound key changes
+    const item3 = col.item(3);
+    const item3Seen: Array<number | undefined> = [];
+    const stopItem3 = item3.subscribe((r) => item3Seen.push(r?.score));
+    assert.strictEqual(item3.get()?.score, 300);
+    col.upsert({ id: 5, score: 110, active: true }); // unrelated key
+    assert.deepStrictEqual(item3Seen, []);
+    col.upsert({ id: 3, score: 350, active: true });
+    assert.deepStrictEqual(item3Seen, [350]);
+
+    // Optimistic itemAtom(id) composes cleanly with OptimisticLayer (rebase + revert + settle)
+    const row6Atom = col.itemAtom(6);
+    const top2 = col.topK(2);
+    const stopTop2 = top2.subscribe(() => {});
+    const layer = createOptimisticLayer(sc);
+    layer.update(row6Atom, (prev) => ({
+      id: 6,
+      score: (prev?.score ?? 0) + 1000,
+      active: true,
+    }));
+    // Optimistic score 1060 promotes id=6 straight to rank 0!
+    assert.strictEqual(top2.get()[0]!.id, 6);
+    assert.strictEqual(col.get(6)?.score, 1060);
+
+    // Server push to id=6 rebases active optimistic intent (200 + 1000 = 1200)
+    col.upsert({ id: 6, score: 200, active: true });
+    assert.strictEqual(col.get(6)?.score, 1200);
+    assert.strictEqual(top2.get()[0]!.id, 6);
+
+    // Failed settle rolls back collection index + Top-K atomically
+    assert.throws(() => {
+      layer.settle(() => {
+        col.upsert({ id: 6, score: 9999, active: true });
+        throw new Error('col-settle-boom');
+      });
+    }, /col-settle-boom/);
+    assert.strictEqual(col.get(6)?.score, 200);
+    assert.strictEqual(top2.get()[0]!.id, 1);
+
+    // Optimistic insert of missing row + revert removes it cleanly
+    const row99Atom = col.itemAtom(99);
+    const layer2 = createOptimisticLayer(sc);
+    layer2.update(row99Atom, () => ({ id: 99, score: 800, active: true }));
+    assert.strictEqual(col.size, 8);
+    assert.strictEqual(top2.get()[0]!.id, 99);
+    layer2.revert();
+    assert.strictEqual(col.size, 7);
+    assert.strictEqual(col.has(99), false);
+
+    assert.ok(sizes.includes(8) && sizes.includes(7));
+    assert.ok(idxSizes.includes(7) && idxSizes.includes(6));
+
+    stopTop2();
+    stopItem3();
+    stopPage2();
+    stopSz();
+    stopIdxSz();
+  }
+
+  // 2. @xwire/core/async createResource: race cancellation, refetch, mutate, abort, enabled, SSR hydration
+  {
+    const sc = createScope();
+    const userId = sc.atom(1);
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<(val: string) => void> = [];
+    const rejectors: Array<(err: unknown) => void> = [];
+
+    const res = createResource<string, number>(
+      userId,
+      (id, { signal }) => {
+        signals.push(signal);
+        return new Promise<string>((resolve, reject) => {
+          resolvers.push(resolve);
+          rejectors.push(reject);
+        });
+      },
+      { scope: sc },
+    );
+
+    assert.strictEqual(res.status.get(), 'pending');
+    assert.strictEqual(res.loading.get(), true);
+    assert.strictEqual(signals.length, 1);
+    assert.strictEqual(signals[0]!.aborted, false);
+
+    // Source changes before request 1 finishes -> request 1 aborted; stale resolution ignored!
+    userId.set(2);
+    assert.strictEqual(signals[0]!.aborted, true);
+    assert.strictEqual(signals.length, 2);
+    resolvers[0]!('stale-user-1');
+    await Promise.resolve();
+    assert.strictEqual(res.status.get(), 'pending');
+    assert.strictEqual(res.data.get(), undefined);
+
+    // Request 2 resolves -> ready!
+    resolvers[1]!('user-2');
+    await Promise.resolve();
+    assert.strictEqual(res.status.get(), 'ready');
+    assert.strictEqual(res.data.get(), 'user-2');
+    assert.strictEqual(res.loading.get(), false);
+
+    // Manual refetch keeps previousData with isRefetching=true and handles rejection cleanly
+    const refetchPromise = res.refetch();
+    assert.strictEqual(res.get().isRefetching, true);
+    assert.strictEqual(res.data.get(), 'user-2');
+    rejectors[2]!(new Error('net-err'));
+    await refetchPromise;
+    assert.strictEqual(res.status.get(), 'error');
+    assert.match((res.error.get() as Error).message, /net-err/);
+    assert.strictEqual(res.data.get(), 'user-2');
+
+    // mutate() cancels in-flight fetch and updates data synchronously
+    void res.refetch();
+    assert.strictEqual(res.loading.get(), true);
+    res.mutate('patched-user-2');
+    assert.strictEqual(signals[3]!.aborted, true);
+    assert.strictEqual(res.status.get(), 'ready');
+    assert.strictEqual(res.data.get(), 'patched-user-2');
+
+    // abort() cancels active fetch cleanly
+    void res.refetch();
+    assert.strictEqual(res.loading.get(), true);
+    res.abort();
+    assert.strictEqual(signals[4]!.aborted, true);
+    assert.strictEqual(res.status.get(), 'ready');
+
+    // scope.dispose() aborts active fetch & stops tracking
+    void res.refetch();
+    assert.strictEqual(signals[5]!.aborted, false);
+    sc.dispose();
+    assert.strictEqual(signals[5]!.aborted, true);
+
+    // SSR hydration + enabled gate
+    const ssrScope = createScope({ mode: 'ssr' });
+    let ssrFetchCount = 0;
+    const ssrRes = createResource<string>(
+      () => {
+        ssrFetchCount++;
+        return 'never';
+      },
+      { scope: ssrScope, key: 'profile', initialValue: 'SSR-Ada' },
+    );
+    assert.strictEqual(ssrFetchCount, 0);
+    assert.strictEqual(ssrRes.data.get(), 'SSR-Ada');
+    const snap = dehydrate(ssrScope);
+    assert.deepStrictEqual(snap, { profile: 'SSR-Ada' });
+
+    const cliScope = createScope();
+    hydrate(cliScope, snap);
+    let cliFetchCount = 0;
+    const cliRes = createResource<string>(
+      () => {
+        cliFetchCount++;
+        return 'Refetched-Ada';
+      },
+      { scope: cliScope, key: 'profile' },
+    );
+    // Hydrated value skips redundant initial fetch
+    assert.strictEqual(cliFetchCount, 0);
+    assert.strictEqual(cliRes.status.get(), 'ready');
+    assert.strictEqual(cliRes.data.get(), 'SSR-Ada');
+    await cliRes.refetch();
+    assert.strictEqual(cliFetchCount, 1);
+    assert.strictEqual(cliRes.data.get(), 'Refetched-Ada');
+    cliScope.dispose();
+  }
+
+  // 3. Protocol: onPushError + retry, Inspector onLayerEvent, createBroadcastAdapter, createStorageAdapter
+  {
+    const sc = createScope();
+    const a = hydratable('k', 0, { scope: sc });
+    const layerEvents: Array<{ action: string; targetCount: number }> = [];
+    const stopInsp = attachInspector(sc, {
+      onLayerEvent(ev) {
+        layerEvents.push({ action: ev.action, targetCount: ev.targetCount });
+      },
+    });
+    const l = createOptimisticLayer(sc);
+    l.update(a, (v) => v + 1);
+    l.revert();
+    const l2 = createOptimisticLayer(sc);
+    l2.update(a, (v) => v + 2);
+    l2.settle(() => a.set(2));
+    assert.deepStrictEqual(layerEvents, [
+      { action: 'update', targetCount: 1 },
+      { action: 'revert', targetCount: 1 },
+      { action: 'update', targetCount: 1 },
+      { action: 'settle', targetCount: 1 },
+    ]);
+    stopInsp();
+
+    // SyncBridge onPushError with retry()
+    let attempts = 0;
+    let savedRetry: (() => void) | undefined;
+    const pushedVals: unknown[] = [];
+    const bridge = createSyncBridge(
+      sc,
+      {
+        push(patches) {
+          attempts++;
+          if (attempts === 1) throw new Error('offline');
+          pushedVals.push(patches[0]!.value);
+        },
+        subscribe: () => () => {},
+      },
+      {
+        onPushError(_err, _patches, retry) {
+          savedRetry = retry;
+        },
+      },
+    );
+    a.set(10);
+    assert.strictEqual(attempts, 1);
+    assert.strictEqual(pushedVals.length, 0);
+    assert.ok(savedRetry !== undefined);
+    savedRetry();
+    assert.strictEqual(attempts, 2);
+    assert.deepStrictEqual(pushedVals, [10]);
+    bridge.dispose();
+
+    // createBroadcastAdapter multi-scope tab sync with echo dedup
+    const listenersA = new Set<(ev: { data: unknown }) => void>();
+    const listenersB = new Set<(ev: { data: unknown }) => void>();
+    const tab1 = createScope();
+    const tab2 = createScope();
+    const t1Val = hydratable('theme', 'light', { scope: tab1 });
+    const t2Val = hydratable('theme', 'light', { scope: tab2 });
+    const b1 = createSyncBridge(
+      tab1,
+      createBroadcastAdapter('ch', {
+        createChannel: () => mkTestBroadcastChannel(listenersA, listenersB),
+      }),
+    );
+    const b2 = createSyncBridge(
+      tab2,
+      createBroadcastAdapter('ch', {
+        createChannel: () => mkTestBroadcastChannel(listenersB, listenersA),
+      }),
+    );
+    t1Val.set('dark');
+    assert.strictEqual(t2Val.get(), 'dark');
+    b1.dispose();
+    b2.dispose();
+
+    // createStorageAdapter persistence + hydration + storage event sync
+    const mem = new Map<string, string>();
+    const storageListeners = new Set<
+      (ev: { key?: string | null; newValue?: string | null }) => void
+    >();
+    const storageLike = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        mem.set(k, v);
+      },
+    };
+    const eventTarget = {
+      addEventListener: (
+        _t: 'storage',
+        fn: (ev: { key?: string | null; newValue?: string | null }) => void,
+      ) => storageListeners.add(fn),
+      removeEventListener: (
+        _t: 'storage',
+        fn: (ev: { key?: string | null; newValue?: string | null }) => void,
+      ) => storageListeners.delete(fn),
+    };
+    const s1 = createScope();
+    const s1Count = hydratable('count', 1, { scope: s1 });
+    const sb1 = createSyncBridge(
+      s1,
+      createStorageAdapter(storageLike, 'app_state', { eventTarget }),
+    );
+    s1Count.set(77);
+    assert.ok(mem.has('app_state'));
+    sb1.dispose();
+
+    // New scope hydrates from storage on subscribe and receives external storage events
+    const s2 = createScope();
+    const s2Count = hydratable('count', 0, { scope: s2 });
+    const sb2 = createSyncBridge(
+      s2,
+      createStorageAdapter(storageLike, 'app_state', { eventTarget }),
+    );
+    assert.strictEqual(s2Count.get(), 77);
+    for (const fn of storageListeners) {
+      fn({
+        key: 'app_state',
+        newValue: JSON.stringify({ __txId: 'other_tab_1', data: { count: 88 } }),
+      });
+    }
+    assert.strictEqual(s2Count.get(), 88);
+    sb2.dispose();
+    // Ensure StatePatch import used cleanly
+    const patchCheck: StatePatch = { key: 'k', value: 1, origin: 'local', txId: 't1' };
+    assert.strictEqual(patchCheck.key, 'k');
+  }
+
+  // 4. Optics maxEntries LRU eviction + focus(objectStore, ...path) OptimisticLayer + ObjectStore/DeepStore deleteKey
+  {
+    const sc = createScope();
+    const map = createAtomMap<string, number>(sc, () => 0, { eviction: 'none', maxEntries: 2 });
+    const k1 = map.get('k1');
+    const stopK1 = k1.subscribe(() => {}); // watched -> protected from LRU eviction!
+    map.set('k2', 2);
+    map.set('k3', 3); // evicts unwatched k2, keeps watched k1 and new k3
+    assert.strictEqual(map.has('k1'), true);
+    assert.strictEqual(map.has('k2'), false);
+    assert.strictEqual(map.has('k3'), true);
+    stopK1();
+
+    // focus(objectStore, ...path) lifts cleanly into OptimisticLayer
+    const objStore = createObjectStore<{ user: { name: string }; extra?: number }>(sc, {
+      user: { name: 'Ada' },
+      extra: 42,
+    });
+    const nameLens = focus(objStore, 'user', 'name');
+    const layer = createOptimisticLayer(sc);
+    layer.update(nameLens, () => 'Optimistic-Grace');
+    assert.strictEqual(nameLens.get(), 'Optimistic-Grace');
+    assert.strictEqual(objStore.get().user.name, 'Optimistic-Grace');
+    layer.revert();
+    assert.strictEqual(objStore.get().user.name, 'Ada');
+
+    // ObjectStore.deleteKey removes own property and notifies field & presence watchers
+    const extraSeen: Array<boolean> = [];
+    const stopExtra = objStore.subscribeField(
+      (s) => 'extra' in s,
+      (v) => extraSeen.push(v),
+    );
+    objStore.deleteKey('extra');
+    assert.strictEqual('extra' in objStore.get(), false);
+    assert.deepStrictEqual(extraSeen, [false]);
+    stopExtra();
+
+    // ObjectStore.deleteKey inside Draft
+    objStore.setKey('extra', 100);
+    const draft = createDraft(sc);
+    draft.run(() => {
+      objStore.deleteKey('extra');
+      assert.strictEqual('extra' in objStore.get(), false);
+    });
+    assert.strictEqual(objStore.get().extra, 100);
+    draft.commit();
+    assert.strictEqual('extra' in objStore.get(), false);
+
+    // DeepStore.deleteKey removes own property and notifies PathTrie selectors
+    const deep = createDeepStore<{ a: number; b?: { c: number } }>(sc, { a: 1, b: { c: 5 } });
+    const hasB = deep.select((s) => 'b' in s);
+    const bVal = deep.select((s) => s.b?.c);
+    const bEvents: Array<number | undefined> = [];
+    const stopB = bVal.subscribe((v) => bEvents.push(v));
+    assert.strictEqual(hasB.get(), true);
+    deep.deleteKey('b');
+    assert.strictEqual('b' in deep.get(), false);
+    assert.strictEqual(hasB.get(), false);
+    assert.deepStrictEqual(bEvents, [undefined]);
+    stopB();
+  }
+}
+
+export async function test19OpticsCollectionsObjectCompatEdgeCases(): Promise<void> {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
   testObjectAndCompatEdgeCases();
@@ -1285,4 +1735,5 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testThrowingErrorReporterIsolation();
   testP0CoreAndSubpathDefectRegressions();
   testP1LifecycleEffectsAndGuards();
+  await testP2CollectionsAsyncProtocolDx();
 }

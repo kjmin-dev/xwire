@@ -329,3 +329,181 @@ fn conformance_unsigned_hydration_is_lossless() {
     }
     assert_eq!(dehydrate_json(&scope), json);
 }
+
+#[test]
+fn conformance_collection_range_vectors() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Item {
+        id: i64,
+        score: i64,
+        active: bool,
+    }
+
+    fn parse_item(v: &WireValue) -> Item {
+        let obj = v.as_object().unwrap();
+        Item {
+            id: obj.get("id").unwrap().as_i64().unwrap(),
+            score: obj.get("score").unwrap().as_i64().unwrap(),
+            active: obj.get("active").unwrap().as_bool().unwrap(),
+        }
+    }
+
+    let root = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
+    let cases = root
+        .as_object()
+        .unwrap()
+        .get("collectionRangeCases")
+        .unwrap()
+        .as_array()
+        .unwrap();
+
+    for case in cases {
+        let obj = case.as_object().unwrap();
+        let name = obj.get("name").unwrap().as_str().unwrap();
+        let offset = usize::try_from(obj.get("offset").unwrap().as_i64().unwrap()).unwrap();
+        let limit = usize::try_from(obj.get("limit").unwrap().as_i64().unwrap()).unwrap();
+        let min_score = obj.get("minScore").unwrap().as_i64().unwrap();
+
+        let scope = Scope::new();
+        let col = ReactiveCollection::with_filter(
+            &scope,
+            |r: &Item| r.id,
+            |a, b| b.score.cmp(&a.score),
+            move |r| r.active && r.score >= min_score,
+        );
+        let range_sig = col.range_signal(offset, limit);
+        let _sub = scope.subscribe(range_sig, |_| {});
+
+        let initial: Vec<Item> = obj
+            .get("initial")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(parse_item)
+            .collect();
+        col.upsert_many(initial);
+
+        let expected_init: Vec<i64> = obj
+            .get("expectedInitialRange")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let got_init: Vec<i64> = scope.get(range_sig).into_iter().map(|r| r.id).collect();
+        assert_eq!(got_init, expected_init, "case '{name}' initial range");
+
+        for m in obj.get("mutations").unwrap().as_array().unwrap() {
+            let mo = m.as_object().unwrap();
+            match mo.get("op").unwrap().as_str().unwrap() {
+                "upsert" => col.upsert(parse_item(mo.get("item").unwrap())),
+                "delete" => {
+                    let id = mo.get("id").unwrap().as_i64().unwrap();
+                    col.delete(&id);
+                }
+                other => panic!("unknown range mutation '{other}'"),
+            }
+        }
+
+        let expected_final: Vec<i64> = obj
+            .get("expectedFinalRange")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let got_final: Vec<i64> = scope.get(range_sig).into_iter().map(|r| r.id).collect();
+        assert_eq!(got_final, expected_final, "case '{name}' final range");
+    }
+}
+
+#[test]
+fn conformance_sync_bridge_echo_dedupe_vectors() {
+    use core::cell::RefCell;
+    use std::rc::Rc;
+
+    struct EchoTestAdapter {
+        last_tx: Rc<RefCell<String>>,
+        remote_cb: Rc<RefCell<Option<Box<dyn Fn(&[StatePatch])>>>>,
+    }
+
+    impl SyncAdapter for EchoTestAdapter {
+        fn push(&self, patches: &[StatePatch]) {
+            if let Some(first) = patches.first() {
+                *self.last_tx.borrow_mut() = first.tx_id.clone();
+            }
+        }
+
+        fn subscribe(&self, on_remote: Box<dyn Fn(&[StatePatch])>) -> crosswire::core::CleanupFn {
+            *self.remote_cb.borrow_mut() = Some(on_remote);
+            let slot = Rc::clone(&self.remote_cb);
+            Box::new(move || {
+                *slot.borrow_mut() = None;
+            })
+        }
+    }
+
+    let root = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
+    let cases = root
+        .as_object()
+        .unwrap()
+        .get("syncBridgeEchoDedupeCases")
+        .unwrap()
+        .as_array()
+        .unwrap();
+
+    for case in cases {
+        let obj = case.as_object().unwrap();
+        let name = obj.get("name").unwrap().as_str().unwrap();
+        let key = obj.get("key").unwrap().as_str().unwrap();
+        let initial = obj.get("initial").unwrap().as_i64().unwrap();
+        let local_write = obj.get("localWrite").unwrap().as_i64().unwrap();
+        let echo_value = obj.get("echoValue").unwrap().as_i64().unwrap();
+        let remote_tx_id = obj.get("remoteTxId").unwrap().as_str().unwrap().to_owned();
+        let remote_value = obj.get("remoteValue").unwrap().as_i64().unwrap();
+        let exp_after_echo = obj.get("expectedAfterEcho").unwrap().as_i64().unwrap();
+        let exp_after_remote = obj.get("expectedAfterRemote").unwrap().as_i64().unwrap();
+
+        let scope = Scope::new();
+        let a = hydratable(&scope, key, initial);
+        let last_tx = Rc::new(RefCell::new(String::new()));
+        let remote_cb: Rc<RefCell<Option<Box<dyn Fn(&[StatePatch])>>>> =
+            Rc::new(RefCell::new(None));
+        let mut bridge = create_sync_bridge(
+            &scope,
+            EchoTestAdapter {
+                last_tx: Rc::clone(&last_tx),
+                remote_cb: Rc::clone(&remote_cb),
+            },
+            SyncBridgeOptions::new(),
+        );
+
+        scope.set(a, local_write);
+        let echoed_tx = last_tx.borrow().clone();
+        assert_ne!(echoed_tx, "");
+
+        if let Some(cb) = remote_cb.borrow().as_ref() {
+            cb(&[StatePatch {
+                key: key.to_owned(),
+                value: WireValue::Int(echo_value),
+                origin: PatchOrigin::Remote,
+                tx_id: echoed_tx,
+            }]);
+        }
+        assert_eq!(scope.get(a), exp_after_echo, "case '{name}' after echo");
+
+        if let Some(cb) = remote_cb.borrow().as_ref() {
+            cb(&[StatePatch {
+                key: key.to_owned(),
+                value: WireValue::Int(remote_value),
+                origin: PatchOrigin::Remote,
+                tx_id: remote_tx_id,
+            }]);
+        }
+        assert_eq!(scope.get(a), exp_after_remote, "case '{name}' after remote");
+        bridge.dispose();
+    }
+}

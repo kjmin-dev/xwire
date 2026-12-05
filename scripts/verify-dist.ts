@@ -405,8 +405,9 @@ import { createDraft, createOptimisticLayer, runOptimistic, StmConflictError } f
 import { createAtomMap, focus, type DeepPath, type DeepValue } from '@xwire/core/optics';
 import { createObjectStore } from '@xwire/core/object';
 import { createDeepStore } from '@xwire/core/compat';
-import { attachInspector, createSyncBridge, fromExternalSource } from '@xwire/core/protocol';
+import { attachInspector, createBroadcastAdapter, createStorageAdapter, createSyncBridge, fromExternalSource } from '@xwire/core/protocol';
 import { createCollection } from '@xwire/core/collections';
+import { createResource } from '@xwire/core/async';
 
 const scope = createScope();
 const count: Atom<number> = atom(1, { scope });
@@ -456,9 +457,16 @@ const col = createCollection({
   compare: (a, b) => b.score - a.score,
 });
 const top = col.topK(5);
+const page = col.range(0, 5);
+const rowSig = col.item(1);
+const rowAtom = col.itemAtom(1);
+const res = createResource(count, (n) => n * 2, { scope });
+const bc = createBroadcastAdapter('xwire-test');
+const st = createStorageAdapter(undefined, 'xwire-key');
 
 export {
   StmConflictError,
+  bc,
   bridge,
   deepStore,
   doubled,
@@ -469,7 +477,12 @@ export {
   nameLens,
   namePath,
   objStore,
+  page,
+  res,
+  rowAtom,
+  rowSig,
   runOptimistic,
+  st,
   top,
   unsubInsp,
 };
@@ -480,6 +493,7 @@ import { atom, computed, createScope, type Atom, type Computed } from '@xwire/co
 import {
   ScopeProvider,
   SelectorStabilizer,
+  useAtom as useReactAtom,
   useAtomValue,
   useDeferredAtomValue,
   useDeferredSignal,
@@ -498,6 +512,7 @@ import {
 import {
   ScopeContext,
   ScopeProvider as SolidScopeProvider,
+  useAtom as useSolidAtom,
   useSelector as useSolidSelector,
   useSignal as useSolidSignal,
   type MaybeAccessor,
@@ -527,6 +542,7 @@ const vueModel: Ref<number> = useVueAtom(count, scope);
 const vueName: ComputedRef<string> = useVueSelector(nested, (s) => s.user.name);
 const solidSource: MaybeAccessor<Atom<number>> = () => count;
 const solidCount: Accessor<number> = useSolidSignal(solidSource, scope);
+const [solidAtomVal, setSolidAtomVal] = useSolidAtom(count, scope);
 const solidName: Accessor<string> = useSolidSelector(nested, (s) => s.user.name);
 const svelteCount: SignalRef<number> = useSvelteSignal(() => count, scope);
 const svelteModel: AtomRef<number> = useSvelteAtom(count, scope);
@@ -543,6 +559,8 @@ export {
   VueScopeProvider,
   provideSvelteScope,
   provideVueScope,
+  solidAtomVal,
+  setSolidAtomVal,
   solidCount,
   solidName,
   svelteCount,
@@ -553,6 +571,7 @@ export {
   useAtomValue,
   useDeferredAtomValue,
   useDeferredSignal,
+  useReactAtom,
   useSelector,
   useSignal,
   useStoreScope,

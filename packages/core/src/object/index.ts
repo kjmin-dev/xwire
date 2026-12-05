@@ -20,6 +20,7 @@ export interface ObjectStore<T extends Record<string, any>> extends Atom<T> {
   set(next: T | ((prev: T) => T)): void;
   setValue(value: T): void;
   setKey<K extends keyof T>(key: K, value: T[K]): void;
+  deleteKey(key: keyof T): void;
   field<K extends keyof T>(key: K): Atom<T[K]>;
   subscribeField<R>(
     selector: (state: T) => R,
@@ -297,6 +298,10 @@ class ObjectStoreImpl<T extends Record<string, any>>
     applyFullSet(this, next);
   }
 
+  _liftField(key: PropertyKey): AtomNode<any> {
+    return this.field(key as keyof T) as AtomNode<any>;
+  }
+
   get(): T {
     const d = this._sc._draft;
     if (d !== undefined) return d.readStore(this);
@@ -402,6 +407,68 @@ class ObjectStoreImpl<T extends Record<string, any>>
       return;
     }
 
+    if (onSW !== undefined) {
+      this._sc.batch(() => {
+        bumpRoot(this);
+        onSW(this, prevSnap, nextSnap);
+      });
+      return;
+    }
+    bumpRoot(this);
+  }
+
+  deleteKey(key: keyof T): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      const dk = normKey(key);
+      d.writeStore(this, (prev) => {
+        if (!Object.hasOwn(prev, dk)) return prev;
+        const copy = { ...prev } as Record<PropertyKey, unknown>;
+        delete copy[dk];
+        return copy as T;
+      });
+      return;
+    }
+    const k = normKey(key);
+    if (!Object.hasOwn(this._d, k)) return;
+    let atom: AtomNode<any> | undefined;
+    if (this._la !== undefined && this._lk === k) {
+      atom = this._la;
+    } else {
+      const idx = this._ki.get(k);
+      if (idx !== undefined) {
+        atom = this._as[idx]!;
+        this._lk = k;
+        this._la = atom;
+      }
+    }
+    const onSW = this._sc._inst?.onStoreWrite;
+    const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
+    cloneIfShared(this);
+    delete (this._d as Record<PropertyKey, unknown>)[k];
+    this._cv++;
+    const nextSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
+
+    if (atom !== undefined) {
+      this._sc.batch(() => {
+        const prevVer = atom._version;
+        this._sy = true;
+        try {
+          atom.setValue(undefined);
+        } finally {
+          this._sy = false;
+        }
+        if (atom._val === undefined) {
+          if (atom._version === prevVer) emitAtom(atom, undefined);
+        } else {
+          cloneIfShared(this);
+          defineProp(this._d, k, atom._val);
+        }
+        bumpRoot(this);
+        if (onSW !== undefined) onSW(this, prevSnap, nextSnap);
+      });
+      return;
+    }
     if (onSW !== undefined) {
       this._sc.batch(() => {
         bumpRoot(this);

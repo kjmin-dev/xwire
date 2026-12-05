@@ -94,6 +94,7 @@ export interface ScopeInstrumentation {
   onCompute?: (comp: ComputedNode<any>, changed: boolean, durationMs: number) => void;
   onFlush?: (effectCount: number) => void;
   onError?: (err: unknown, source: 'compute' | 'effect' | 'flushHook') => void;
+  onLayerEvent?: (type: 'update' | 'revert' | 'settle', targetCount: number) => void;
 }
 
 type HookEntry = [WatchedHook[], UnwatchedHook[], CleanupFn[]];

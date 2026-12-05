@@ -255,16 +255,21 @@ class OptimisticLayerImpl implements OptimisticLayer {
       (this._ts ??= new Set([t0])).add(atom);
     }
     applyAtomEffectiveValue(atom, nextEff);
+    this._sc._inst?.onLayerEvent?.('update', this._ts !== undefined ? this._ts.size : 1);
   }
 
   revert(): void {
     if (!this._a) return;
     this._a = false;
     const t0 = this._t0;
-    if (t0 === undefined) return;
+    if (t0 === undefined) {
+      this._sc._inst?.onLayerEvent?.('revert', 0);
+      return;
+    }
     this._t0 = undefined;
     const ts = this._ts;
     this._ts = undefined;
+    const count = ts !== undefined ? ts.size : 1;
     const sc = this._sc;
     sc._batchDepth++;
     try {
@@ -277,6 +282,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
           ts.clear();
         }
       }
+      sc._inst?.onLayerEvent?.('revert', count);
     } finally {
       endBatch(sc);
     }
@@ -375,6 +381,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
         }
       }
 
+      const settledCount = ts !== undefined ? ts.size : t0 !== undefined ? 1 : 0;
       if (ts === undefined) {
         if (t0 !== undefined) finishSettleAtom(t0);
       } else {
@@ -384,6 +391,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
           ts.clear();
         }
       }
+      sc._inst?.onLayerEvent?.('settle', settledCount);
     } finally {
       endBatch(sc);
     }

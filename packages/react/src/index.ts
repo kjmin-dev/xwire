@@ -15,6 +15,7 @@ import {
   type EqualityFn,
   type ReactiveScope,
   type ReadableSignal,
+  type WritableSignal,
 } from '@xwire/core';
 import { SelectorStabilizer } from './stabilizer.ts';
 
@@ -55,6 +56,20 @@ export function useSignal<T>(signal: ReadableSignal<T>, scope?: ReactiveScope): 
 }
 
 export const useAtomValue: typeof useSignal = useSignal;
+
+export function useAtom<T>(
+  signal: WritableSignal<T>,
+  scope?: ReactiveScope,
+): readonly [T, (next: T | ((prev: T) => T)) => void] {
+  const value = useSignal(signal, scope);
+  const set = useCallback(
+    (next: T | ((prev: T) => T)) => {
+      signal.set(next);
+    },
+    [signal],
+  );
+  return [value, set];
+}
 
 export function useDeferredSignal<T>(
   signal: ReadableSignal<T>,

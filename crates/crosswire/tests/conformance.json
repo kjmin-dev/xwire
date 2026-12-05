@@ -142,6 +142,44 @@
       "expectedFinalTopK": [1, 2]
     }
   ],
+  "collectionRangeCases": [
+    {
+      "name": "paginated_window_shift_pruning_and_edge_offsets",
+      "offset": 2,
+      "limit": 3,
+      "minScore": 50,
+      "initial": [
+        { "id": 1, "score": 500, "active": true },
+        { "id": 2, "score": 400, "active": true },
+        { "id": 3, "score": 300, "active": true },
+        { "id": 4, "score": 200, "active": true },
+        { "id": 5, "score": 150, "active": true },
+        { "id": 6, "score": 100, "active": true },
+        { "id": 7, "score": 10, "active": true }
+      ],
+      "expectedInitialRange": [3, 4, 5],
+      "mutations": [
+        { "op": "upsert", "item": { "id": 6, "score": 120, "active": true } },
+        { "op": "upsert", "item": { "id": 8, "score": 600, "active": true } },
+        { "op": "delete", "id": 4 },
+        { "op": "upsert", "item": { "id": 7, "score": 250, "active": true } }
+      ],
+      "expectedFinalRange": [2, 3, 7]
+    }
+  ],
+  "syncBridgeEchoDedupeCases": [
+    {
+      "name": "echoed_local_tx_ignored_while_distinct_remote_tx_applies",
+      "key": "counter",
+      "initial": 1,
+      "localWrite": 5,
+      "echoValue": 999,
+      "remoteTxId": "srv_remote_1",
+      "remoteValue": 42,
+      "expectedAfterEcho": 5,
+      "expectedAfterRemote": 42
+    }
+  ],
   "wireFixtures": {
     "unsignedJson": "{\"firstString\":\"9007199254740992\",\"max\":\"18446744073709551615\",\"safe\":9007199254740991,\"upper\":\"9223372036854775808\"}",
     "hydratedJson": "{\"count\":42,\"enabled\":true,\"user\":\"Ada\"}",

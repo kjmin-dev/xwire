@@ -111,6 +111,7 @@ async function verifyRuntimeExportsAndSmoke() {
   const compat = await import('@xwire/core/compat');
   const protocol = await import('@xwire/core/protocol');
   const collections = await import('@xwire/core/collections');
+  const asyncMod = await import('@xwire/core/async');
   const react = await import('@xwire/react');
   const vue = await import('@xwire/vue');
   const solid = SUPPORTS_SOLID ? await import('@xwire/solid') : undefined;
@@ -145,15 +146,23 @@ async function verifyRuntimeExportsAndSmoke() {
     {
       pkgName: '@xwire/core/protocol',
       mod: protocol,
-      names: ['attachInspector', 'createSyncBridge', 'fromExternalSource'],
+      names: [
+        'attachInspector',
+        'createBroadcastAdapter',
+        'createStorageAdapter',
+        'createSyncBridge',
+        'fromExternalSource',
+      ],
     },
     { pkgName: '@xwire/core/collections', mod: collections, names: ['createCollection'] },
+    { pkgName: '@xwire/core/async', mod: asyncMod, names: ['createResource'] },
     {
       pkgName: '@xwire/react',
       mod: react,
       names: [
         'ScopeProvider',
         'SelectorStabilizer',
+        'useAtom',
         'useAtomValue',
         'useDeferredAtomValue',
         'useDeferredSignal',
@@ -198,6 +207,7 @@ async function verifyRuntimeExportsAndSmoke() {
       names: [
         'ScopeContext',
         'ScopeProvider',
+        'useAtom',
         'useAtomValue',
         'useSelector',
         'useSignal',
@@ -348,6 +358,18 @@ async function verifyRuntimeExportsAndSmoke() {
     top2.get().map((r) => r.id),
     [2, 3],
   );
+  assert.deepStrictEqual(
+    col.getRange(1, 2).map((r) => r.id),
+    [3, 1],
+  );
+  assert.strictEqual(col.sizeSignal.get(), 3);
+
+  // 8b) @xwire/core/async
+  const resSrc = scope.atom(10);
+  const resource = asyncMod.createResource(resSrc, (n) => n * 2, { scope });
+  assert.strictEqual(resource.status.get(), 'ready');
+  assert.strictEqual(resource.data.get(), 20);
+  resource.dispose();
   col.upsert({ id: 4, score: 100 });
   assert.deepStrictEqual(
     top2.get().map((r) => r.id),

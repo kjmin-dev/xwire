@@ -383,3 +383,55 @@ fn external_source_reverts_to_polling_after_failed_startup() {
     assert_eq!(scope.get(external), 2);
     assert_eq!(scope.live_node_count(), 1);
 }
+
+#[test]
+fn sync_bridge_dedupes_echoed_tx_ids_and_honors_opt_out() {
+    let scope = Scope::new();
+    let a = hydratable(&scope, "v", 1i64);
+    let adapter = MockSyncAdapter::new();
+    let mut bridge = create_sync_bridge(&scope, adapter.clone(), SyncBridgeOptions::new());
+
+    scope.set(a, 10);
+    let pushed = adapter.pushed.borrow().clone();
+    assert_eq!(pushed.len(), 1);
+    let tx_id = pushed[0][0].tx_id.clone();
+
+    // Echoed patch with same tx_id is suppressed
+    adapter.emit_remote(&[StatePatch {
+        key: "v".into(),
+        value: WireValue::Int(999),
+        origin: PatchOrigin::Remote,
+        tx_id,
+    }]);
+    assert_eq!(scope.get(a), 10);
+
+    // Distinct remote tx_id applies normally
+    adapter.emit_remote(&[StatePatch {
+        key: "v".into(),
+        value: WireValue::Int(42),
+        origin: PatchOrigin::Remote,
+        tx_id: "srv_1".into(),
+    }]);
+    assert_eq!(scope.get(a), 42);
+    bridge.dispose();
+
+    // Opting out with `dedupe_tx_ids(false)` allows echoed tx_id through
+    let scope2 = Scope::new();
+    let b = hydratable(&scope2, "v", 1i64);
+    let adapter2 = MockSyncAdapter::new();
+    let mut bridge2 = create_sync_bridge(
+        &scope2,
+        adapter2.clone(),
+        SyncBridgeOptions::new().dedupe_tx_ids(false),
+    );
+    scope2.set(b, 5);
+    let tx2 = adapter2.pushed.borrow()[0][0].tx_id.clone();
+    adapter2.emit_remote(&[StatePatch {
+        key: "v".into(),
+        value: WireValue::Int(77),
+        origin: PatchOrigin::Remote,
+        tx_id: tx2,
+    }]);
+    assert_eq!(scope2.get(b), 77);
+    bridge2.dispose();
+}

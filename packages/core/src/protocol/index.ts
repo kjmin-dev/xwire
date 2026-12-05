@@ -57,6 +57,8 @@ export interface SyncBridgeOptions {
   atoms?: Record<string, WritableSignal<any>>;
   filter?: (key: string) => boolean;
   createTxId?: () => string;
+  dedupeTxIds?: boolean;
+  onPushError?: (error: unknown, patches: readonly StatePatch[], retry: () => void) => void;
 }
 
 export interface SyncBridgeHandle {
@@ -91,10 +93,18 @@ export interface FlushTraceEvent {
   readonly effectCount: number;
 }
 
+export interface LayerTraceEvent {
+  readonly type: 'layer';
+  readonly scope: ReactiveScope;
+  readonly action: 'update' | 'revert' | 'settle';
+  readonly targetCount: number;
+}
+
 export interface InspectorHook {
   onWrite?: (event: WriteTraceEvent) => void;
   onCompute?: (event: ComputeTraceEvent) => void;
   onFlush?: (event: FlushTraceEvent) => void;
+  onLayerEvent?: (event: LayerTraceEvent) => void;
   onError?: (error: unknown, source: 'compute' | 'effect' | 'flushHook') => void;
 }
 
@@ -179,7 +189,14 @@ export function fromExternalSource<TView>(
   return new ExternalSourceNode<TView>(sc, source, eq);
 }
 
-const HOOK_KEYS = ['onWrite', 'onStoreWrite', 'onCompute', 'onFlush', 'onError'] as const;
+const HOOK_KEYS = [
+  'onWrite',
+  'onStoreWrite',
+  'onCompute',
+  'onFlush',
+  'onError',
+  'onLayerEvent',
+] as const;
 type HookKey = (typeof HOOK_KEYS)[number];
 type AnyFn = (...args: any[]) => void;
 
@@ -239,7 +256,14 @@ function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Un
   let hub = _hubs.get(sc);
   if (hub === undefined) {
     hub = {
-      h: { onWrite: [], onStoreWrite: [], onCompute: [], onFlush: [], onError: [] },
+      h: {
+        onWrite: [],
+        onStoreWrite: [],
+        onCompute: [],
+        onFlush: [],
+        onError: [],
+        onLayerEvent: [],
+      },
       inst: {},
     };
     _hubs.set(sc, hub);
@@ -338,6 +362,17 @@ export function attachInspector(
       fn(err, source);
     };
   }
+  if (insp.onLayerEvent !== undefined) {
+    const fn = insp.onLayerEvent;
+    hooks.onLayerEvent = (action, targetCount) => {
+      fn({
+        type: 'layer',
+        scope: sc,
+        action,
+        targetCount,
+      });
+    };
+  }
   return registerInstrumentation(sc, hooks);
 }
 
@@ -397,27 +432,72 @@ export function createSyncBridge(
   }
 
   const pending = new Map<string, unknown>();
+  const dedupe = opts?.dedupeTxIds !== false;
+  const onPushError = opts?.onPushError;
+  const sentTxSet = dedupe ? new Set<string>() : undefined;
+  const sentTxRing: string[] | undefined = dedupe ? [] : undefined;
   let applyingRemote = false;
   let disposed = false;
+
+  const recordTxId = (txId: string): void => {
+    if (sentTxSet === undefined || sentTxRing === undefined) return;
+    if (sentTxSet.has(txId)) return;
+    sentTxSet.add(txId);
+    sentTxRing.push(txId);
+    if (sentTxRing.length > 256) {
+      const oldest = sentTxRing.shift();
+      if (oldest !== undefined) sentTxSet.delete(oldest);
+    }
+  };
+
+  const reportError = (err: unknown): void => {
+    try {
+      sc._inst?.onError?.(err, 'flushHook');
+    } catch {
+      // Keep error reporting isolated if a reporter throws.
+    }
+  };
+
+  const dispatchPush = (patches: readonly StatePatch[]): void => {
+    if (disposed) return;
+    const retry = (): void => {
+      dispatchPush(patches);
+    };
+    let res: void | Promise<void>;
+    try {
+      res = adapter.push(patches);
+    } catch (err) {
+      if (onPushError !== undefined) {
+        onPushError(err, patches, retry);
+        reportError(err);
+        return;
+      }
+      throw err;
+    }
+    if (res !== undefined && typeof (res as PromiseLike<void>).then === 'function') {
+      void Promise.resolve(res).catch((err: unknown) => {
+        if (onPushError !== undefined) {
+          try {
+            onPushError(err, patches, retry);
+          } catch {
+            // Isolate user error handler exceptions.
+          }
+        }
+        reportError(err);
+      });
+    }
+  };
 
   const flushPending = (): void => {
     if (disposed || pending.size === 0) return;
     const txId = mkTxId();
+    recordTxId(txId);
     const patches: StatePatch[] = [];
     for (const [key, value] of pending) {
       patches.push({ key, value, origin: 'local', txId });
     }
     pending.clear();
-    const res = adapter.push(patches);
-    if (res !== undefined && typeof (res as PromiseLike<void>).then === 'function') {
-      void Promise.resolve(res).catch((err: unknown) => {
-        try {
-          sc._inst?.onError?.(err, 'flushHook');
-        } catch {
-          // Keep async rejection isolated if an error reporter throws.
-        }
-      });
-    }
+    dispatchPush(patches);
   };
 
   const enqueueKey = (key: string, value: unknown): void => {
@@ -472,6 +552,7 @@ export function createSyncBridge(
     try {
       for (let i = 0; i < patches.length; i++) {
         const patch = patches[i]!;
+        if (sentTxSet !== undefined && sentTxSet.has(patch.txId)) continue;
         const key = patch.key;
         if (filter !== undefined && !filter(key)) continue;
         const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
@@ -512,5 +593,185 @@ export function createSyncBridge(
       flushPending();
     },
     dispose: disposeBridge,
+  };
+}
+
+export interface BroadcastChannelLike {
+  postMessage(message: unknown): void;
+  addEventListener(type: 'message', listener: (ev: { data: unknown }) => void): void;
+  removeEventListener(type: 'message', listener: (ev: { data: unknown }) => void): void;
+  close(): void;
+}
+
+export interface BroadcastAdapterOptions {
+  createChannel?: (name: string) => BroadcastChannelLike;
+}
+
+export function createBroadcastAdapter(
+  channelName: string,
+  options?: BroadcastAdapterOptions,
+): SyncAdapter {
+  const open = (): BroadcastChannelLike | undefined => {
+    if (options?.createChannel !== undefined) return options.createChannel(channelName);
+    const BC = (globalThis as { BroadcastChannel?: new (n: string) => BroadcastChannelLike })
+      .BroadcastChannel;
+    return typeof BC === 'function' ? new BC(channelName) : undefined;
+  };
+  let ch: BroadcastChannelLike | undefined;
+  let subs = 0;
+  const ensure = (): BroadcastChannelLike | undefined => (ch ??= open());
+
+  return {
+    push(patches: readonly StatePatch[]): void {
+      ensure()?.postMessage(patches);
+    },
+    subscribe(onRemote: (patches: readonly StatePatch[]) => void): Unsubscribe {
+      const c = ensure();
+      if (c === undefined) return () => {};
+      subs++;
+      const handler = (ev: { data: unknown }): void => {
+        if (!Array.isArray(ev.data)) return;
+        const out: StatePatch[] = [];
+        for (let i = 0; i < ev.data.length; i++) {
+          const p = ev.data[i] as Partial<StatePatch> | null;
+          if (
+            p !== null &&
+            typeof p === 'object' &&
+            typeof p.key === 'string' &&
+            typeof p.txId === 'string'
+          ) {
+            out.push({ key: p.key, value: p.value, origin: 'remote', txId: p.txId });
+          }
+        }
+        if (out.length > 0) onRemote(out);
+      };
+      c.addEventListener('message', handler);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        c.removeEventListener('message', handler);
+        if (--subs === 0 && ch === c) {
+          ch = undefined;
+          c.close();
+        }
+      };
+    },
+  };
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface StorageEventTargetLike {
+  addEventListener(
+    type: 'storage',
+    listener: (ev: { key?: string | null; newValue?: string | null }) => void,
+  ): void;
+  removeEventListener(
+    type: 'storage',
+    listener: (ev: { key?: string | null; newValue?: string | null }) => void,
+  ): void;
+}
+
+export interface StorageAdapterOptions {
+  serialize?: (value: unknown) => string;
+  deserialize?: (raw: string) => unknown;
+  eventTarget?: StorageEventTargetLike;
+  hydrateOnSubscribe?: boolean;
+}
+
+function parseStorageEnvelope(
+  raw: string,
+  deserialize: (s: string) => unknown,
+): { txId: string; data: Record<string, unknown> } | undefined {
+  try {
+    const parsed = deserialize(raw) as { __txId?: unknown; data?: unknown } | null;
+    if (parsed !== null && typeof parsed === 'object') {
+      if (
+        typeof parsed.__txId === 'string' &&
+        parsed.data !== null &&
+        typeof parsed.data === 'object' &&
+        !Array.isArray(parsed.data)
+      ) {
+        return { txId: parsed.__txId, data: parsed.data as Record<string, unknown> };
+      }
+      if (!Array.isArray(parsed)) {
+        return { txId: 'storage_init', data: parsed };
+      }
+    }
+  } catch {
+    // Ignore malformed persisted payloads.
+  }
+  return undefined;
+}
+
+export function createStorageAdapter(
+  storage: StorageLike | undefined,
+  key: string,
+  options?: StorageAdapterOptions,
+): SyncAdapter {
+  const ser = options?.serialize ?? JSON.stringify;
+  const deser = options?.deserialize ?? JSON.parse;
+  const hydrate = options?.hydrateOnSubscribe !== false;
+
+  return {
+    push(patches: readonly StatePatch[]): void {
+      if (storage === undefined || patches.length === 0) return;
+      const existing = storage.getItem(key);
+      const env = existing !== null ? parseStorageEnvelope(existing, deser) : undefined;
+      const data: Record<string, unknown> = env !== undefined ? { ...env.data } : {};
+      let txId = patches[0]!.txId;
+      for (let i = 0; i < patches.length; i++) {
+        const p = patches[i]!;
+        data[p.key] = p.value;
+        txId = p.txId;
+      }
+      storage.setItem(key, ser({ __txId: txId, data }));
+    },
+    subscribe(onRemote: (patches: readonly StatePatch[]) => void): Unsubscribe {
+      const emitFromRaw = (raw: string | null | undefined): void => {
+        if (raw == null) return;
+        const env = parseStorageEnvelope(raw, deser);
+        if (env === undefined) return;
+        const keys = Object.keys(env.data);
+        if (keys.length === 0) return;
+        const patches: StatePatch[] = [];
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]!;
+          patches.push({ key: k, value: env.data[k], origin: 'remote', txId: env.txId });
+        }
+        onRemote(patches);
+      };
+
+      if (hydrate && storage !== undefined) {
+        emitFromRaw(storage.getItem(key));
+      }
+
+      const maybeTarget = globalThis as {
+        addEventListener?: StorageEventTargetLike['addEventListener'];
+        removeEventListener?: StorageEventTargetLike['removeEventListener'];
+      };
+      const target: StorageEventTargetLike | undefined =
+        options?.eventTarget ??
+        (typeof maybeTarget.addEventListener === 'function' &&
+        typeof maybeTarget.removeEventListener === 'function'
+          ? (maybeTarget as StorageEventTargetLike)
+          : undefined);
+      if (target === undefined) return () => {};
+
+      const handler = (ev: { key?: string | null; newValue?: string | null }): void => {
+        if (ev.key === key) emitFromRaw(ev.newValue);
+      };
+      target.addEventListener('storage', handler);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        target.removeEventListener('storage', handler);
+      };
+    },
   };
 }

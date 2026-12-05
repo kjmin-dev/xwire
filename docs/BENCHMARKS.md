@@ -83,7 +83,7 @@
 
 ## 3. Tree-Shaken Bundle Matrix (`Rolldown --minify` + `gzip` Level 9)
 
-Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**13/13 budgets PASS**, enforced in CI):
+Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**14/14 budgets PASS**, enforced in CI):
 
 | Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | v0.2 Budget (gz) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
@@ -91,17 +91,18 @@ Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**13/13 budg
 | `@tanstack/store (export *)` | 6,885 | 2,344 | - | - | - |
 | **`@xwire/core { atom, computed, subscribe, batch }`** | **9,927** | **3,721** | - | - | **PASS** *(≤3,950 B standalone)* |
 | **`@xwire/core` (`export *`)** | **10,261** | **3,833** | - | - | **PASS** *(≤4,050 B standalone)* |
-| `@xwire/solid` (`external: solid-js`) | 8,829 | 3,390 | 3,559 | **+294 B** | **PASS** *(≤336 B delta)* |
-| `@xwire/vue` (`external: vue`) | 9,023 | 3,497 | 3,654 | **+389 B** | **PASS** *(≤448 B delta)* |
-| `@xwire/svelte` (`external: svelte`) | 9,265 | 3,504 | 3,665 | **+400 B** | **PASS** *(≤460 B delta)* |
-| `@xwire/react` (`external: react`) | 9,645 | 3,680 | 3,844 | **+584 B** | **PASS** *(≤666 B delta)* |
-| `@xwire/core/ssr` | 10,160 | 3,791 | 3,946 | **+686 B** | **PASS** *(≤768 B delta)* |
-| `@xwire/core/optics` | 11,825 | 4,340 | 4,494 | **+1,234 B** | **PASS** *(≤1,382 B delta)* |
-| `@xwire/core/protocol` | 13,270 | 4,823 | 4,972 | **+1,712 B** | **PASS** *(≤1,894 B delta)* |
-| `@xwire/core/object` | 14,474 | 5,027 | 5,177 | **+1,917 B** | **PASS** *(≤2,099 B delta)* |
-| `@xwire/core/compat` | 14,374 | 5,081 | 5,230 | **+1,970 B** | **PASS** *(≤2,150 B delta)* |
-| `@xwire/core/collections` | 15,417 | 5,397 | 5,546 | **+2,286 B** | **PASS** *(≤2,509 B delta)* |
-| `@xwire/core/transactions` | 17,123 | 5,955 | 6,102 | **+2,842 B** | **PASS** *(≤3,123 B delta)* |
+| `@xwire/solid` (`external: solid-js`) | 10,458 | 3,970 | 4,144 | **+311 B** | **PASS** *(≤336 B delta)* |
+| `@xwire/vue` (`external: vue`) | 10,575 | 4,041 | 4,207 | **+374 B** | **PASS** *(≤448 B delta)* |
+| `@xwire/svelte` (`external: svelte`) | 10,811 | 4,058 | 4,231 | **+398 B** | **PASS** *(≤460 B delta)* |
+| `@xwire/react` (`external: react`) | 11,250 | 4,260 | 4,429 | **+596 B** | **PASS** *(≤666 B delta)* |
+| `@xwire/core/ssr` | 11,692 | 4,358 | 4,522 | **+689 B** | **PASS** *(≤768 B delta)* |
+| `@xwire/core/async` | 12,981 | 4,683 | 4,859 | **+1,026 B** | **PASS** *(≤1,150 B delta)* |
+| `@xwire/core/optics` | 14,085 | 5,100 | 5,273 | **+1,440 B** | **PASS** *(≤1,550 B delta)* |
+| `@xwire/core/compat` | 16,390 | 5,736 | 5,906 | **+2,073 B** | **PASS** *(≤2,200 B delta)* |
+| `@xwire/core/object` | 16,846 | 5,767 | 5,937 | **+2,104 B** | **PASS** *(≤2,250 B delta)* |
+| `@xwire/core/protocol` | 17,706 | 6,400 | 6,566 | **+2,733 B** | **PASS** *(≤2,900 B delta)* |
+| `@xwire/core/transactions` | 19,994 | 6,826 | 6,994 | **+3,161 B** | **PASS** *(≤3,350 B delta)* |
+| `@xwire/core/collections` | 22,676 | 7,493 | 7,667 | **+3,834 B** | **PASS** *(≤4,050 B delta)* |
 
 ---
 

@@ -3,13 +3,21 @@ import {
   AtomNode,
   emitAtom,
   endBatch,
+  ensureAtomExt,
   linkDep,
   propagate,
   resolveScope,
   scheduleFlushHook,
+  writeAtomBase,
   type ScopeImpl,
 } from '../core/internal.ts';
-import type { Computed, ReactiveScope, Subscriber, Unsubscribe } from '../core/types.ts';
+import type {
+  Computed,
+  ReactiveScope,
+  Subscriber,
+  Unsubscribe,
+  WritableSignal,
+} from '../core/types.ts';
 
 export interface CollectionOptions<T, K = number> {
   getId: (item: T) => K;
@@ -23,11 +31,20 @@ export interface TopKOptions<T> {
   filter?: (item: T) => boolean;
 }
 
+export type RangeOptions<T> = TopKOptions<T>;
+
 export interface Collection<T, K = number> {
   readonly size: number;
   readonly indexedSize: number;
+  readonly sizeSignal: Computed<number>;
+  readonly indexedSizeSignal: Computed<number>;
   get(id: K): T | undefined;
   has(id: K): boolean;
+  item(id: K): Computed<T | undefined>;
+  itemAtom(id: K): WritableSignal<T | undefined>;
+  values(): IterableIterator<T>;
+  iterSorted(): IterableIterator<T>;
+  [Symbol.iterator](): IterableIterator<T>;
   insert(item: T): void;
   insertMany(items: Iterable<T> | readonly T[]): void;
   upsert(item: T): void;
@@ -42,12 +59,20 @@ export interface Collection<T, K = number> {
     listener: Subscriber<readonly T[]>,
     options?: TopKOptions<T>,
   ): Unsubscribe;
+  range(offset: number, limit: number, options?: RangeOptions<T>): Computed<readonly T[]>;
+  getRange(offset: number, limit: number, options?: RangeOptions<T>): readonly T[];
+  subscribeRange(
+    offset: number,
+    limit: number,
+    listener: Subscriber<readonly T[]>,
+    options?: RangeOptions<T>,
+  ): Unsubscribe;
 }
 
 const BLOCK_TARGET = 128;
 const BLOCK_MAX = 256;
 const BLOCK_MIN = 32;
-const MAX_TOPK_CACHE = 64;
+const MAX_VIEW_CACHE = 64;
 const EMPTY: readonly never[] = /* @__PURE__ */ Object.freeze([]);
 
 function cmpKeys<K>(col: CollectionImpl<any, K>, a: K, b: K): number {
@@ -199,31 +224,44 @@ function buildBulkIndex<T, K>(col: CollectionImpl<T, K>, items: T[]): void {
   col._in = items.length;
 }
 
-function normK(k: number): number {
-  return k > 0 ? Math.floor(k) : 0;
+function normNonNeg(n: number): number {
+  return n > 0 ? Math.floor(n) : 0;
 }
 
-function extractTopK<T, K>(
+function extractRange<T, K>(
   col: CollectionImpl<T, K>,
-  k: number,
+  offset: number,
+  limit: number,
   ef: ((item: T) => boolean) | undefined,
 ): readonly T[] {
-  if (k <= 0 || col._in === 0) return EMPTY;
+  if (limit <= 0 || col._in === 0 || offset >= col._in) return EMPTY;
   const bs = col._bs;
   const out: T[] = [];
+  let skip = offset;
   if (ef === undefined) {
-    for (let bi = 0; bi < bs.length && out.length < k; bi++) {
+    let bi = 0;
+    while (bi < bs.length && skip >= bs[bi]!.length) {
+      skip -= bs[bi]!.length;
+      bi++;
+    }
+    for (; bi < bs.length && out.length < limit; bi++) {
       const blk = bs[bi]!;
-      const need = k - out.length;
-      const take = blk.length < need ? blk.length : need;
-      for (let i = 0; i < take; i++) out.push(blk[i]!);
+      const start = skip;
+      skip = 0;
+      const avail = blk.length - start;
+      const need = limit - out.length;
+      const take = avail < need ? avail : need;
+      for (let i = 0; i < take; i++) out.push(blk[start + i]!);
     }
   } else {
-    for (let bi = 0; bi < bs.length && out.length < k; bi++) {
+    for (let bi = 0; bi < bs.length && out.length < limit; bi++) {
       const blk = bs[bi]!;
-      for (let i = 0; i < blk.length && out.length < k; i++) {
+      for (let i = 0; i < blk.length && out.length < limit; i++) {
         const item = blk[i]!;
-        if (ef(item)) out.push(item);
+        if (ef(item)) {
+          if (skip > 0) skip--;
+          else out.push(item);
+        }
       }
     }
   }
@@ -243,7 +281,7 @@ function arrEq<T>(a: readonly T[], b: readonly T[]): boolean {
 function syncView<T, K>(col: CollectionImpl<T, K>, view: TopKSignal<T, K>, emit: boolean): void {
   view._d = false;
   view._rv = col._ver;
-  const next = extractTopK(col, view._k, view._fl);
+  const next = extractRange(col, view._off, view._k, view._fl);
   if (arrEq(view._val, next)) return;
   if (emit) {
     emitAtom(view, next);
@@ -269,9 +307,20 @@ function couldAffect<T, K>(
   if (!om && !nm) return false;
   const cur = view._val;
   if (cur.length < k) return true;
-  const boundary = cur[k - 1]!;
-  if (om && totalCmp(col, oldItem!, boundary) <= 0) return true;
-  if (nm && totalCmp(col, newItem!, boundary) < 0) return true;
+  const rightBoundary = cur[k - 1]!;
+  // For non-zero offsets, an in-place/strictly-before update that neither enters nor leaves
+  // the prefix before `offset` cannot shift ranks inside [offset, offset + k).
+  if (
+    view._off > 0 &&
+    om &&
+    nm &&
+    totalCmp(col, oldItem!, cur[0]!) < 0 &&
+    totalCmp(col, newItem!, cur[0]!) < 0
+  ) {
+    return false;
+  }
+  if (om && totalCmp(col, oldItem!, rightBoundary) <= 0) return true;
+  if (nm && totalCmp(col, newItem!, rightBoundary) < 0) return true;
   return false;
 }
 
@@ -286,58 +335,117 @@ function markDirtyBatch<T, K>(col: CollectionImpl<T, K>, view: TopKSignal<T, K>)
   }
 }
 
+function syncMetaSignals<T, K>(col: CollectionImpl<T, K>): void {
+  const sz = col._sz;
+  if (sz !== undefined && sz._val !== col._by.size) emitAtom(sz, col._by.size);
+  const isz = col._isz;
+  if (isz !== undefined && isz._val !== col._in) emitAtom(isz, col._in);
+}
+
+function notifyWatchedItem<T, K>(col: CollectionImpl<T, K>, id: K, val: T | undefined): void {
+  const set = col._wi?.get(id);
+  if (set === undefined) return;
+  for (const sig of set) {
+    sig._rv = col._ver;
+    if (!Object.is(sig._val, val)) emitAtom(sig, val);
+  }
+}
+
+function notifyAllWatchedItems<T, K>(col: CollectionImpl<T, K>): void {
+  const wi = col._wi;
+  if (wi === undefined || wi.size === 0) return;
+  for (const [id, set] of wi) {
+    const val = col._by.get(id);
+    for (const sig of set) {
+      sig._rv = col._ver;
+      if (!Object.is(sig._val, val)) emitAtom(sig, val);
+    }
+  }
+}
+
+function hasExtraSignals<T, K>(col: CollectionImpl<T, K>): boolean {
+  return (
+    col._sz !== undefined || col._isz !== undefined || (col._wi !== undefined && col._wi.size > 0)
+  );
+}
+
 function notifyDelta<T, K>(
   col: CollectionImpl<T, K>,
   oldItem: T | undefined,
   newItem: T | undefined,
   oldIn: boolean,
   newIn: boolean,
+  idA?: K,
+  idB?: K,
 ): void {
   const wv = col._wv;
-  if (wv.size === 0) return;
+  const extra = hasExtraSignals(col);
+  if (wv.size === 0 && !extra) return;
   const sc = col._sc;
+  const emitItems = (): void => {
+    syncMetaSignals(col);
+    if (idA !== undefined) notifyWatchedItem(col, idA, col._by.get(idA));
+    if (idB !== undefined) notifyWatchedItem(col, idB, col._by.get(idB));
+  };
   if (sc._batchDepth === 0) {
-    if (wv.size === 1) {
+    if (!extra && wv.size === 1) {
       for (const v of wv) {
-        if (couldAffect(col, v, oldItem, newItem, oldIn, newIn)) syncView(col, v, true);
+        if ((oldIn || newIn) && couldAffect(col, v, oldItem, newItem, oldIn, newIn)) {
+          syncView(col, v, true);
+        }
       }
       return;
     }
     sc._batchDepth++;
     try {
-      for (const v of wv) {
-        if (couldAffect(col, v, oldItem, newItem, oldIn, newIn)) syncView(col, v, true);
+      emitItems();
+      if (oldIn || newIn) {
+        for (const v of wv) {
+          if (couldAffect(col, v, oldItem, newItem, oldIn, newIn)) syncView(col, v, true);
+        }
       }
     } finally {
       endBatch(sc);
     }
     return;
   }
-  for (const v of wv) {
-    if (!v._d && couldAffect(col, v, oldItem, newItem, oldIn, newIn)) {
-      markDirtyBatch(col, v);
+  emitItems();
+  if (oldIn || newIn) {
+    for (const v of wv) {
+      if (!v._d && couldAffect(col, v, oldItem, newItem, oldIn, newIn)) {
+        markDirtyBatch(col, v);
+      }
     }
   }
 }
 
-function notifyAll<T, K>(col: CollectionImpl<T, K>): void {
+function notifyAll<T, K>(col: CollectionImpl<T, K>, idxChanged: boolean): void {
   const wv = col._wv;
-  if (wv.size === 0) return;
+  const extra = hasExtraSignals(col);
+  if (wv.size === 0 && !extra) return;
   const sc = col._sc;
   if (sc._batchDepth === 0) {
-    if (wv.size === 1) {
+    if (!extra && idxChanged && wv.size === 1) {
       for (const v of wv) syncView(col, v, true);
       return;
     }
     sc._batchDepth++;
     try {
-      for (const v of wv) syncView(col, v, true);
+      syncMetaSignals(col);
+      notifyAllWatchedItems(col);
+      if (idxChanged) {
+        for (const v of wv) syncView(col, v, true);
+      }
     } finally {
       endBatch(sc);
     }
     return;
   }
-  for (const v of wv) markDirtyBatch(col, v);
+  syncMetaSignals(col);
+  notifyAllWatchedItems(col);
+  if (idxChanged) {
+    for (const v of wv) markDirtyBatch(col, v);
+  }
 }
 
 function populateBulk<T, K>(col: CollectionImpl<T, K>, items: Iterable<T> | readonly T[]): number {
@@ -388,18 +496,40 @@ function replaceSameId<T, K>(col: CollectionImpl<T, K>, id: K, prev: T, next: T)
     indexInsert(col, next);
   }
   col._ver++;
-  if ((oldIn || newIn) && col._wv.size > 0) notifyDelta(col, prev, next, oldIn, newIn);
+  notifyDelta(col, prev, next, oldIn, newIn, id);
+}
+
+function getLiveItemAtom<T, K>(
+  col: CollectionImpl<T, K>,
+  id: K,
+): AtomNode<T | undefined> | undefined {
+  const ia = col._ia;
+  if (ia === undefined) return undefined;
+  const ref = ia.get(id);
+  if (ref === undefined) return undefined;
+  const atom = ref.deref();
+  if (atom === undefined) {
+    ia.delete(id);
+    return undefined;
+  }
+  return atom;
 }
 
 class TopKSignal<T, K> extends AtomNode<readonly T[]> {
   declare _c: CollectionImpl<T, K>;
+  declare _off: number;
   declare _k: number;
   declare _fl: ((item: T) => boolean) | undefined;
   declare _rv: number;
   declare _d: boolean;
   declare _w: boolean;
 
-  constructor(col: CollectionImpl<T, K>, k: number, fl: ((item: T) => boolean) | undefined) {
+  constructor(
+    col: CollectionImpl<T, K>,
+    offset: number,
+    k: number,
+    fl: ((item: T) => boolean) | undefined,
+  ) {
     super(col._sc, EMPTY, {
       onWatched: () => {
         this._w = true;
@@ -414,6 +544,7 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
     });
     this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
     this._c = col;
+    this._off = offset;
     this._k = k;
     this._fl = fl;
     this._rv = -1;
@@ -432,6 +563,88 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
   }
 }
 
+class MetaSizeSignal<T, K> extends AtomNode<number> {
+  declare _c: CollectionImpl<T, K>;
+  declare _idx: boolean;
+
+  constructor(col: CollectionImpl<T, K>, indexed: boolean) {
+    super(col._sc, indexed ? col._in : col._by.size);
+    this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
+    this._c = col;
+    this._idx = indexed;
+  }
+
+  override get(): number {
+    const sc = this._scope;
+    if (sc._draft) return sc._draft.readAtom(this);
+    const cur = this._idx ? this._c._in : this._c._by.size;
+    if (this._val !== cur) {
+      this._val = cur;
+      this._version++;
+    }
+    if (sc._sub) linkDep(this, sc._sub);
+    return this._val;
+  }
+}
+
+class ItemSignal<T, K> extends AtomNode<T | undefined> {
+  declare _c: CollectionImpl<T, K>;
+  declare _id: K;
+  declare _rv: number;
+  declare _w: boolean;
+
+  constructor(col: CollectionImpl<T, K>, id: K) {
+    super(col._sc, col._by.get(id), {
+      onWatched: () => {
+        this._w = true;
+        const wi = (col._wi ??= new Map());
+        let set = wi.get(id);
+        if (set === undefined) {
+          set = new Set();
+          wi.set(id, set);
+        }
+        set.add(this);
+        if (this._rv !== col._ver) {
+          this._rv = col._ver;
+          const next = col._by.get(id);
+          if (!Object.is(this._val, next)) {
+            this._val = next;
+            this._version++;
+          }
+        }
+      },
+      onUnwatched: () => {
+        this._w = false;
+        const set = col._wi?.get(id);
+        if (set !== undefined) {
+          set.delete(this);
+          if (set.size === 0) col._wi!.delete(id);
+        }
+      },
+    });
+    this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
+    this._c = col;
+    this._id = id;
+    this._rv = col._ver;
+    this._w = false;
+  }
+
+  override get(): T | undefined {
+    const sc = this._scope;
+    if (sc._draft) return sc._draft.readAtom(this);
+    if (!this._w && this._rv !== this._c._ver) {
+      this._rv = this._c._ver;
+      const next = this._c._by.get(this._id);
+      if (!Object.is(this._val, next)) {
+        this._val = next;
+        this._version++;
+      }
+    }
+    if (sc._sub) linkDep(this, sc._sub);
+    return this._val;
+  }
+}
+
 class CollectionImpl<T, K> implements Collection<T, K> {
   declare _sc: ScopeImpl;
   declare _gid: (item: T) => K;
@@ -444,8 +657,13 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   declare _ver: number;
   declare _ko: Map<K, number> | undefined;
   declare _ks: number;
-  declare _vc: Map<number, TopKSignal<T, K>>;
+  declare _vc: Map<number | string, TopKSignal<T, K>>;
   declare _wv: Set<TopKSignal<T, K>>;
+  declare _sz: MetaSizeSignal<T, K> | undefined;
+  declare _isz: MetaSizeSignal<T, K> | undefined;
+  declare _wi: Map<K, Set<ItemSignal<T, K>>> | undefined;
+  declare _ia: Map<K, WeakRef<AtomNode<T | undefined>>> | undefined;
+  declare _si: boolean;
   declare _fs: boolean;
   declare _fb: () => void;
 
@@ -461,8 +679,13 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     this._ver = 0;
     this._ko = undefined;
     this._ks = 0;
-    this._vc = new Map<number, TopKSignal<T, K>>();
+    this._vc = new Map<number | string, TopKSignal<T, K>>();
     this._wv = new Set<TopKSignal<T, K>>();
+    this._sz = undefined;
+    this._isz = undefined;
+    this._wi = undefined;
+    this._ia = undefined;
+    this._si = false;
     this._fs = false;
     this._fb = () => {
       this._fs = false;
@@ -484,6 +707,14 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     return this._in;
   }
 
+  get sizeSignal(): Computed<number> {
+    return (this._sz ??= new MetaSizeSignal<T, K>(this, false));
+  }
+
+  get indexedSizeSignal(): Computed<number> {
+    return (this._isz ??= new MetaSizeSignal<T, K>(this, true));
+  }
+
   get(id: K): T | undefined {
     return this._by.get(id);
   }
@@ -492,12 +723,88 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     return this._by.has(id);
   }
 
+  item(id: K): Computed<T | undefined> {
+    return new ItemSignal<T, K>(this, id);
+  }
+
+  itemAtom(id: K): WritableSignal<T | undefined> {
+    const existing = getLiveItemAtom(this, id);
+    if (existing !== undefined) return existing;
+    const atom = this._sc.atom<T | undefined>(this._by.get(id));
+    const ext = ensureAtomExt(atom);
+    ext.onValueChange = (_a, nextEff) => {
+      if (this._si) return;
+      this._applyEffectiveRow(id, nextEff);
+    };
+    (this._ia ??= new Map()).set(id, new WeakRef(atom));
+    return atom;
+  }
+
+  _applyEffectiveRow(id: K, nextEff: T | undefined): void {
+    this._si = true;
+    try {
+      if (nextEff === undefined) {
+        const prev = this._by.get(id);
+        if (prev === undefined) return;
+        this._by.delete(id);
+        const oldIn = this._fl === undefined || this._fl(prev);
+        if (oldIn) indexRemove(this, prev);
+        this._ver++;
+        notifyDelta(this, prev, undefined, oldIn, false, id);
+        if (this._ko !== undefined) this._ko.delete(id);
+        return;
+      }
+      const nextId = this._gid(nextEff);
+      if (!Object.is(nextId, id)) {
+        throw new Error('[@xwire/core/collections] itemAtom value key does not match bound id');
+      }
+      const prev = this._by.get(id);
+      if (prev === undefined) {
+        this._by.set(id, nextEff);
+        const newIn = this._fl === undefined || this._fl(nextEff);
+        if (newIn) indexInsert(this, nextEff);
+        this._ver++;
+        notifyDelta(this, undefined, nextEff, false, newIn, id);
+        return;
+      }
+      if (Object.is(prev, nextEff)) return;
+      replaceSameId(this, id, prev, nextEff);
+    } finally {
+      this._si = false;
+    }
+  }
+
+  values(): IterableIterator<T> {
+    return this._by.values();
+  }
+
+  *iterSorted(): IterableIterator<T> {
+    const bs = this._bs;
+    for (let bi = 0; bi < bs.length; bi++) {
+      const blk = bs[bi]!;
+      for (let i = 0; i < blk.length; i++) {
+        yield blk[i]!;
+      }
+    }
+  }
+
+  [Symbol.iterator](): IterableIterator<T> {
+    return this.iterSorted();
+  }
+
   insert(item: T): void {
     this.upsert(item);
   }
 
   upsert(item: T): void {
     const id = this._gid(item);
+    if (!this._si) {
+      const ia = getLiveItemAtom(this, id);
+      if (ia !== undefined) {
+        writeAtomBase(ia, item);
+        return;
+      }
+    }
     const by = this._by;
     const prev = by.get(id);
     const fl = this._fl;
@@ -506,7 +813,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       const newIn = fl === undefined || fl(item);
       if (newIn) indexInsert(this, item);
       this._ver++;
-      if (newIn && this._wv.size > 0) notifyDelta(this, undefined, item, false, true);
+      notifyDelta(this, undefined, item, false, newIn, id);
       return;
     }
     if (Object.is(prev, item)) return;
@@ -525,13 +832,19 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       this.upsert(arr[0]!);
       return;
     }
+    if (!this._si && this._ia !== undefined && this._ia.size > 0) {
+      this._sc.batch(() => {
+        for (let i = 0; i < len; i++) this.upsert(arr[i]!);
+      });
+      return;
+    }
     const by = this._by;
     const gid = this._gid;
     const fl = this._fl;
     if (by.size === 0) {
       const count = populateBulk(this, arr);
       this._ver++;
-      if (count > 0) notifyAll(this);
+      notifyAll(this, count > 0);
       return;
     }
     let changed = false;
@@ -561,7 +874,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     }
     if (changed) {
       this._ver++;
-      if (idxChanged) notifyAll(this);
+      notifyAll(this, idxChanged);
     }
   }
 
@@ -574,8 +887,28 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     if (Object.is(prev, next)) return true;
     const nextId = this._gid(next);
     if (Object.is(id, nextId)) {
+      if (!this._si) {
+        const ia = getLiveItemAtom(this, id);
+        if (ia !== undefined) {
+          writeAtomBase(ia, next);
+          return true;
+        }
+      }
       replaceSameId(this, id, prev, next);
       return true;
+    }
+    if (!this._si && this._ia !== undefined) {
+      const oldIa = getLiveItemAtom(this, id);
+      const newIa = getLiveItemAtom(this, nextId);
+      if (oldIa !== undefined || newIa !== undefined) {
+        this._sc.batch(() => {
+          if (oldIa !== undefined) writeAtomBase(oldIa, undefined);
+          else this.delete(id);
+          if (newIa !== undefined) writeAtomBase(newIa, next);
+          else this.upsert(next);
+        });
+        return true;
+      }
     }
     const fl = this._fl;
     const displaced = by.get(nextId);
@@ -588,15 +921,22 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     if (dispIn) indexRemove(this, displaced!);
     if (newIn) indexInsert(this, next);
     this._ver++;
-    if ((oldIn || dispIn || newIn) && this._wv.size > 0) {
-      if (dispIn) notifyAll(this);
-      else notifyDelta(this, prev, next, oldIn, newIn);
-    }
+    if (dispIn) notifyAll(this, true);
+    else notifyDelta(this, prev, next, oldIn, newIn, id, nextId);
     if (this._ko !== undefined) this._ko.delete(id);
     return true;
   }
 
   delete(id: K): boolean {
+    if (!this._si) {
+      const ia = getLiveItemAtom(this, id);
+      if (ia !== undefined) {
+        const existed = this._by.has(id) || ia._ext?.baseVal !== undefined;
+        if (!existed) return false;
+        writeAtomBase(ia, undefined);
+        return true;
+      }
+    }
     const by = this._by;
     const prev = by.get(id);
     if (prev === undefined) return false;
@@ -604,12 +944,41 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const oldIn = this._fl === undefined || this._fl(prev);
     if (oldIn) indexRemove(this, prev);
     this._ver++;
-    if (oldIn && this._wv.size > 0) notifyDelta(this, prev, undefined, true, false);
+    notifyDelta(this, prev, undefined, oldIn, false, id);
     if (this._ko !== undefined) this._ko.delete(id);
     return true;
   }
 
   clear(): void {
+    if (!this._si && this._ia !== undefined && this._ia.size > 0) {
+      const live: Array<[K, AtomNode<T | undefined>]> = [];
+      for (const [k, ref] of this._ia) {
+        const atom = ref.deref();
+        if (atom === undefined) this._ia.delete(k);
+        else live.push([k, atom]);
+      }
+      if (live.length > 0) {
+        this._sc.batch(() => {
+          for (let i = 0; i < live.length; i++) writeAtomBase(live[i]![1], undefined);
+          const liveSet = new Set(live.map(([k]) => k));
+          let removedAny = false;
+          for (const k of Array.from(this._by.keys())) {
+            if (!liveSet.has(k)) {
+              const prev = this._by.get(k)!;
+              this._by.delete(k);
+              if (this._fl === undefined || this._fl(prev)) indexRemove(this, prev);
+              if (this._ko !== undefined) this._ko.delete(k);
+              removedAny = true;
+            }
+          }
+          if (removedAny) {
+            this._ver++;
+            notifyAll(this, true);
+          }
+        });
+        return;
+      }
+    }
     if (this._by.size === 0) return;
     const hadIdx = this._in > 0;
     this._by.clear();
@@ -618,39 +987,40 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     this._in = 0;
     if (this._ko !== undefined) this._ko.clear();
     this._ver++;
-    if (hadIdx) notifyAll(this);
+    notifyAll(this, hadIdx);
   }
 
-  topK(k: number, options?: TopKOptions<T>): Computed<readonly T[]> {
-    const nk = normK(k);
-    const ef = options?.filter;
-    if (ef !== undefined) return new TopKSignal<T, K>(this, nk, ef);
-    let sig = this._vc.get(nk);
+  _getOrCreateView(
+    offset: number,
+    limit: number,
+    ef: ((item: T) => boolean) | undefined,
+  ): TopKSignal<T, K> {
+    const noff = normNonNeg(offset);
+    const nlim = normNonNeg(limit);
+    if (ef !== undefined) return new TopKSignal<T, K>(this, noff, nlim, ef);
+    const ck: number | string = noff === 0 ? nlim : `${noff}:${nlim}`;
+    let sig = this._vc.get(ck);
     if (sig === undefined) {
-      if (this._vc.size >= MAX_TOPK_CACHE) {
-        for (const [ck, cs] of this._vc) {
+      if (this._vc.size >= MAX_VIEW_CACHE) {
+        for (const [k, cs] of this._vc) {
           if (!cs._w) {
-            this._vc.delete(ck);
-            if (this._vc.size < MAX_TOPK_CACHE) break;
+            this._vc.delete(k);
+            if (this._vc.size < MAX_VIEW_CACHE) break;
           }
         }
       }
-      sig = new TopKSignal<T, K>(this, nk, undefined);
-      this._vc.set(nk, sig);
+      sig = new TopKSignal<T, K>(this, noff, nlim, undefined);
+      this._vc.set(ck, sig);
     }
     return sig;
   }
 
+  topK(k: number, options?: TopKOptions<T>): Computed<readonly T[]> {
+    return this._getOrCreateView(0, k, options?.filter);
+  }
+
   getTopK(k: number, options?: TopKOptions<T>): readonly T[] {
-    const nk = normK(k);
-    const ef = options?.filter;
-    if (ef === undefined) {
-      const cached = this._vc.get(nk);
-      if (cached !== undefined && !cached._d && cached._rv === this._ver) {
-        return cached._val;
-      }
-    }
-    return extractTopK(this, nk, ef);
+    return this.getRange(0, k, options);
   }
 
   subscribeTopK(
@@ -659,6 +1029,33 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     options?: TopKOptions<T>,
   ): Unsubscribe {
     return this.topK(k, options).subscribe(listener);
+  }
+
+  range(offset: number, limit: number, options?: RangeOptions<T>): Computed<readonly T[]> {
+    return this._getOrCreateView(offset, limit, options?.filter);
+  }
+
+  getRange(offset: number, limit: number, options?: RangeOptions<T>): readonly T[] {
+    const noff = normNonNeg(offset);
+    const nlim = normNonNeg(limit);
+    const ef = options?.filter;
+    if (ef === undefined) {
+      const ck: number | string = noff === 0 ? nlim : `${noff}:${nlim}`;
+      const cached = this._vc.get(ck);
+      if (cached !== undefined && !cached._d && cached._rv === this._ver) {
+        return cached._val;
+      }
+    }
+    return extractRange(this, noff, nlim, ef);
+  }
+
+  subscribeRange(
+    offset: number,
+    limit: number,
+    listener: Subscriber<readonly T[]>,
+    options?: RangeOptions<T>,
+  ): Unsubscribe {
+    return this.range(offset, limit, options).subscribe(listener);
   }
 }
 

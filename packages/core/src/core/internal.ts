@@ -58,6 +58,7 @@ export interface LiftedWritableSignal<T = any> extends WritableSignal<T> {
   _lift?(
     updater: (prev: T) => T,
   ): { atom: AtomNode<any>; updater: (prevRoot: any) => any } | undefined;
+  _liftField?(key: PropertyKey): AtomNode<any>;
   _rootSignal?(): WritableSignal<any>;
   _readFromRoot?(rootVal: unknown): T;
 }
@@ -334,6 +335,7 @@ function syncProxy(mux: WriteCaptureHandle): void {
   p.onCompute = b?.onCompute;
   p.onFlush = b?.onFlush;
   p.onError = b?.onError;
+  p.onLayerEvent = b?.onLayerEvent;
   mux.synced = b !== undefined;
 }
 
@@ -382,6 +384,7 @@ export function pushWriteCapture(
         onCompute: undefined,
         onFlush: undefined,
         onError: undefined,
+        onLayerEvent: undefined,
       },
     };
     _instMux.set(sc, m);

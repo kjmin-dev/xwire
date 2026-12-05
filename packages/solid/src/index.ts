@@ -14,6 +14,7 @@ import {
   type EqualityFn,
   type ReactiveScope,
   type ReadableSignal,
+  type WritableSignal,
 } from '@xwire/core';
 
 export interface ScopeProviderProps {
@@ -79,6 +80,22 @@ export function useSignal<T>(
 }
 
 export const useAtomValue: typeof useSignal = useSignal;
+
+/**
+ * Tracks a writable xwire signal as a `[accessor, setter]` tuple matching Solid's `createSignal`
+ * ergonomics. Pass an accessor (`() => props.atom`) to switch targets reactively.
+ */
+export function useAtom<T>(
+  signal: MaybeAccessor<WritableSignal<T>>,
+  scope?: ReactiveScope,
+): readonly [Accessor<T>, (next: T | ((prev: T) => T)) => void] {
+  const getter = useSignal(signal, scope);
+  const setter = (next: T | ((prev: T) => T)): void => {
+    const target = typeof signal === 'function' ? signal() : signal;
+    target.set(next);
+  };
+  return [getter, setter];
+}
 
 /**
  * Derives a slice of `source`. Dependents re-run only when `equals` reports a changed slice, and

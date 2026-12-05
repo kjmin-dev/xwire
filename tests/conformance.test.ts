@@ -9,7 +9,7 @@ import {
   type OptimisticLayer,
 } from '../packages/core/src/transactions/index.ts';
 import { createCollection } from '../packages/core/src/collections/index.ts';
-import type { StatePatch } from '../packages/core/src/protocol/index.ts';
+import { createSyncBridge, type StatePatch } from '../packages/core/src/protocol/index.ts';
 
 interface OptimisticOp {
   op: 'layer_add' | 'server_set' | 'layer_revert' | 'layer_settle' | 'layer_settle_fail' | 'assert';
@@ -61,11 +61,36 @@ interface CollectionCase {
   expectedFinalTopK: number[];
 }
 
+interface CollectionRangeCase {
+  name: string;
+  offset: number;
+  limit: number;
+  minScore: number;
+  initial: CollectionRow[];
+  expectedInitialRange: number[];
+  mutations: CollectionMutation[];
+  expectedFinalRange: number[];
+}
+
+interface SyncBridgeEchoCase {
+  name: string;
+  key: string;
+  initial: number;
+  localWrite: number;
+  echoValue: number;
+  remoteTxId: string;
+  remoteValue: number;
+  expectedAfterEcho: number;
+  expectedAfterRemote: number;
+}
+
 interface ConformanceSpec {
   version: number;
   optimisticRebaseCases: OptimisticCase[];
   stmDraftCases: StmDraftCase[];
   collectionTopKCases: CollectionCase[];
+  collectionRangeCases: CollectionRangeCase[];
+  syncBridgeEchoDedupeCases: SyncBridgeEchoCase[];
   wireFixtures: {
     unsignedJson: string;
     hydratedJson: string;
@@ -202,6 +227,65 @@ export function test20CrossLanguageConformanceSpec(): void {
       tc.expectedFinalTopK,
       `conformance collection '${tc.name}' final topK`,
     );
+  }
+
+  // 3b. Paginated Range Collection vectors
+  for (const tc of spec.collectionRangeCases) {
+    const scope = createScope();
+    const col = createCollection<CollectionRow, number>({
+      scope,
+      getId: (r) => r.id,
+      compare: (x, y) => y.score - x.score,
+      filter: (r) => r.active && r.score >= tc.minScore,
+      initial: tc.initial,
+    });
+    const rangeSig = col.range(tc.offset, tc.limit);
+    const stop = rangeSig.subscribe(() => {});
+    assert.deepStrictEqual(
+      rangeSig.get().map((r) => r.id),
+      tc.expectedInitialRange,
+      `conformance range '${tc.name}' initial range`,
+    );
+    for (const m of tc.mutations) {
+      if (m.op === 'upsert') col.upsert(m.item!);
+      else if (m.op === 'delete') col.delete(m.id!);
+    }
+    assert.deepStrictEqual(
+      rangeSig.get().map((r) => r.id),
+      tc.expectedFinalRange,
+      `conformance range '${tc.name}' final range`,
+    );
+    stop();
+  }
+
+  // 3c. SyncBridge txId Echo Deduplication vectors
+  for (const tc of spec.syncBridgeEchoDedupeCases) {
+    const scope = createScope();
+    const a = hydratable(tc.key, tc.initial, { scope });
+    let lastTxId = '';
+    let pushRemote!: (patches: readonly StatePatch[]) => void;
+    const bridge = createSyncBridge(scope, {
+      push(patches) {
+        if (patches.length > 0) lastTxId = patches[0]!.txId;
+      },
+      subscribe(onRemote) {
+        pushRemote = onRemote;
+        return () => {};
+      },
+    });
+    a.set(tc.localWrite);
+    assert.ok(lastTxId.length > 0);
+    // Echoed patch with our own txId must be ignored
+    pushRemote([{ key: tc.key, value: tc.echoValue, origin: 'remote', txId: lastTxId }]);
+    assert.strictEqual(a.get(), tc.expectedAfterEcho, `conformance echo '${tc.name}' after echo`);
+    // Distinct remote txId must apply
+    pushRemote([{ key: tc.key, value: tc.remoteValue, origin: 'remote', txId: tc.remoteTxId }]);
+    assert.strictEqual(
+      a.get(),
+      tc.expectedAfterRemote,
+      `conformance echo '${tc.name}' after remote`,
+    );
+    bridge.dispose();
   }
 
   // 3. Wire JSON fixtures parity with Rust `crosswire-protocol`
