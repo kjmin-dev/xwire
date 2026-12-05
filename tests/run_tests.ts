@@ -142,6 +142,61 @@ function test01BasicCore(): void {
   assert.strictEqual(subLinkCount(u), 0);
   unsubU();
 
+  // Each removal handle owns one registration, even for identical callbacks.
+  const hooks = scope.atom(0);
+  const order: number[] = [];
+  const record = (): void => {
+    order.push(1);
+  };
+  const stale = onWatched(hooks, record);
+  stale();
+  const first = onWatched(hooks, record);
+  const second = onWatched(hooks, () => {
+    order.push(2);
+  });
+  const third = onWatched(hooks, record);
+  stale();
+  third();
+  third();
+  hooks.subscribe(noop)();
+  assert.deepStrictEqual(order, [1, 2]);
+  first();
+  second();
+
+  let starts = 0;
+  let stops = 0;
+  const resource = scope.atom(1, {
+    onWatched: () => {
+      starts++;
+      return () => {
+        stops++;
+      };
+    },
+  });
+  let fail = true;
+  const flaky = scope.atom(2, {
+    onWatched: () => {
+      if (fail) throw new Error('startup');
+    },
+  });
+  const watchedSum = scope.computed(() => resource.get() + flaky.get());
+  const badCleanup = onWatched(watchedSum, () => () => {
+    throw new Error('cleanup failed');
+  });
+  const values: number[] = [];
+  assert.throws(() => watchedSum.subscribe((v) => values.push(v)), /startup/);
+  badCleanup();
+  assert.strictEqual(subLinkCount(resource), 0);
+  assert.strictEqual(subLinkCount(flaky), 0);
+  assert.deepStrictEqual([starts, stops], [1, 1]);
+  resource.set(3);
+  fail = false;
+  const stop = watchedSum.subscribe((v) => values.push(v));
+  flaky.set(4);
+  stop();
+  assert.deepStrictEqual(values, [7]);
+  assert.deepStrictEqual([starts, stops], [2, 2]);
+
   // onWatched (with cleanup) and onUnwatched lifecycle hooks
   const lifecycle: string[] = [];
   const hAtom = scope.atom(0);

@@ -41,6 +41,19 @@ struct HookEntry {
     cleanups: Vec<CleanupFn>,
 }
 
+// During failed startup the subscription guard is already unwinding. Finish all
+// registered cleanups without replacing the startup panic with a second panic.
+fn run_unwatch_callback(callback: impl FnOnce()) {
+    #[cfg(feature = "std")]
+    if std::thread::panicking() {
+        drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
+            callback,
+        )));
+        return;
+    }
+    callback();
+}
+
 struct AtomData {
     val: AnyVal,
     eq: ErasedEqFn,
@@ -61,7 +74,7 @@ struct ComputedData {
 }
 
 struct EffectData {
-    listener: ErasedEffectFn,
+    listener: Option<ErasedEffectFn>,
     dep_link: Option<u32>,
     next_queued: Option<u32>,
 }
@@ -1307,8 +1320,10 @@ impl Scope {
             Some(n) => n.flags,
             None => return Subscription::noop(),
         };
-        if (initial_flags & F_CHECK_MASK) != 0 {
-            let _ = self.untracked(|| self.pull(target, initial_flags));
+        if (initial_flags & F_CHECK_MASK) != 0
+            && self.untracked(|| self.pull(target, initial_flags)).is_err()
+        {
+            return Subscription::noop();
         }
 
         let erased_listener: ErasedEffectFn = Rc::new(move |val: &dyn Any| {
@@ -1330,7 +1345,7 @@ impl Scope {
                 subs_head: None,
                 subs_tail: None,
                 kind: NodeKind::Effect(EffectData {
-                    listener: erased_listener,
+                    listener: None,
                     dep_link: None,
                     next_queued: None,
                 }),
@@ -1353,24 +1368,35 @@ impl Scope {
             (eff_id, link_idx)
         };
 
+        // Install the cancellation guard before the first user callback can unwind.
+        let subscription = self.subscription_guard(eff_id, link_idx);
         if !pending_hooks.is_empty() {
             self.fire_pending_hooks(pending_hooks);
         }
 
         // Re-check if promoting unwatched computed marked it dirty/pending
         let post_flags = self.inner.borrow().node(target).map_or(0, |n| n.flags);
-        if (post_flags & (F_DIRTY | F_PENDING)) != 0 {
-            let _ = self.untracked(|| self.pull(target, post_flags));
+        if (post_flags & (F_DIRTY | F_PENDING)) != 0
+            && self.untracked(|| self.pull(target, post_flags)).is_err()
+        {
+            return Subscription::noop();
         }
         {
             let mut inner = self.inner.borrow_mut();
-            if let Some(tv) = inner.node(target).map(|n| n.version)
-                && inner.links[link_idx as usize].is_some()
+            let Some(version) = inner.node(target).map(|n| n.version) else {
+                return Subscription::noop();
+            };
+            inner.link_mut(link_idx).ver = version;
+            if let NodeKind::Effect(effect) =
+                &mut inner.node_mut(eff_id).expect("effect is alive").kind
             {
-                inner.link_mut(link_idx).ver = tv;
+                effect.listener = Some(erased_listener);
             }
         }
+        subscription
+    }
 
+    fn subscription_guard(&self, eff_id: NodeId, link_idx: u32) -> Subscription {
         let weak_scope = self.downgrade();
         Subscription::new(Box::new(move || {
             let Some(scope_clone) = weak_scope.upgrade() else {
@@ -1593,23 +1619,17 @@ impl Scope {
                             None => continue,
                         }
                     };
-                    let mut new_cleanups = Vec::new();
                     for cb in cbs {
                         if let Some(cleanup) = cb() {
-                            new_cleanups.push(cleanup);
-                        }
-                    }
-                    if !new_cleanups.is_empty() {
-                        let mut inner = self.inner.borrow_mut();
-                        if inner.node(dep).is_some_and(|n| n.subs_head.is_some())
-                            && let Some(e) = inner.hooks.get_mut(&dep)
-                        {
-                            e.cleanups.append(&mut new_cleanups);
-                        }
-                        drop(inner);
-                        // A watch callback may have disposed its own signal.
-                        for cleanup in new_cleanups {
-                            cleanup();
+                            let mut inner = self.inner.borrow_mut();
+                            if inner.node(dep).is_some_and(|n| n.subs_head.is_some())
+                                && let Some(entry) = inner.hooks.get_mut(&dep)
+                            {
+                                entry.cleanups.push(cleanup);
+                            } else {
+                                drop(inner);
+                                cleanup();
+                            }
                         }
                     }
                 } else {
@@ -1625,10 +1645,10 @@ impl Scope {
                         }
                     };
                     for c in cleanups {
-                        c();
+                        run_unwatch_callback(c);
                     }
                     for u in unwatched {
-                        u();
+                        run_unwatch_callback(|| u());
                     }
                 }
             }
@@ -2273,10 +2293,10 @@ impl Scope {
                             if let Some((tv, val)) = target_info {
                                 inner.link_mut(link_idx).ver = tv;
                                 let listener = match &inner.node(eff_id).expect("alive").kind {
-                                    NodeKind::Effect(ef) => Rc::clone(&ef.listener),
+                                    NodeKind::Effect(ef) => ef.listener.clone(),
                                     _ => return count,
                                 };
-                                Some((listener, val))
+                                listener.map(|listener| (listener, val))
                             } else {
                                 None
                             }

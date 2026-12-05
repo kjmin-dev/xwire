@@ -112,21 +112,27 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
         if (scope.mode === 'ssr') return undefined;
         let active = true;
         this._lv = true;
-        this._sync(source.getSnapshot());
-        const unsub = source.subscribe((nextView) => {
-          if (!active) return;
-          const eq2 = this._eq;
-          if (this._in && (eq2 ? eq2(this._val, nextView) : Object.is(this._val, nextView))) {
-            return;
-          }
-          this._in = true;
-          emitAtom(this, nextView);
-        });
-        return () => {
+        try {
+          this._sync(source.getSnapshot());
+          const unsub = source.subscribe((nextView) => {
+            if (!active) return;
+            const eq2 = this._eq;
+            if (this._in && (eq2 ? eq2(this._val, nextView) : Object.is(this._val, nextView))) {
+              return;
+            }
+            this._in = true;
+            emitAtom(this, nextView);
+          });
+          return () => {
+            active = false;
+            this._lv = false;
+            unsub();
+          };
+        } catch (err) {
           active = false;
           this._lv = false;
-          unsub();
-        };
+          throw err;
+        }
       },
     });
     this._src = source;

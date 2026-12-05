@@ -73,6 +73,33 @@ function createMockExternalSource<T>(initial: T): {
 
 function testFromExternalSource(): void {
   const scope = createScope();
+  let snapshot = 1;
+  let fail = true;
+  const transport: { send?: (value: number) => void } = {};
+  const recovering = fromExternalSource(
+    {
+      getSnapshot: () => snapshot,
+      subscribe: (cb: (value: number) => void) => {
+        transport.send = cb;
+        if (fail) throw new Error('connect failed');
+        return () => {};
+      },
+    },
+    scope,
+  );
+  assert.throws(() => recovering.subscribe(() => {}), /connect failed/);
+  snapshot = 2;
+  assert.strictEqual(recovering.get(), 2);
+  const stalePush = transport.send;
+  assert.ok(stalePush);
+  fail = false;
+  const received: number[] = [];
+  const disconnect = recovering.subscribe((v) => received.push(v));
+  stalePush(9);
+  transport.send!(3);
+  assert.deepStrictEqual(received, [3]);
+  disconnect();
+
   const mock = createMockExternalSource({ id: 1, tag: 'a' });
   const ext = fromExternalSource(mock.source, {
     scope,

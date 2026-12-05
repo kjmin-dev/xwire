@@ -357,3 +357,29 @@ fn registering_a_foreign_handle_preserves_pending_hydration() {
     assert_eq!(scope.get(own), 12);
     assert_eq!(other.get(foreign), 1);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn external_source_reverts_to_polling_after_failed_startup() {
+    struct FailingSource(Rc<Cell<i32>>);
+    impl ExternalSource<i32> for FailingSource {
+        fn get_snapshot(&self) -> i32 {
+            self.0.get()
+        }
+        fn subscribe(&self, _: Box<dyn Fn(i32)>) -> CleanupFn {
+            panic!("connect failed");
+        }
+    }
+    let scope = Scope::new();
+    let value = Rc::new(Cell::new(1));
+    let external = from_external_source(&scope, FailingSource(Rc::clone(&value)));
+    assert!(
+        std::panic::catch_unwind(core::panic::AssertUnwindSafe(
+            || scope.subscribe(external, |_| {})
+        ))
+        .is_err()
+    );
+    value.set(2);
+    assert_eq!(scope.get(external), 2);
+    assert_eq!(scope.live_node_count(), 1);
+}
