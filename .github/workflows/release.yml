@@ -55,11 +55,12 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          mkdir -p release-artifacts
-          notes="release-artifacts/release-notes.md"
+          out_dir="$RUNNER_TEMP/release-artifacts"
+          mkdir -p "$out_dir"
+          notes="$out_dir/release-notes.md"
           if awk -v heading="## $VERSION" '
             /^## / { selected = ($0 == heading); if (selected) matches++; next }
-            selected { print; if (NF) lines++ }
+            selected { if (NF || lines) { print; if (NF) lines++ } }
             END { if (matches != 1 || !lines) exit 1 }
           ' CHANGELOG.md > "$notes"; then
             echo "Found CHANGELOG.md section for $VERSION."
@@ -92,8 +93,8 @@ jobs:
 
       - name: Pack npm tarball
         run: |
-          npm pack --ignore-scripts --pack-destination release-artifacts
-          ls -la release-artifacts
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/release-artifacts"
+          ls -la "$RUNNER_TEMP/release-artifacts"
 
       - name: Verify Rust 1.100 workspace, no_std/wasm32, docs, and offline packaging
         working-directory: crates
@@ -112,7 +113,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-artifacts
-          path: release-artifacts/
+          path: ${{ runner.temp }}/release-artifacts/
           if-no-files-found: error
           retention-days: 1
 
