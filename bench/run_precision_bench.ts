@@ -231,9 +231,9 @@ const XBUS_CAPABILITIES: CandidateCapabilities = {
   tc39Aligned: true,
 };
 
-const xbusCandidate: PrecisionCandidateModule = {
-  id: 'xbus',
-  name: 'xbus (Modular Scoped Core)',
+const xwireCandidate: PrecisionCandidateModule = {
+  id: 'xwire',
+  name: '@xwire/core (Modular Scoped Core)',
   architecture: 'Scoped intrusive push-pull core + modular subpaths (object/optics/tx/ssr/collections)',
   coreEntryFile: '../src/index.ts',
   capabilities: XBUS_CAPABILITIES,
@@ -249,7 +249,7 @@ interface TargetEntry {
 }
 
 const DEFAULT_TARGETS: TargetEntry[] = [
-  { id: 'xbus' },
+  { id: 'xwire' },
   { id: 'tanstack-atom', file: './candidates/tanstack.ts', exportName: 'tanstackAtomCandidate' },
   { id: 'tanstack-store', file: './candidates/tanstack.ts', exportName: 'tanstackStoreCandidate' },
 ];
@@ -265,7 +265,7 @@ const OPTIONAL_CANDIDATES: TargetEntry[] = [
 const ALL_TARGETS: TargetEntry[] = [...DEFAULT_TARGETS, ...OPTIONAL_CANDIDATES];
 
 async function loadTarget(id: string): Promise<PrecisionCandidateModule> {
-  if (id === 'xbus') return xbusCandidate;
+  if (id === 'xwire' || id === 'xbus') return xwireCandidate;
   const entry = ALL_TARGETS.find((c) => c.id === id);
   if (!entry || !entry.file || !entry.exportName) {
     throw new Error(`Unknown target id: ${id}`);
@@ -2619,30 +2619,30 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     standalone: await bundleVirtual(`export * from '@tanstack/store';`),
   });
 
-  // xbus core minimal & full
-  const xbusMin = await bundleVirtual(
+  // @xwire/core minimal & full
+  const xwireMin = await bundleVirtual(
     `export { atom, computed, subscribe, batch } from './src/index.ts';`,
   );
   entries.push({
-    id: 'xbus_core_minimal',
-    label: 'xbus { atom, computed, subscribe, batch }',
-    standalone: xbusMin,
+    id: 'xwire_core_minimal',
+    label: '@xwire/core { atom, computed, subscribe, batch }',
+    standalone: xwireMin,
     budgetGzipBytes: 2458,
     budgetKind: 'standalone',
-    budgetPass: xbusMin.gzippedBytes <= 2458,
+    budgetPass: xwireMin.gzippedBytes <= 2458,
   });
 
-  const xbusFull = await bundleVirtual(`export * from './src/index.ts';`);
+  const xwireFull = await bundleVirtual(`export * from './src/index.ts';`);
   entries.push({
-    id: 'xbus_core_full',
-    label: 'xbus core (export *)',
-    standalone: xbusFull,
+    id: 'xwire_core_full',
+    label: '@xwire/core (export *)',
+    standalone: xwireFull,
     budgetGzipBytes: 2458,
     budgetKind: 'standalone',
-    budgetPass: xbusFull.gzippedBytes <= 2458,
+    budgetPass: xwireFull.gzippedBytes <= 2458,
   });
 
-  // Every xbus subpath: standalone + incremental delta over xbus core full
+  // Every @xwire/core subpath: standalone + incremental delta over core full
   const subpaths: Array<{
     id: string;
     label: string;
@@ -2650,14 +2650,14 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     budgetGzipBytes: number;
     budgetKind: 'standalone' | 'delta';
   }> = [
-    { id: 'xbus_ssr', label: 'xbus/ssr', file: './src/ssr/index.ts', budgetGzipBytes: 410, budgetKind: 'delta' },
-    { id: 'xbus_transactions', label: 'xbus/transactions', file: './src/transactions/index.ts', budgetGzipBytes: 1536, budgetKind: 'delta' },
-    { id: 'xbus_optics', label: 'xbus/optics', file: './src/optics/index.ts', budgetGzipBytes: 820, budgetKind: 'delta' },
-    { id: 'xbus_object', label: 'xbus/object', file: './src/object/index.ts', budgetGzipBytes: 1024, budgetKind: 'delta' },
-    { id: 'xbus_compat', label: 'xbus/compat', file: './src/compat/index.ts', budgetGzipBytes: 2048, budgetKind: 'delta' },
-    { id: 'xbus_protocol', label: 'xbus/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 410, budgetKind: 'delta' },
-    { id: 'xbus_collections', label: 'xbus/collections', file: './src/collections/index.ts', budgetGzipBytes: 4096, budgetKind: 'standalone' },
-    { id: 'xbus_react', label: 'xbus/react', file: './src/react/index.ts', budgetGzipBytes: 717, budgetKind: 'delta' },
+    { id: 'xwire_ssr', label: '@xwire/core/ssr', file: './src/ssr/index.ts', budgetGzipBytes: 410, budgetKind: 'delta' },
+    { id: 'xwire_transactions', label: '@xwire/core/transactions', file: './src/transactions/index.ts', budgetGzipBytes: 1536, budgetKind: 'delta' },
+    { id: 'xwire_optics', label: '@xwire/core/optics', file: './src/optics/index.ts', budgetGzipBytes: 820, budgetKind: 'delta' },
+    { id: 'xwire_object', label: '@xwire/core/object', file: './src/object/index.ts', budgetGzipBytes: 1024, budgetKind: 'delta' },
+    { id: 'xwire_compat', label: '@xwire/core/compat', file: './src/compat/index.ts', budgetGzipBytes: 2048, budgetKind: 'delta' },
+    { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 410, budgetKind: 'delta' },
+    { id: 'xwire_collections', label: '@xwire/core/collections', file: './src/collections/index.ts', budgetGzipBytes: 4096, budgetKind: 'standalone' },
+    { id: 'xwire_react', label: '@xwire/core/react', file: './src/react/index.ts', budgetGzipBytes: 717, budgetKind: 'delta' },
   ];
 
   for (const sp of subpaths) {
@@ -2665,8 +2665,8 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     const combinedWithCore = await bundleVirtual(
       `export * from './src/index.ts';\nexport * from '${sp.file}';`,
     );
-    const incrementalDeltaGzipBytes = combinedWithCore.gzippedBytes - xbusFull.gzippedBytes;
-    const incrementalDeltaMinBytes = combinedWithCore.minifiedBytes - xbusFull.minifiedBytes;
+    const incrementalDeltaGzipBytes = combinedWithCore.gzippedBytes - xwireFull.gzippedBytes;
+    const incrementalDeltaMinBytes = combinedWithCore.minifiedBytes - xwireFull.minifiedBytes;
     const measuredForBudget =
       sp.budgetKind === 'standalone' ? standalone.gzippedBytes : incrementalDeltaGzipBytes;
     entries.push({
@@ -2954,9 +2954,9 @@ async function main(): Promise<void> {
   const bundleById = new Map(bundleMatrix.entries.map((e) => [e.id, e]));
   for (const tm of targetMetaList) {
     const b10 = benchByTarget[tm.id]!.B10_bundles_and_popped_heap;
-    if (tm.id === 'xbus') {
-      b10.coreMinimal = bundleById.get('xbus_core_minimal')?.standalone;
-      b10.coreFull = bundleById.get('xbus_core_full')?.standalone;
+    if (tm.id === 'xwire') {
+      b10.coreMinimal = bundleById.get('xwire_core_minimal')?.standalone;
+      b10.coreFull = bundleById.get('xwire_core_full')?.standalone;
     } else if (tm.id === 'tanstack-atom') {
       b10.coreMinimal = bundleById.get('tanstack_minimal')?.standalone;
       b10.coreFull = bundleById.get('tanstack_full')?.standalone;

@@ -65,7 +65,7 @@ export interface Draft {
 export class StmConflictError extends Error {
   declare readonly code: 'ERR_STM_CONFLICT';
 
-  constructor(message = '[xbus] STM read conflict') {
+  constructor(message = '[@xwire/core] STM read conflict') {
     super(message);
     this.name = 'StmConflictError';
     this.code = 'ERR_STM_CONFLICT';
@@ -89,7 +89,7 @@ function resolveTarget<T>(
     const lifted = lift.call(sig, updater);
     if (lifted !== undefined) return lifted;
   }
-  throw new TypeError('[xbus/transactions] Target signal does not support optimistic layers');
+  throw new TypeError('[@xwire/core/transactions] Target signal does not support optimistic layers');
 }
 
 function stripLayerIntents(
@@ -411,7 +411,7 @@ export function runOptimistic<R>(
 }
 
 function assertOpen(d: DraftImpl): void {
-  if (d._cl) throw new Error('[xbus] Closed draft');
+  if (d._cl) throw new Error('[@xwire/core] Closed draft');
 }
 
 class DraftImpl implements Draft, DraftInterceptor {

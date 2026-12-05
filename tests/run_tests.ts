@@ -1203,7 +1203,7 @@ async function test15Gate16aDeepStoreAndSelectorStabilizer(): Promise<void> {
   }, snap0);
   assert.strictEqual(stab.shouldNotify({ a: 1, b: 99 }), true);
 
-  // When React peer dependency is resolvable (e.g. Bun), confirm xbus/react re-exports same class
+  // When React peer dependency is resolvable (e.g. Bun), confirm @xwire/core/react re-exports same class
   if (IS_BUN) {
     const reactEntry = await import('../src/react/index.ts');
     assert.strictEqual(reactEntry.SelectorStabilizer, SelectorStabilizer);
@@ -1624,7 +1624,7 @@ async function main(): Promise<void> {
   const runtime = IS_BUN
     ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version} (JSC)`
     : `Node ${process.version} (V8 ${process.versions.v8})`;
-  console.log(`\nRunning xbus 16-gate test suite on ${runtime}...\n`);
+  console.log(`\nRunning @xwire/core 16-gate test suite on ${runtime}...\n`);
 
   let passed = 0;
   const failures: { suite: Suite; err: unknown }[] = [];

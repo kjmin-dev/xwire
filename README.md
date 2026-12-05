@@ -1,4 +1,4 @@
-# xbus
+# @xwire/core
 
 **Zero-global scoped reactive core** with **forward-only GC-safe unwatched computeds**, **rebaseable optimistic layers + STM read-verify**, **type-safe optics**, **incremental Top-K collections**, and **React 19 Compiler-safe adapters**.
 
@@ -6,48 +6,52 @@ Pure erasable TypeScript with zero runtime dependencies — runs natively on Nod
 
 ---
 
-## Why `xbus`?
+## Why `@xwire/core`?
 
 Empirically designed and benchmarked head-to-head against `@tanstack/store@0.11.3` across **both V8 (`Node v26.14.0`) and JavaScriptCore (`Bun 1.3.11`)** ([full methodology & data](docs/BENCHMARKS.md)):
 
 - **15/15 Correctness & GC Gates PASS** on both V8 and JSC (fixes `@tanstack/store`'s `set(undefined)` no-op, uncaught `flush()` queue poisoning, SSR global `batchDepth` leakage, unwatched `computed` GC retention leak, and nested `C1 -> a -> C2(a) -> a` duplicate links).
 - **Zero-Global `ReactiveScope`:** Per-request SSR/Edge isolation + out-of-order `dehydrate()` / `hydrate()` (`~1.85–2.07 ms` for 500 isolated scopes).
 - **GC-Safe Unwatched Computeds Without `O(V+E)` Cliffs:** Forward-only unwatched links promote lazily to bidirectional watched links on `subscribe()` and cascade `unwatch` upstream on teardown — `64/64` `WeakRef` GC collection with `~19–20 ns` unwatched reads under 50k unrelated writes.
-- **Rebaseable Optimistic Layers + STM Drafts (`xbus/transactions`):** Overlapping optimistic intents auto-rebase on concurrent server pushes (zero lost updates), support surgical single-layer `revert()`, zero-flicker atomic `settle()`, `AbortSignal` cleanup, and STM `commit({ verifyReads: true })` at `~0.36–0.43 µs/cycle` with zero hot-path overhead.
-- **Fine-Grained State Decomposition (`xbus/optics`, `xbus/object`, `xbus/compat`):**
+- **Rebaseable Optimistic Layers + STM Drafts (`@xwire/core/transactions`):** Overlapping optimistic intents auto-rebase on concurrent server pushes (zero lost updates), support surgical single-layer `revert()`, zero-flicker atomic `settle()`, `AbortSignal` cleanup, and STM `commit({ verifyReads: true })` at `~0.36–0.43 µs/cycle` with zero hot-path overhead.
+- **Fine-Grained State Decomposition (`@xwire/core/optics`, `@xwire/core/object`, `@xwire/core/compat`):**
   - `createAtomMap`: `O(1)` keyed atoms (`24–59 ns` rotating 1,000 keys, `1.6x–2.9x` faster than decomposed `@tanstack/store`).
   - `focus(root, ...path)`: Recursive `DeepPath<T>` / `DeepValue<T, P>` subscribable `ComputedNode` lens.
   - `createObjectStore`: Lazy key allocation, `O(1)` swap-remove pruning, and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore` (`570x–1,040x` faster `setKey` than monolithic store).
-- **Incremental Collections (`xbus/collections`):** Generalized 2-level Chunked Sorted Block Index + `O(1)` Top-K boundary pruning delivering reactive `col.topK(k)` signals (`0.21–0.44 µs/update` on 50,000 rows — `4,580x–9,037x` faster than full filter+sort).
+- **Incremental Collections (`@xwire/core/collections`):** Generalized 2-level Chunked Sorted Block Index + `O(1)` Top-K boundary pruning delivering reactive `col.topK(k)` signals (`0.21–0.44 µs/update` on 50,000 rows — `4,580x–9,037x` faster than full filter+sort).
 - **3.4x–4.3x Less Heap Memory:** `370 B` (V8) / `400 B` (JSC, 7 objects) per `atom + subscriber` pair vs `1,241–1,648 B` (23–30 objects) in `@tanstack/store`.
 
 ---
 
 ## Architecture Overview
 
-Strict **2-Tier Star Topology** — `xbus` core has **0 bytes** of subpath code and **0 circular dependencies**; all extensions compose via 5 lazy zero-cost slots in `src/core/scope.ts`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ADR-001-empirical-selection.md](docs/ADR-001-empirical-selection.md).
+Strict **2-Tier Star Topology** — `@xwire/core` has **0 bytes** of subpath code and **0 circular dependencies**; all extensions compose via 5 lazy zero-cost slots in `src/core/scope.ts`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ADR-001-empirical-selection.md](docs/ADR-001-empirical-selection.md).
 
 ```text
 src/
-├── index.ts                 # `xbus`             — Layer 0 core (Scope, Atom, Computed, subscribe, batch, hooks)
-├── ssr/index.ts             # `xbus/ssr`         — hydratable, dehydrate, hydrate (out-of-order buffer)
-├── transactions/index.ts    # `xbus/transactions`— createOptimisticLayer, runOptimistic, createDraft (STM)
-├── optics/index.ts          # `xbus/optics`      — createAtomMap, type-safe subscribable focus()
-├── object/index.ts          # `xbus/object`      — lazy AtomMap + CoW immutable createObjectStore
-├── compat/index.ts          # `xbus/compat`      — deep PathTrie Auto-Tracking Proxy (legacy migration)
-├── protocol/index.ts        # `xbus/protocol`    — fromExternalSource, createSyncBridge, attachInspector
-├── collections/index.ts     # `xbus/collections` — generic 2-level Chunked B-Tree + reactive topK(k)
-└── react/index.ts           # `xbus/react`       — React 19 Compiler-safe hooks + concurrent SelectorStabilizer
+├── index.ts                 # `@xwire/core`             — Layer 0 core (Scope, Atom, Computed, subscribe, batch, hooks)
+├── ssr/index.ts             # `@xwire/core/ssr`         — hydratable, dehydrate, hydrate (out-of-order buffer)
+├── transactions/index.ts    # `@xwire/core/transactions`— createOptimisticLayer, runOptimistic, createDraft (STM)
+├── optics/index.ts          # `@xwire/core/optics`      — createAtomMap, type-safe subscribable focus()
+├── object/index.ts          # `@xwire/core/object`      — lazy AtomMap + CoW immutable createObjectStore
+├── compat/index.ts          # `@xwire/core/compat`      — deep PathTrie Auto-Tracking Proxy (legacy migration)
+├── protocol/index.ts        # `@xwire/core/protocol`    — fromExternalSource, createSyncBridge, attachInspector
+├── collections/index.ts     # `@xwire/core/collections` — generic 2-level Chunked B-Tree + reactive topK(k)
+└── react/index.ts           # `@xwire/core/react`       — React 19 Compiler-safe hooks + concurrent SelectorStabilizer
 ```
 
 ---
 
 ## Quick Start
 
-### Core Primitives (`xbus`)
+```bash
+npm install @xwire/core
+```
+
+### Core Primitives (`@xwire/core`)
 
 ```ts
-import { atom, computed, batch, createScope } from 'xbus';
+import { atom, computed, batch, createScope } from '@xwire/core';
 
 const count = atom(1);
 const doubled = computed(() => count.get() * 2);
@@ -62,11 +66,11 @@ batch(() => {
 stop();
 ```
 
-### Scoped SSR Hydration (`xbus/ssr`)
+### Scoped SSR Hydration (`@xwire/core/ssr`)
 
 ```ts
-import { createScope } from 'xbus';
-import { hydratable, dehydrate, hydrate } from 'xbus/ssr';
+import { createScope } from '@xwire/core';
+import { hydratable, dehydrate, hydrate } from '@xwire/core/ssr';
 
 // Server (per-request isolated scope; watchers are no-ops)
 const ssr = createScope({ mode: 'ssr' });
@@ -80,11 +84,11 @@ const clientUser = hydratable('user', { name: '' }, { scope: client });
 clientUser.get(); // { name: 'Ada' }
 ```
 
-### Rebaseable Optimistic UI & STM Drafts (`xbus/transactions`)
+### Rebaseable Optimistic UI & STM Drafts (`@xwire/core/transactions`)
 
 ```ts
-import { atom } from 'xbus';
-import { createOptimisticLayer, createDraft } from 'xbus/transactions';
+import { atom } from '@xwire/core';
+import { createOptimisticLayer, createDraft } from '@xwire/core/transactions';
 
 const likes = atom(10);
 
@@ -110,12 +114,12 @@ draft.set(likes, cur + 5);
 draft.commit({ verifyReads: true }); // throws StmConflictError if `likes` changed since read
 ```
 
-### Type-Safe Optics & Incremental Collections (`xbus/optics`, `xbus/collections`)
+### Type-Safe Optics & Incremental Collections (`@xwire/core/optics`, `@xwire/core/collections`)
 
 ```ts
-import { atom, computed } from 'xbus';
-import { createAtomMap, focus } from 'xbus/optics';
-import { createCollection } from 'xbus/collections';
+import { atom, computed } from '@xwire/core';
+import { createAtomMap, focus } from '@xwire/core/optics';
+import { createCollection } from '@xwire/core/collections';
 
 // O(1) keyed fields for large forms/tables
 const fields = createAtomMap<string, string>(() => '');
@@ -137,10 +141,10 @@ const top50 = leaderboard.topK(50);
 const leader = computed(() => top50.get()[0]?.id);
 ```
 
-### React 19 Compiler-Safe Adapter (`xbus/react`)
+### React 19 Compiler-Safe Adapter (`@xwire/core/react`)
 
 ```ts
-import { ScopeProvider, useSignal, useDeferredSignal, useSelector } from 'xbus/react';
+import { ScopeProvider, useSignal, useDeferredSignal, useSelector } from '@xwire/core/react';
 
 // Tearing-free urgent read (100% React Compiler pure)
 const value = useSignal(count);
@@ -155,7 +159,7 @@ const { value: rows, isPending } = useDeferredSignal(top50);
 
 Measured on Apple M1 (`darwin/arm64`) against real `@tanstack/store@0.11.3` (`tanstack-atom` ceiling & `tanstack-store` idiomatic). Lower is better. Full report: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| Benchmark | `xbus` (V8 / JSC) | `tanstack-atom` (V8 / JSC) | `tanstack-store` (V8 / JSC) | Speedup (`xbus` vs TanStack) |
+| Benchmark | `@xwire/core` (V8 / JSC) | `tanstack-atom` (V8 / JSC) | `tanstack-store` (V8 / JSC) | Speedup (`@xwire/core` vs TanStack) |
 | :--- | :---: | :---: | :---: | :--- |
 | **Correctness & GC Gates** | **15/15 PASS** | 7/12 (5 FAIL) | 7/12 (5 FAIL) | Fixes 5 correctness/GC bugs |
 | **B1** Single R/W (`ns/op`) | **42.98** / **32.99** | 47.29 / 47.62 | 47.22 / 63.24 | **1.10x** (V8) · **1.44x–1.92x** (JSC) |

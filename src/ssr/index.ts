@@ -43,7 +43,7 @@ export function hydratable<T>(
     registerKeyedAtom(keyOrSignal._scope, key, keyOrSignal);
     return keyOrSignal;
   }
-  throw new TypeError('[xbus/ssr] hydratable() expects a key string or an Atom');
+  throw new TypeError('[@xwire/core/ssr] hydratable() expects a key string or an Atom');
 }
 
 export function dehydrate(scope?: ReactiveScope): HydratedState {

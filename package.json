@@ -1,8 +1,11 @@
 {
-  "name": "xbus",
+  "name": "@xwire/core",
   "version": "0.1.0",
   "description": "Zero-global scoped reactive core with rebaseable optimistic layers, type-safe optics, and open delta/sync protocols",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/kjmin-dev/xbus.git"

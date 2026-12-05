@@ -1,4 +1,4 @@
-# `xbus` Cross-Engine Precision Benchmark Report (V8 + JavaScriptCore)
+# `@xwire/core` Cross-Engine Precision Benchmark Report (V8 + JavaScriptCore)
 
 * **Baseline:** Real `@tanstack/store@0.11.3` (`tanstack-atom` direct `createAtom`/`batch` ceiling & `tanstack-store` idiomatic `createStore`/`Store`)
 * **Hardware:** Apple M1 (`darwin/arm64`)
@@ -11,7 +11,7 @@
 
 ## 1. Correctness & GC Regression Gates (15 Checks, Identical on V8 & JSC)
 
-| Gate | Description | `xbus` | `tanstack-atom` | `tanstack-store` |
+| Gate | Description | `@xwire/core` | `tanstack-atom` | `tanstack-store` |
 | :--- | :--- | :---: | :---: | :---: |
 | G1 | Basic & Diamond Glitch-Free | **PASS** | PASS | PASS |
 | G2 | Multi-level Early Cutoff | **PASS** | PASS | PASS |
@@ -35,7 +35,7 @@
 
 ### 2.1 Node.js v26.14.0 (V8)
 
-| Scenario | `xbus` | `tanstack-atom` | `tanstack-store` | `xbus` vs `tanstack-atom` / `Store` |
+| Scenario | `@xwire/core` | `tanstack-atom` | `tanstack-store` | `@xwire/core` vs `tanstack-atom` / `Store` |
 | :--- | ---: | ---: | ---: | :--- |
 | **B1** Single R/W (`ns/op` [p95]) | **42.98** [43.69] | 47.29 [48.92] | 47.22 [47.75] | **1.10x** / **1.10x** |
 | **B2a** 1k-field `set()` rot (`µs/op`) | **80.92** | 166.19 | 183.40 | **2.05x** / **2.27x** |
@@ -58,7 +58,7 @@
 
 ### 2.2 Bun 1.3.11 (JavaScriptCore / Safari Engine)
 
-| Scenario | `xbus` | `tanstack-atom` | `tanstack-store` | `xbus` vs `tanstack-atom` / `Store` |
+| Scenario | `@xwire/core` | `tanstack-atom` | `tanstack-store` | `@xwire/core` vs `tanstack-atom` / `Store` |
 | :--- | ---: | ---: | ---: | :--- |
 | **B1** Single R/W (`ns/op` [p95]) | **32.99** [33.23] | 47.62 [61.66] | 63.24 [63.94] | **1.44x** / **1.92x** |
 | **B2a** 1k-field `set()` rot (`µs/op`) | **73.43** | 117.30 | 122.86 | **1.60x** / **1.67x** |
@@ -87,22 +87,22 @@
 | :--- | ---: | ---: | ---: | ---: |
 | `@tanstack/store { createAtom, batch }` | 3,716 | 1,528 | - | - |
 | `@tanstack/store (export *)` | 6,907 | 2,402 | - | - |
-| **`xbus { atom, computed, subscribe, batch }`** | **7,674** | **2,940** | - | - |
-| **`xbus` core (`export *`)** | **7,948** | **3,021** | - | - |
-| `xbus/ssr` | 8,707 | 3,361 | 3,508 | **+487 B** |
-| `xbus/react` (`external: react`) | 8,956 | 3,485 | 3,623 | **+602 B** |
-| `xbus/optics` | 11,028 | 4,101 | 4,251 | **+1,230 B** |
-| `xbus/object` | 11,947 | 4,307 | 4,448 | **+1,427 B** |
-| `xbus/protocol` | 11,920 | 4,405 | 4,550 | **+1,529 B** |
-| `xbus/compat` | 13,111 | 4,716 | 4,856 | **+1,835 B** |
-| `xbus/transactions` | 14,151 | 5,110 | 5,260 | **+2,239 B** |
-| `xbus/collections` | 14,717 | 5,186 | 5,330 | **+2,309 B** |
+| **`@xwire/core { atom, computed, subscribe, batch }`** | **7,674** | **2,940** | - | - |
+| **`@xwire/core` (`export *`)** | **7,948** | **3,021** | - | - |
+| `@xwire/core/ssr` | 8,707 | 3,361 | 3,508 | **+487 B** |
+| `@xwire/core/react` (`external: react`) | 8,956 | 3,485 | 3,623 | **+602 B** |
+| `@xwire/core/optics` | 11,028 | 4,101 | 4,251 | **+1,230 B** |
+| `@xwire/core/object` | 11,947 | 4,307 | 4,448 | **+1,427 B** |
+| `@xwire/core/protocol` | 11,920 | 4,405 | 4,550 | **+1,529 B** |
+| `@xwire/core/compat` | 13,111 | 4,716 | 4,856 | **+1,835 B** |
+| `@xwire/core/transactions` | 14,151 | 5,110 | 5,260 | **+2,239 B** |
+| `@xwire/core/collections` | 14,717 | 5,186 | 5,330 | **+2,309 B** |
 
 ---
 
 ## 4. Honest Trade-Offs
 
-1. **Bundle Size Floor (+0.6 KB vs full `@tanstack/store`):** `xbus` core (`2.95 KB` gz full / `2.87 KB` gz minimal) is `+619 B` larger than full `@tanstack/store` (`2.35 KB` gz) and `+1.41 KB` larger than minimal `{ createAtom, batch }` (`1.49 KB` gz). That overhead buys zero-global SSR scopes, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks, and 5 extension slots.
-2. **V8 Deep Diamond Full Propagation (`B3a`):** `xbus` sweeps JSC (`3.64 µs` vs `3.82–3.99 µs`), while on V8 `B3a` is `5.27 µs` vs `4.34–4.48 µs` (`+18–21%`) due to per-evaluation cycle-stamped edge dedup (`_m`) that fixes Gate 12 (where `@tanstack/store` fails with duplicate edges).
+1. **Bundle Size Floor (+0.6 KB vs full `@tanstack/store`):** `@xwire/core` (`2.95 KB` gz full / `2.87 KB` gz minimal) is `+619 B` larger than full `@tanstack/store` (`2.35 KB` gz) and `+1.41 KB` larger than minimal `{ createAtom, batch }` (`1.49 KB` gz). That overhead buys zero-global SSR scopes, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks, and 5 extension slots.
+2. **V8 Deep Diamond Full Propagation (`B3a`):** `@xwire/core` sweeps JSC (`3.64 µs` vs `3.82–3.99 µs`), while on V8 `B3a` is `5.27 µs` vs `4.34–4.48 µs` (`+18–21%`) due to per-evaluation cycle-stamped edge dedup (`_m`) that fixes Gate 12 (where `@tanstack/store` fails with duplicate edges).
 3. **50k Collection Initial Build (`B9a`):** Building the 2-level Chunked Sorted Block Index takes `~8.1–9.6 ms` and `~2.1–4.5 MB` vs `~1.8–2.1 ms` / `~0.4 MB` for a raw array, amortizing after just **4 single-row updates** (after which every update is `4,580x–9,037x` faster).
 4. **JSC Dictionary Spread (`B2b-1`):** Calling whole-object `store.get()` after every single `setKey()` on a 1,000-key dictionary object incurs JSC's `{ ...obj }` spread cost (`35.3 µs` vs `1.6 µs` on V8). For hot 1,000-field forms, prefer `createAtomMap` (`24–59 ns`) or field-level subscriptions (`114–303 ns`).

@@ -1,6 +1,6 @@
-# `xbus` Final Architecture Specification
+# `@xwire/core` Final Architecture Specification
 
-This document specifies the finalized **3-Layer Star-Topology Architecture** of `xbus`, empirically selected and refined across V8 (`Node v26.14.0`) and JavaScriptCore (`Bun 1.3.11`).
+This document specifies the finalized **3-Layer Star-Topology Architecture** of `@xwire/core`, empirically selected and refined across V8 (`Node v26.14.0`) and JavaScriptCore (`Bun 1.3.11`).
 
 ---
 
@@ -24,20 +24,20 @@ This document specifies the finalized **3-Layer Star-Topology Architecture** of 
 ```mermaid
 flowchart TB
     subgraph L2["Layer 2: Open Protocols & Specialized Engines"]
-        PROTO["xbus/protocol (ExternalSource, SyncBridge, Inspector)"]
-        COL["xbus/collections (2-Level Chunked B-Tree + Reactive topK)"]
+        PROTO["@xwire/core/protocol (ExternalSource, SyncBridge, Inspector)"]
+        COL["@xwire/core/collections (2-Level Chunked B-Tree + Reactive topK)"]
     end
 
     subgraph L1["Layer 1: Opt-In Tree-Shakeable Subpaths (0B in Core)"]
-        SSR["xbus/ssr (hydratable, dehydrate, hydrate)"]
-        TX["xbus/transactions (OptimisticLayer, runOptimistic, STM Draft)"]
-        OPT["xbus/optics (createAtomMap, subscribable DeepPath focus)"]
-        OBJ["xbus/object (lazy AtomMap + CoW ObjectStore)"]
-        CMP["xbus/compat (WeakMap PathTrie Deep Proxy)"]
-        RCT["xbus/react (React 19 Compiler-Safe Hooks + SelectorStabilizer)"]
+        SSR["@xwire/core/ssr (hydratable, dehydrate, hydrate)"]
+        TX["@xwire/core/transactions (OptimisticLayer, runOptimistic, STM Draft)"]
+        OPT["@xwire/core/optics (createAtomMap, subscribable DeepPath focus)"]
+        OBJ["@xwire/core/object (lazy AtomMap + CoW ObjectStore)"]
+        CMP["@xwire/core/compat (WeakMap PathTrie Deep Proxy)"]
+        RCT["@xwire/core/react (React 19 Compiler-Safe Hooks + SelectorStabilizer)"]
     end
 
-    subgraph L0["Layer 0: xbus Core (src/core/* & src/index.ts)"]
+    subgraph L0["Layer 0: @xwire/core Core (src/core/* & src/index.ts)"]
         CORE["ReactiveScope · Monomorphic Push-Pull · Forward-Only Unwatched Links · 5 Lazy Slots"]
     end
 
@@ -51,18 +51,18 @@ flowchart TB
 
 | Slot | Location | Initial Value | Consumers | Hot-Path Cost |
 | :--- | :--- | :--- | :--- | :--- |
-| **`_ext`** | `AtomNode` | `undefined` | `xbus/transactions` (OptimisticLayer intent folding), `xbus/object` (`store.field` CoW sync) | 1 null check in `set()` (~0 ns) |
-| **`_draft`** | `ScopeImpl` | `undefined` | `xbus/transactions` (`createDraft` CoW overlay & STM read-set tracking) | 1 null check in `get()`/`set()` |
-| **`_flushHooks`** | `ScopeImpl` | `undefined` | `xbus/collections` (1x/batch `topK` materialization), `xbus/protocol` (`SyncBridge` batch push) | 1 null check in `_drain()` |
-| **`_keyed` / `_hydrated`** | `ScopeImpl` | `undefined` | `xbus/ssr` (out-of-order hydration w/ delete-on-consume), `xbus/protocol` (`SyncBridge`) | Only touched when `{ key }` passed |
-| **`_inst`** | `ScopeImpl` | `undefined` | `xbus/protocol` (`attachInspector`), `xbus/transactions` (`settle` atomic rollback undo log) | 1 null check; `performance.now()` skipped when `undefined` |
+| **`_ext`** | `AtomNode` | `undefined` | `@xwire/core/transactions` (OptimisticLayer intent folding), `@xwire/core/object` (`store.field` CoW sync) | 1 null check in `set()` (~0 ns) |
+| **`_draft`** | `ScopeImpl` | `undefined` | `@xwire/core/transactions` (`createDraft` CoW overlay & STM read-set tracking) | 1 null check in `get()`/`set()` |
+| **`_flushHooks`** | `ScopeImpl` | `undefined` | `@xwire/core/collections` (1x/batch `topK` materialization), `@xwire/core/protocol` (`SyncBridge` batch push) | 1 null check in `_drain()` |
+| **`_keyed` / `_hydrated`** | `ScopeImpl` | `undefined` | `@xwire/core/ssr` (out-of-order hydration w/ delete-on-consume), `@xwire/core/protocol` (`SyncBridge`) | Only touched when `{ key }` passed |
+| **`_inst`** | `ScopeImpl` | `undefined` | `@xwire/core/protocol` (`attachInspector`), `@xwire/core/transactions` (`settle` atomic rollback undo log) | 1 null check; `performance.now()` skipped when `undefined` |
 
 ---
 
 ## 4. Key Architectural Invariants
 
-1. **Snapshot Immutability (`xbus/object`):** `createObjectStore` uses `_sh` (`snapshotShared`) lazy Copy-on-Write: `setKey()` mutates in-place ONLY while no caller has observed the current snapshot (`_sh === false`); once `get()` exposes the snapshot, the next `setKey()` clones once (`_sh = false`), guaranteeing React 19 `useSyncExternalStore` immutability without eager per-write cloning.
-2. **Concurrent-Abort-Safe React 19 Selectors (`xbus/react`):** `SelectorStabilizer` (extracted to `src/react/stabilizer.ts`) separates uncommitted render-phase memoization (`_snapInput`, `_snapSelector`, `_snapOutput`) from committed subscription state (`_committedSelector`, `_committedOutput`, synced strictly inside `useInsertionEffect`). An aborted concurrent render can never corrupt `shouldNotify()` for the still-mounted UI.
-3. **Zero-Flicker Atomic `settle()` (`xbus/transactions`):** `layer.settle(serverUpdate)` snapshots committed values/versions of touched atoms + intercepts any writes inside `serverUpdate()` via `scope._inst`, strips the layer inside `batch()`, and restores every base atom atomically if `serverUpdate()` throws.
+1. **Snapshot Immutability (`@xwire/core/object`):** `createObjectStore` uses `_sh` (`snapshotShared`) lazy Copy-on-Write: `setKey()` mutates in-place ONLY while no caller has observed the current snapshot (`_sh === false`); once `get()` exposes the snapshot, the next `setKey()` clones once (`_sh = false`), guaranteeing React 19 `useSyncExternalStore` immutability without eager per-write cloning.
+2. **Concurrent-Abort-Safe React 19 Selectors (`@xwire/core/react`):** `SelectorStabilizer` (extracted to `src/react/stabilizer.ts`) separates uncommitted render-phase memoization (`_snapInput`, `_snapSelector`, `_snapOutput`) from committed subscription state (`_committedSelector`, `_committedOutput`, synced strictly inside `useInsertionEffect`). An aborted concurrent render can never corrupt `shouldNotify()` for the still-mounted UI.
+3. **Zero-Flicker Atomic `settle()` (`@xwire/core/transactions`):** `layer.settle(serverUpdate)` snapshots committed values/versions of touched atoms + intercepts any writes inside `serverUpdate()` via `scope._inst`, strips the layer inside `batch()`, and restores every base atom atomically if `serverUpdate()` throws.
 4. **External Pull Bitflag (`F_EXTERNAL`):** Propagates bitwise during `linkDep` (`sub.flags |= dep.flags & F_EXTERNAL`) so unwatched `computed()` graphs reading `fromExternalSource()` or `col.topK(k)` always observe fresh external snapshots.
-5. **Deterministic Total-Order Collection Index (`xbus/collections`):** `createCollection<T, K>` wraps user `compare(a, b)` with deterministic key tie-breaking (`_totalCmp`) over a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`), paired with `O(1)` Top-K boundary checks and `TopKSignal` (`AtomNode` subclass) so `col.topK(k)` is a first-class reactive signal.
+5. **Deterministic Total-Order Collection Index (`@xwire/core/collections`):** `createCollection<T, K>` wraps user `compare(a, b)` with deterministic key tie-breaking (`_totalCmp`) over a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`), paired with `O(1)` Top-K boundary checks and `TopKSignal` (`AtomNode` subclass) so `col.topK(k)` is a first-class reactive signal.
