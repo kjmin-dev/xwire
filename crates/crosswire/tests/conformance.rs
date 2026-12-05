@@ -58,6 +58,16 @@ fn conformance_optimistic_rebase_vectors() {
                         .unwrap()
                         .settle_with(|| scope.set(atom, srv));
                 }
+                "layer_settle_fail" => {
+                    let lname = op.get("layer").unwrap().as_str().unwrap();
+                    let srv = op.get("serverValue").unwrap().as_i64().unwrap();
+                    let res: Result<(), &'static str> =
+                        layers.get_mut(lname).unwrap().try_settle(|| {
+                            scope.set(atom, srv);
+                            Err("simulated server failure")
+                        });
+                    assert_eq!(res, Err("simulated server failure"));
+                }
                 "assert" => {
                     let expected = op.get("expected").unwrap().as_i64().unwrap();
                     assert_eq!(scope.get(atom), expected, "case '{name}' mismatch");
@@ -65,6 +75,84 @@ fn conformance_optimistic_rebase_vectors() {
                 other => panic!("unknown op '{other}' in conformance.json"),
             }
         }
+    }
+}
+
+#[test]
+fn conformance_stm_draft_vectors() {
+    let root = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
+    let cases = root
+        .as_object()
+        .unwrap()
+        .get("stmDraftCases")
+        .unwrap()
+        .as_array()
+        .unwrap();
+
+    for case in cases {
+        let obj = case.as_object().unwrap();
+        let name = obj.get("name").unwrap().as_str().unwrap();
+        let initial = obj.get("initial").unwrap().as_i64().unwrap();
+        let opt_delta = obj.get("optimisticDelta").unwrap().as_i64().unwrap();
+        let exp_committed = obj.get("expectedCommittedRead").unwrap().as_i64().unwrap();
+        let exp_effective = obj.get("expectedEffectiveRead").unwrap().as_i64().unwrap();
+        let write_delta = obj.get("draftWriteDelta").unwrap().as_i64().unwrap();
+        let concurrent_srv = obj.get("concurrentServerWrite").unwrap().as_i64().unwrap();
+        let exp_after_conflict = obj
+            .get("expectedAfterConflictEffective")
+            .unwrap()
+            .as_i64()
+            .unwrap();
+        let exp_after_clean = obj
+            .get("expectedAfterCleanCommitEffective")
+            .unwrap()
+            .as_i64()
+            .unwrap();
+
+        let scope = Scope::new();
+        let atom = scope.atom(initial);
+        let mut layer = OptimisticLayer::new(&scope);
+        layer.update(atom, move |v| v + opt_delta);
+
+        let mut committed_draft = Draft::with_base(&scope, DraftBase::Committed);
+        let mut effective_draft = Draft::with_base(&scope, DraftBase::Effective);
+        assert_eq!(
+            committed_draft.get(atom).unwrap(),
+            exp_committed,
+            "case '{name}' committed read"
+        );
+        assert_eq!(
+            effective_draft.get(atom).unwrap(),
+            exp_effective,
+            "case '{name}' effective read"
+        );
+        effective_draft.discard();
+
+        let cur = committed_draft.get(atom).unwrap();
+        committed_draft.set(atom, cur + write_delta).unwrap();
+        scope.set(atom, concurrent_srv);
+        assert!(
+            matches!(
+                committed_draft.commit_verified(),
+                Err(DraftError::StmConflict { .. })
+            ),
+            "case '{name}' expected STM conflict"
+        );
+        assert_eq!(
+            scope.get(atom),
+            exp_after_conflict,
+            "case '{name}' effective after conflict"
+        );
+
+        let mut clean_draft = Draft::with_base(&scope, DraftBase::Committed);
+        let cur2 = clean_draft.get(atom).unwrap();
+        clean_draft.set(atom, cur2 + write_delta).unwrap();
+        clean_draft.commit_verified().unwrap();
+        assert_eq!(
+            scope.get(atom),
+            exp_after_clean,
+            "case '{name}' effective after clean commit"
+        );
     }
 }
 
@@ -196,4 +284,26 @@ fn conformance_wire_json_fixtures() {
     assert_eq!(patches[1].key, "user");
     assert_eq!(patches[1].value, WireValue::String("Grace".into()));
     assert_eq!(StatePatch::slice_to_json(&patches), patches_json);
+
+    // Nested escaped & unicode JSON wire round-trip parity
+    let nested_json = fixtures.get("nestedEscapedJson").unwrap().as_str().unwrap();
+    let nested_scope = Scope::new();
+    hydrate_json(&nested_scope, nested_json).unwrap();
+    let arr = hydratable(&nested_scope, "arr", WireValue::Array(Vec::new()));
+    let meta = hydratable(&nested_scope, "meta", WireValue::Object(BTreeMap::new()));
+    let unicode = hydratable(&nested_scope, "unicode", String::new());
+    assert_eq!(
+        nested_scope.get(arr),
+        WireValue::Array(vec![
+            WireValue::Int(0),
+            WireValue::Int(-7),
+            WireValue::Bool(true),
+            WireValue::Bool(false),
+            WireValue::Null,
+            WireValue::String("line\n\"q\"".into()),
+        ])
+    );
+    assert!(nested_scope.get(meta).as_object().is_some());
+    assert_eq!(nested_scope.get(unicode), "한글/Ω");
+    assert_eq!(dehydrate_json(&nested_scope), nested_json);
 }

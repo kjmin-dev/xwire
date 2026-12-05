@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { act, createElement, startTransition, type ReactElement } from 'react';
+import { StrictMode, act, createElement, startTransition, type ReactElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { Window } from 'happy-dom';
 import { createScope, defaultScope, type Atom, type ReactiveScope } from '../src/index.ts';
 import type { AtomNode, Link } from '../src/core/internal.ts';
+import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
+import { createOptimisticLayer } from '../src/transactions/index.ts';
 import { createObjectStore } from '../src/object/index.ts';
 import { createDeepStore } from '../src/compat/index.ts';
 import {
@@ -22,6 +24,15 @@ function subLinkCount(node: unknown): number {
   let n = 0;
   for (let l: Link | undefined = (node as AtomNode<unknown>)._subs; l; l = l.b) n++;
   return n;
+}
+
+const selectPairA = (s: { a: number; b: number }): number => s.a;
+const selectPairB = (s: { a: number; b: number }): number => s.b;
+
+function HydratedApp(props: { title: Atom<string>; clicks: Atom<number> }): ReactElement {
+  const t = useSignal(props.title);
+  const c = useSignal(props.clicks);
+  return createElement('section', { id: 'ssr-app' }, `${t}#${c}`);
 }
 
 function SsrProfile(props: {
@@ -282,6 +293,201 @@ async function testClientHooksWithDom(): Promise<void> {
     assert.strictEqual(subLinkCount(query), 0);
     assert.strictEqual(subLinkCount((scopedObj as unknown as { _dep: AtomNode<number> })._dep), 0);
     assert.strictEqual(subLinkCount((scopedDeep as unknown as { _dep: AtomNode<number> })._dep), 0);
+
+    // 6) React 19 StrictMode double-render & double-effect purity (zero duplicate links)
+    const strictScope = createScope();
+    const strictCount = strictScope.atom(10);
+    const strictProfile = strictScope.atom({ label: 'strict-a', noise: 0 });
+    const strictRoot = createRoot(container as unknown as Element);
+
+    function StrictChild(): ReactElement {
+      const c = useSignal(strictCount);
+      const d = useDeferredSignal(strictCount);
+      const label = useSelector(strictProfile, (p) => p.label);
+      return createElement('div', { id: 'strict' }, `${c}:${d.value}:${label}`);
+    }
+
+    await act(async () => {
+      strictRoot.render(
+        createElement(
+          StrictMode,
+          null,
+          createElement(ScopeProvider, { scope: strictScope }, createElement(StrictChild)),
+        ),
+      );
+    });
+    assert.strictEqual(container.textContent, '10:10:strict-a');
+    // Even after StrictMode's mount -> unmount -> remount effect cycle, exactly 1 live link per hook
+    assert.strictEqual(subLinkCount(strictCount), 2);
+    assert.strictEqual(subLinkCount(strictProfile), 1);
+
+    await act(async () => {
+      strictCount.set(25);
+      strictProfile.set({ label: 'strict-b', noise: 1 });
+    });
+    assert.strictEqual(container.textContent, '25:25:strict-b');
+
+    await act(async () => {
+      strictRoot.unmount();
+    });
+    assert.strictEqual(subLinkCount(strictCount), 0);
+    assert.strictEqual(subLinkCount(strictProfile), 0);
+
+    // 7) Tearing-freedom across sibling diamond consumers + OptimisticLayer + SelectorStabilizer abort safety
+    const tearScope = createScope();
+    const baseNum = tearScope.atom(1);
+    const scaled = tearScope.computed(() => baseNum.get() * 10);
+    const tearStore = createObjectStore(tearScope, { v: 1, tag: 'ok' });
+    const tearRoot = createRoot(container as unknown as Element);
+    const observedFrames: string[] = [];
+
+    function SiblingBase(): ReactElement {
+      return createElement('span', { id: 'base' }, String(useSignal(baseNum)));
+    }
+    function SiblingScaled(): ReactElement {
+      return createElement('span', { id: 'scaled' }, String(useSignal(scaled)));
+    }
+    function SiblingObj(): ReactElement {
+      const v = useSelector(tearStore, (s) => s.v * 10);
+      return createElement('span', { id: 'obj' }, String(v));
+    }
+    function TearingHarness(): ReactElement {
+      return createElement(
+        ScopeProvider,
+        { scope: tearScope },
+        createElement(SiblingBase),
+        '|',
+        createElement(SiblingScaled),
+        '|',
+        createElement(SiblingObj),
+      );
+    }
+
+    await act(async () => {
+      tearRoot.render(createElement(TearingHarness));
+    });
+    const assertNoTearing = (): void => {
+      const text = container.textContent ?? '';
+      observedFrames.push(text);
+      const parts = text.split('|').map(Number);
+      assert.strictEqual(parts[1], parts[0]! * 10, `Torn diamond render detected: ${text}`);
+      assert.strictEqual(parts[2], parts[0]! * 10, `Torn store render detected: ${text}`);
+    };
+    assertNoTearing();
+
+    // Rapid batched updates + optimistic update/revert/settle must never tear across siblings
+    for (let step = 2; step <= 8; step++) {
+      await act(async () => {
+        tearScope.batch(() => {
+          baseNum.set(step);
+          tearStore.setKey('v', step);
+        });
+      });
+      assertNoTearing();
+    }
+
+    const optLayer = createOptimisticLayer(tearScope);
+    await act(async () => {
+      tearScope.batch(() => {
+        optLayer.update(baseNum, (n) => n + 5);
+        optLayer.update(tearStore.field('v'), (n) => n + 5);
+      });
+    });
+    assertNoTearing();
+    assert.strictEqual(container.textContent, '13|130|130');
+
+    await act(async () => {
+      optLayer.revert();
+    });
+    assertNoTearing();
+    assert.strictEqual(container.textContent, '8|80|80');
+
+    // Concurrent rapid startTransition convergence
+    await act(async () => {
+      tearRoot.unmount();
+    });
+    const transRoot = createRoot(container as unknown as Element);
+    const tQuery = tearScope.atom('q0');
+    function TransitionView(): ReactElement {
+      const d = useDeferredSignal(tQuery);
+      return createElement('span', null, `${d.value}:${String(d.isPending)}`);
+    }
+    await act(async () => {
+      transRoot.render(
+        createElement(ScopeProvider, { scope: tearScope }, createElement(TransitionView)),
+      );
+    });
+    await act(async () => {
+      startTransition(() => tQuery.set('q1'));
+      startTransition(() => tQuery.set('q2'));
+      startTransition(() => tQuery.set('q3'));
+    });
+    assert.strictEqual(container.textContent, 'q3:false');
+    await act(async () => {
+      transRoot.unmount();
+    });
+
+    // SelectorStabilizer concurrent aborted-render invariant:
+    // Uncommitted getSnapshot() during a discarded render must NOT corrupt committed shouldNotify().
+    const stab = new SelectorStabilizer<{ a: number; b: number }, number>();
+    const initObj = { a: 1, b: 100 };
+    assert.strictEqual(stab.getSnapshot(initObj, selectPairA), 1);
+    stab.syncCommitted(selectPairA, 1);
+    // Simulate a concurrent render with a new selector `selectPairB` that is later aborted
+    assert.strictEqual(stab.getSnapshot(initObj, selectPairB), 100);
+    // Mutation to `b` must NOT wake the still-committed `selectPairA` UI
+    assert.strictEqual(stab.shouldNotify({ a: 1, b: 200 }), false);
+    // Mutation to `a` MUST wake the still-committed `selectPairA` UI
+    assert.strictEqual(stab.shouldNotify({ a: 2, b: 200 }), true);
+
+    // 8) Full SSR renderToString -> dehydrate -> JSON -> client hydrate -> hydrateRoot E2E
+    const { hydrateRoot } = await import('react-dom/client');
+    const serverScope = createScope({ mode: 'ssr' });
+    const serverTitle = hydratable('title', 'SSR-Ada', { scope: serverScope });
+    const serverClicks = hydratable('clicks', 7, { scope: serverScope });
+
+    const ssrHtml = renderToString(
+      createElement(
+        ScopeProvider,
+        { scope: serverScope },
+        createElement(HydratedApp, { title: serverTitle, clicks: serverClicks }),
+      ),
+    );
+    assert.strictEqual(ssrHtml, '<section id="ssr-app">SSR-Ada#7</section>');
+    const wirePayload = JSON.stringify(dehydrate(serverScope));
+
+    const clientScope = createScope();
+    hydrate(clientScope, JSON.parse(wirePayload) as Record<string, unknown>);
+    const clientTitle = hydratable('title', 'fallback', { scope: clientScope });
+    const clientClicks = hydratable('clicks', 0, { scope: clientScope });
+
+    const hydrateContainer = win.document.createElement('div');
+    hydrateContainer.innerHTML = ssrHtml;
+    win.document.body.appendChild(hydrateContainer);
+    let hRoot!: ReturnType<typeof hydrateRoot>;
+    await act(async () => {
+      hRoot = hydrateRoot(
+        hydrateContainer as unknown as Element,
+        createElement(
+          ScopeProvider,
+          { scope: clientScope },
+          createElement(HydratedApp, { title: clientTitle, clicks: clientClicks }),
+        ),
+      );
+    });
+    assert.strictEqual(hydrateContainer.textContent, 'SSR-Ada#7');
+
+    await act(async () => {
+      clientClicks.set((n) => n + 1);
+      clientTitle.set('Hydrated-Grace');
+    });
+    assert.strictEqual(hydrateContainer.textContent, 'Hydrated-Grace#8');
+
+    await act(async () => {
+      hRoot.unmount();
+    });
+    assert.strictEqual(subLinkCount(clientTitle), 0);
+    assert.strictEqual(subLinkCount(clientClicks), 0);
   } finally {
     for (const key of domKeys) {
       const desc = savedDescriptors.get(key);

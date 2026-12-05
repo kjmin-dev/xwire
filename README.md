@@ -25,7 +25,7 @@ Empirically designed and benchmarked head-to-head against `@tanstack/store@0.11.
 
 ## Architecture Overview
 
-Strict **2-Tier Star Topology** — `@xwire/core` has **0 bytes** of subpath code and **0 circular dependencies**; all extensions compose via 5 lazy zero-cost slots in `src/core/scope.ts`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ADR-001-empirical-selection.md](docs/ADR-001-empirical-selection.md).
+Strict **2-Tier Star Topology** — `@xwire/core` has **0 bytes** of subpath code and **0 circular dependencies**; all extensions compose via 5 lazy zero-cost slots in `src/core/scope.ts`. See [docs/API.md](docs/API.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [docs/ADR-001-empirical-selection.md](docs/ADR-001-empirical-selection.md).
 
 ```text
 src/
