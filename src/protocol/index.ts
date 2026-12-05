@@ -5,12 +5,15 @@ import {
   ScopeImpl,
   emitAtom,
   flushScope,
+  isDraftStoreTarget,
   linkDep,
   resolveScope,
   runUntracked,
   scheduleFlushHook,
   setBaseInstrumentation,
-  writeAtomBase,
+  writeSignalBase,
+  type DraftStoreTarget,
+  type LiftedWritableSignal,
   type ScopeInstrumentation,
 } from '../core/internal.ts';
 import type {
@@ -172,6 +175,7 @@ export function fromExternalSource<TView>(
 
 interface InstHub {
   w: ScopeInstrumentation['onWrite'][];
+  sw: ScopeInstrumentation['onStoreWrite'][];
   c: ScopeInstrumentation['onCompute'][];
   f: ScopeInstrumentation['onFlush'][];
   e: ScopeInstrumentation['onError'][];
@@ -179,18 +183,20 @@ interface InstHub {
 }
 
 const _hubs = /* @__PURE__ */ new WeakMap<ScopeImpl, InstHub>();
-const _keyCache = /* @__PURE__ */ new WeakMap<AtomNode<any>, string>();
+const _keyCache = /* @__PURE__ */ new WeakMap<object, string>();
 
-function findAtomKey(sc: ScopeImpl, atom: AtomNode<any>): string | undefined {
-  const extKey = atom._ext?.key;
-  if (extKey !== undefined) return extKey;
+function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
+  if (target instanceof AtomNode) {
+    const extKey = target._ext?.key;
+    if (extKey !== undefined) return extKey;
+  }
   const keyed = sc._keyed;
   if (keyed === undefined) return undefined;
-  const cached = _keyCache.get(atom);
-  if (cached !== undefined && keyed.get(cached) === atom) return cached;
-  for (const [k, a] of keyed) {
-    if (a === atom) {
-      _keyCache.set(atom, k);
+  const cached = _keyCache.get(target);
+  if (cached !== undefined && keyed.get(cached) === target) return cached;
+  for (const [k, s] of keyed) {
+    if (s === target) {
+      _keyCache.set(target, k);
       return k;
     }
   }
@@ -204,6 +210,13 @@ function syncHub(sc: ScopeImpl, hub: InstHub): void {
       ? (atom, prevBase, nextBase, prevBaseVer) => {
           const list = hub.w.slice();
           for (let i = 0; i < list.length; i++) list[i]!(atom, prevBase, nextBase, prevBaseVer);
+        }
+      : undefined;
+  inst.onStoreWrite =
+    hub.sw.length > 0
+      ? (store, prevBase, nextBase) => {
+          const list = hub.sw.slice();
+          for (let i = 0; i < list.length; i++) list[i]!(store, prevBase, nextBase);
         }
       : undefined;
   inst.onCompute =
@@ -228,7 +241,7 @@ function syncHub(sc: ScopeImpl, hub: InstHub): void {
         }
       : undefined;
 
-  if (!hub.w.length && !hub.c.length && !hub.f.length && !hub.e.length) {
+  if (!hub.w.length && !hub.sw.length && !hub.c.length && !hub.f.length && !hub.e.length) {
     _hubs.delete(sc);
     setBaseInstrumentation(sc, undefined);
   } else {
@@ -239,10 +252,11 @@ function syncHub(sc: ScopeImpl, hub: InstHub): void {
 function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Unsubscribe {
   let hub = _hubs.get(sc);
   if (hub === undefined) {
-    hub = { w: [], c: [], f: [], e: [], inst: {} };
+    hub = { w: [], sw: [], c: [], f: [], e: [], inst: {} };
     _hubs.set(sc, hub);
   }
   if (hooks.onWrite !== undefined) hub.w.push(hooks.onWrite);
+  if (hooks.onStoreWrite !== undefined) hub.sw.push(hooks.onStoreWrite);
   if (hooks.onCompute !== undefined) hub.c.push(hooks.onCompute);
   if (hooks.onFlush !== undefined) hub.f.push(hooks.onFlush);
   if (hooks.onError !== undefined) hub.e.push(hooks.onError);
@@ -257,6 +271,10 @@ function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Un
     if (hooks.onWrite !== undefined) {
       const i = cur.w.indexOf(hooks.onWrite);
       if (i >= 0) cur.w.splice(i, 1);
+    }
+    if (hooks.onStoreWrite !== undefined) {
+      const i = cur.sw.indexOf(hooks.onStoreWrite);
+      if (i >= 0) cur.sw.splice(i, 1);
     }
     if (hooks.onCompute !== undefined) {
       const i = cur.c.indexOf(hooks.onCompute);
@@ -292,7 +310,7 @@ export function attachInspector(
         type: 'write',
         scope: sc,
         target: atom,
-        key: findAtomKey(sc, atom),
+        key: findSignalKey(sc, atom),
         prevValue: prevBase,
         nextValue: nextBase,
         version: prevBaseVer + 1,
@@ -357,6 +375,8 @@ export function createSyncBridge(
 
   let explicitByKey: Map<string, WritableSignal<any>> | undefined;
   let explicitByAtom: Map<AtomNode<any>, string> | undefined;
+  let explicitByStore: Map<DraftStoreTarget<any>, string> | undefined;
+  let derivedByRoot: Map<object, { key: string; sig: LiftedWritableSignal<any> }[]> | undefined;
   if (opts?.atoms !== undefined) {
     explicitByKey = new Map();
     explicitByAtom = new Map();
@@ -365,7 +385,25 @@ export function createSyncBridge(
       const k = keys[i]!;
       const sig = opts.atoms[k]!;
       explicitByKey.set(k, sig);
-      if (sig instanceof AtomNode) explicitByAtom.set(sig, k);
+      if (sig instanceof AtomNode) {
+        explicitByAtom.set(sig, k);
+      } else if (isDraftStoreTarget(sig)) {
+        (explicitByStore ??= new Map()).set(sig, k);
+      } else {
+        const lifted = sig as LiftedWritableSignal<any>;
+        if (
+          typeof lifted._rootSignal === 'function' &&
+          typeof lifted._readFromRoot === 'function'
+        ) {
+          const rootSig = lifted._rootSignal();
+          let list = derivedByRoot?.get(rootSig);
+          if (list === undefined) {
+            list = [];
+            (derivedByRoot ??= new Map()).set(rootSig, list);
+          }
+          list.push({ key: k, sig: lifted });
+        }
+      }
     }
   }
 
@@ -384,14 +422,53 @@ export function createSyncBridge(
     void adapter.push(patches);
   };
 
+  const enqueueKey = (key: string, value: unknown): void => {
+    if (filter !== undefined && !filter(key)) return;
+    pending.set(key, value);
+    scheduleFlushHook(sc, flushPending);
+  };
+
+  const emitDerived = (root: object, prevBase: unknown, nextBase: unknown): void => {
+    const list = derivedByRoot?.get(root);
+    if (list !== undefined) {
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i]!;
+        const pv = entry.sig._readFromRoot!(prevBase);
+        const nv = entry.sig._readFromRoot!(nextBase);
+        if (!Object.is(pv, nv)) enqueueKey(entry.key, nv);
+      }
+    }
+    const keyed = sc._keyed;
+    if (keyed !== undefined) {
+      for (const [k, sig] of keyed) {
+        if (sig instanceof AtomNode || isDraftStoreTarget(sig)) continue;
+        if (explicitByKey !== undefined && explicitByKey.has(k)) continue;
+        const lifted = sig as LiftedWritableSignal<any>;
+        if (
+          typeof lifted._rootSignal === 'function' &&
+          typeof lifted._readFromRoot === 'function' &&
+          lifted._rootSignal() === root
+        ) {
+          const pv = lifted._readFromRoot(prevBase);
+          const nv = lifted._readFromRoot(nextBase);
+          if (!Object.is(pv, nv)) enqueueKey(k, nv);
+        }
+      }
+    }
+  };
+
   const unsubInst = registerInstrumentation(sc, {
-    onWrite(atom, _prevBase, nextBase) {
+    onWrite(atom, prevBase, nextBase) {
       if (disposed || applyingRemote) return;
-      const key = explicitByAtom?.get(atom) ?? findAtomKey(sc, atom);
-      if (key === undefined) return;
-      if (filter !== undefined && !filter(key)) return;
-      pending.set(key, nextBase);
-      scheduleFlushHook(sc, flushPending);
+      const key = explicitByAtom?.get(atom) ?? findSignalKey(sc, atom);
+      if (key !== undefined) enqueueKey(key, nextBase);
+      emitDerived(atom, prevBase, nextBase);
+    },
+    onStoreWrite(store, prevBase, nextBase) {
+      if (disposed || applyingRemote) return;
+      const key = explicitByStore?.get(store) ?? findSignalKey(sc, store);
+      if (key !== undefined) enqueueKey(key, nextBase);
+      emitDerived(store, prevBase, nextBase);
     },
   });
 
@@ -411,14 +488,7 @@ export function createSyncBridge(
           if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) {
             sc._hydrated = undefined;
           }
-          if (target instanceof AtomNode) {
-            writeAtomBase(target, patch.value);
-          } else if (target.setValue !== undefined) {
-            target.setValue(patch.value);
-          } else {
-            const val = patch.value;
-            target.set(typeof val === 'function' ? () => val : val);
-          }
+          writeSignalBase(sc, target, patch.value);
         } else {
           (sc._hydrated ??= new Map()).set(key, patch.value);
         }

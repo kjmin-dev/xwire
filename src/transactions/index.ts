@@ -8,6 +8,7 @@ import {
   ensureAtomExt,
   getCommittedValue,
   getCommittedVersion,
+  isDraftStoreTarget,
   popWriteCapture,
   propagate,
   pushWriteCapture,
@@ -18,6 +19,7 @@ import {
   shouldForwardCapturedWrite,
   writeAtomBase,
   type DraftInterceptor,
+  type DraftStoreTarget,
   type LayerIntentRecord,
   type LiftedWritableSignal,
   type WriteCaptureFn,
@@ -411,14 +413,18 @@ class DraftImpl implements Draft, DraftInterceptor {
   declare _sc: ScopeImpl;
   declare _cl: boolean;
   declare _w: Map<AtomNode<any>, unknown>;
+  declare _sw: Map<DraftStoreTarget<any>, unknown> | undefined;
   declare _rv: Map<AtomNode<any>, number>;
+  declare _srv: Map<DraftStoreTarget<any>, number> | undefined;
 
   constructor(scope: ScopeImpl, base: DraftBaseMode) {
     this.base = base;
     this._sc = scope;
     this._cl = false;
     this._w = new Map();
+    this._sw = undefined;
     this._rv = new Map();
+    this._srv = undefined;
   }
 
   get closed(): boolean {
@@ -452,6 +458,25 @@ class DraftImpl implements Draft, DraftInterceptor {
     this._w.set(atom, val);
   }
 
+  readStore<T>(store: DraftStoreTarget<T>): T {
+    assertOpen(this);
+    if (this._sw !== undefined && this._sw.has(store)) return this._sw.get(store) as T;
+    const srv = (this._srv ??= new Map());
+    if (!srv.has(store)) {
+      srv.set(store, store._draftVersion(this.base));
+    }
+    return store._draftRead(this.base);
+  }
+
+  writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void {
+    assertOpen(this);
+    const val =
+      !raw && typeof next === 'function'
+        ? (next as (prev: T) => T)(this.readStore(store))
+        : (next as T);
+    (this._sw ??= new Map()).set(store, val);
+  }
+
   readComputed<T>(comp: ComputedNode<T>): T {
     assertOpen(this);
     if (comp.flags & F_RECURSED_CHECK) throw new Error('Cycle');
@@ -474,6 +499,7 @@ class DraftImpl implements Draft, DraftInterceptor {
     assertOpen(this);
     if (sig instanceof AtomNode) return this.readAtom(sig);
     if (sig instanceof ComputedNode) return this.readComputed(sig);
+    if (isDraftStoreTarget<T>(sig)) return this.readStore(sig);
     return this.run(() => sig.get());
   }
 
@@ -481,6 +507,10 @@ class DraftImpl implements Draft, DraftInterceptor {
     assertOpen(this);
     if (sig instanceof AtomNode) {
       this.writeAtom(sig, next);
+      return;
+    }
+    if (isDraftStoreTarget<T>(sig)) {
+      this.writeStore(sig, next);
       return;
     }
     this.run(() => {
@@ -522,26 +552,48 @@ class DraftImpl implements Draft, DraftInterceptor {
         if (curVer !== ver) {
           this._cl = true;
           this._w.clear();
+          this._sw?.clear();
           this._rv.clear();
+          this._srv?.clear();
           throw new StmConflictError();
+        }
+      }
+      if (this._srv !== undefined) {
+        for (const [store, ver] of this._srv) {
+          if (store._draftVersion(this.base) !== ver) {
+            this._cl = true;
+            this._w.clear();
+            this._sw?.clear();
+            this._rv.clear();
+            this._srv.clear();
+            throw new StmConflictError();
+          }
         }
       }
     }
     this._cl = true;
     const writes = this._w;
+    const storeWrites = this._sw;
     this._rv.clear();
-    if (writes.size === 0) return;
+    this._srv?.clear();
+    if (writes.size === 0 && (storeWrites === undefined || storeWrites.size === 0)) return;
     const sc = this._sc;
     const prevDraft = sc._draft;
     sc._draft = undefined;
     try {
       sc.batch(() => {
+        if (storeWrites !== undefined) {
+          for (const [store, val] of storeWrites) {
+            store._draftCommit(val);
+          }
+        }
         for (const [atom, val] of writes) {
           writeAtomBase(atom, val);
         }
       });
     } finally {
       writes.clear();
+      storeWrites?.clear();
       sc._draft = prevDraft;
     }
   }
@@ -550,7 +602,9 @@ class DraftImpl implements Draft, DraftInterceptor {
     if (this._cl) return;
     this._cl = true;
     this._w.clear();
+    this._sw?.clear();
     this._rv.clear();
+    this._srv?.clear();
   }
 }
 

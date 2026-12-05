@@ -1,5 +1,11 @@
 import { F_WATCHING } from '../core/flags.ts';
-import { AtomNode, ScopeImpl, emitAtom, resolveScope } from '../core/internal.ts';
+import {
+  AtomNode,
+  ScopeImpl,
+  emitAtom,
+  resolveScope,
+  type DraftStoreTarget,
+} from '../core/internal.ts';
 import type {
   Atom,
   Computed,
@@ -400,17 +406,19 @@ function applyDeepSet<T extends Record<string, any>>(s: DeepStoreImpl<T>, next: 
   if (Object.is(prev, next)) return;
   s._d = next;
   const rt = s._rt;
-  if (rt._ch === undefined && rt._sig._subs === undefined) {
+  const onSW = s._sc._inst?.onStoreWrite;
+  if (rt._ch === undefined && rt._sig._subs === undefined && onSW === undefined) {
     rt._sig._val++;
     rt._sig._version++;
     return;
   }
   s._sc.batch(() => {
     diffTrie(rt, prev, next, false);
+    if (onSW !== undefined) onSW(s, prev, next);
   });
 }
 
-class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T> {
+class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, DraftStoreTarget<T> {
   declare _sc: ScopeImpl;
   declare _d: T;
   declare _rt: PathTrieNode;
@@ -421,21 +429,60 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T> {
     this._rt = new PathTrieNode(sc);
   }
 
+  get _dep(): AtomNode<number> {
+    return this._rt._sig;
+  }
+
+  _draftRead(): T {
+    return this._d;
+  }
+
+  _draftVersion(): number {
+    return this._rt._sig._version;
+  }
+
+  _draftCommit(next: T): void {
+    applyDeepSet(this, next);
+  }
+
   get(): T {
+    const d = this._sc._draft;
+    if (d !== undefined) return d.readStore(this);
     this._rt._sig.get();
     return this._d;
   }
 
   set(next: T | ((prev: T) => T)): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      d.writeStore(this, next);
+      return;
+    }
     const val = typeof next === 'function' ? next(this._d) : next;
     applyDeepSet(this, val);
   }
 
   setValue(value: T): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      d.writeStore(this, value, true);
+      return;
+    }
     applyDeepSet(this, value);
   }
 
   setKey<K extends keyof T>(key: K, value: T[K]): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      const dk = normKey(key);
+      d.writeStore(this, (prev) => {
+        if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
+        const copy = { ...prev } as Record<PropertyKey, unknown>;
+        setProp(copy, dk, value);
+        return copy as T;
+      });
+      return;
+    }
     const k = normKey(key);
     const prev = this._d;
     const prevVal = (prev as any)[k];
@@ -448,7 +495,8 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T> {
 
     const rt = this._rt;
     const child = rt._ch?.get(k);
-    if (child === undefined && rt._sig._subs === undefined) {
+    const onSW = this._sc._inst?.onStoreWrite;
+    if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
       rt._sig._val++;
       rt._sig._version++;
       return;
@@ -459,12 +507,17 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T> {
       if (child !== undefined) {
         diffTrie(child, prevVal, value, !hadKey);
       }
+      if (onSW !== undefined) onSW(this, prev, next);
     });
   }
 
   select<R>(selector: (state: T) => R, options?: DeepSelectOptions<R>): Computed<R> {
     return this._sc.computed(
       () => {
+        const d = this._sc._draft;
+        if (d !== undefined) {
+          return selector(d.readStore(this));
+        }
         const rootProxy = getOrCreateProxy(this._rt, this._d) as T;
         const ctx: SelectCtx = {
           t0: undefined,

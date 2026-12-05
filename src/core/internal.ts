@@ -9,11 +9,13 @@ import {
   linkDep,
   linkSub,
   propagate,
+  resolveDepNode,
   runUntracked,
   unlinkSub,
   type AtomExtSlot,
   type DepNode,
   type DraftInterceptor,
+  type DraftStoreTarget,
   type EffectNode,
   type Link,
   type ScopeInstrumentation,
@@ -32,11 +34,13 @@ export {
   linkDep,
   linkSub,
   propagate,
+  resolveDepNode,
   runUntracked,
   unlinkSub,
   type AtomExtSlot,
   type DepNode,
   type DraftInterceptor,
+  type DraftStoreTarget,
   type EffectNode,
   type Link,
   type ScopeInstrumentation,
@@ -48,10 +52,23 @@ export interface LayerIntentRecord<T = any> {
   readonly updater: (prev: T) => T;
 }
 
-export interface LiftedWritableSignal<T> extends WritableSignal<T> {
+export interface LiftedWritableSignal<T = any> extends WritableSignal<T> {
   _lift?(
     updater: (prev: T) => T,
   ): { atom: AtomNode<any>; updater: (prevRoot: any) => any } | undefined;
+  _rootSignal?(): WritableSignal<any>;
+  _readFromRoot?(rootVal: unknown): T;
+}
+
+export function isDraftStoreTarget<T = any>(sig: unknown): sig is DraftStoreTarget<T> {
+  return (
+    typeof sig === 'object' &&
+    sig !== null &&
+    typeof (sig as DraftStoreTarget<T>)._draftRead === 'function' &&
+    typeof (sig as DraftStoreTarget<T>)._draftVersion === 'function' &&
+    typeof (sig as DraftStoreTarget<T>)._draftCommit === 'function' &&
+    (sig as DraftStoreTarget<T>)._dep instanceof AtomNode
+  );
 }
 
 export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
@@ -60,6 +77,7 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
   declare key: string | undefined;
   declare intents: LayerIntentRecord<T>[] | undefined;
   declare onValueChange: ((atom: AtomNode<T>, nextVal: T) => void) | undefined;
+  declare onBaseChange: ((atom: AtomNode<T>, prevBase: T, nextBase: T) => void) | undefined;
 
   constructor(atom: AtomNode<T>) {
     this.baseVal = atom._val;
@@ -67,6 +85,7 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
     this.key = undefined;
     this.intents = undefined;
     this.onValueChange = undefined;
+    this.onBaseChange = undefined;
   }
 
   write(atom: AtomNode<T>, next: T | ((prev: T) => T)): void {
@@ -77,12 +96,33 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
     const prevVer = this.baseVer;
     this.baseVal = nextBase;
     this.baseVer = prevVer + 1;
-    atom._scope._inst?.onWrite?.(atom, prevBase, nextBase, prevVer);
-    if (this.intents === undefined || this.intents.length === 0) {
-      applyAtomEffectiveValue(atom, nextBase);
+    const sc = atom._scope;
+    sc._inst?.onWrite?.(atom, prevBase, nextBase, prevVer);
+    const onBase = this.onBaseChange;
+    if (onBase === undefined) {
+      if (this.intents === undefined || this.intents.length === 0) {
+        applyAtomEffectiveValue(atom, nextBase);
+        return;
+      }
+      recomputeAtomEffectiveValue(atom, this);
       return;
     }
-    recomputeAtomEffectiveValue(atom, this);
+    sc._batchDepth++;
+    try {
+      if (this.intents === undefined || this.intents.length === 0) {
+        applyAtomEffectiveValue(atom, nextBase);
+      } else {
+        recomputeAtomEffectiveValue(atom, this);
+      }
+      onBase(atom, prevBase, nextBase);
+    } finally {
+      if (
+        !--sc._batchDepth &&
+        (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
+      ) {
+        flushScope(sc);
+      }
+    }
   }
 }
 
@@ -165,15 +205,52 @@ export function scheduleFlushHook(scope: ScopeImpl, fn: () => void): void {
   if (scope._batchDepth === 0) flushScope(scope);
 }
 
-export function registerKeyedAtom<T>(scope: ScopeImpl, key: string, atom: AtomNode<T>): void {
+export function readSignalCommitted<T>(scope: ScopeImpl, sig: WritableSignal<T>): T {
+  if (sig instanceof AtomNode) return getCommittedValue(sig);
+  if (isDraftStoreTarget<T>(sig)) return sig._draftRead('committed');
+  const lifted = sig as LiftedWritableSignal<T>;
+  if (typeof lifted._rootSignal === 'function' && typeof lifted._readFromRoot === 'function') {
+    const rootSig = lifted._rootSignal();
+    return lifted._readFromRoot(readSignalCommitted(scope, rootSig));
+  }
+  return runUntracked(scope, () => sig.get());
+}
+
+export function writeSignalBase<T>(scope: ScopeImpl, sig: WritableSignal<T>, val: T): void {
+  const prevD = scope._draft;
+  scope._draft = undefined;
+  try {
+    if (sig instanceof AtomNode) {
+      AtomNode.prototype.setValue.call(sig, val);
+    } else if (isDraftStoreTarget<T>(sig)) {
+      sig._draftCommit(val);
+    } else if (sig.setValue !== undefined) {
+      sig.setValue(val);
+    } else {
+      sig.set(typeof val === 'function' ? () => val : val);
+    }
+  } finally {
+    scope._draft = prevD;
+  }
+}
+
+export function registerKeyedSignal<T>(
+  scope: ScopeImpl,
+  key: string,
+  sig: WritableSignal<T>,
+): void {
   const hyd = scope._hydrated;
   if (hyd !== undefined && hyd.has(key)) {
     const val = hyd.get(key) as T;
     hyd.delete(key);
     if (hyd.size === 0) scope._hydrated = undefined;
-    writeAtomBase(atom, val);
+    writeSignalBase(scope, sig, val);
   }
-  (scope._keyed ??= new Map()).set(key, atom);
+  (scope._keyed ??= new Map()).set(key, sig);
+}
+
+export function registerKeyedAtom<T>(scope: ScopeImpl, key: string, atom: AtomNode<T>): void {
+  registerKeyedSignal(scope, key, atom);
 }
 
 export function resolveScope(scope?: ReactiveScope): ScopeImpl {
@@ -198,6 +275,7 @@ const _instMux = /* @__PURE__ */ new WeakMap<ScopeImpl, InstMultiplexer>();
 function syncScopeInst(sc: ScopeImpl, mux: InstMultiplexer): void {
   if (mux.captures.length > 0) {
     const b = mux.base;
+    mux.proxy.onStoreWrite = b?.onStoreWrite;
     mux.proxy.onCompute = b?.onCompute;
     mux.proxy.onFlush = b?.onFlush;
     mux.proxy.onError = b?.onError;
@@ -225,6 +303,7 @@ function ensureInstMux(sc: ScopeImpl): InstMultiplexer {
             m.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
           }
         },
+        onStoreWrite: undefined,
         onCompute: undefined,
         onFlush: undefined,
         onError: undefined,

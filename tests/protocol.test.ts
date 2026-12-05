@@ -4,6 +4,8 @@ import type { AtomNode, Link, ScopeImpl } from '../src/core/internal.ts';
 import { hydratable } from '../src/ssr/index.ts';
 import { StmConflictError, createDraft, createOptimisticLayer } from '../src/transactions/index.ts';
 import { focus } from '../src/optics/index.ts';
+import { createObjectStore } from '../src/object/index.ts';
+import { createDeepStore } from '../src/compat/index.ts';
 import {
   attachInspector,
   createSyncBridge,
@@ -223,14 +225,27 @@ function testCreateSyncBridge(): void {
   const user = hydratable('user', 'Ada', { scope });
   const secret = hydratable('internal.secret', 'hidden', { scope });
   const explicitAtom = scope.atom(1);
-  const rootObj = scope.atom({ title: 'v1' });
+  const rootObj = scope.atom({ title: 'v1', nested: { tag: 't1' }, unrelated: 0 });
   const titleLens = focus(rootObj, 'title');
+  const nestedTagLens = focus(focus(rootObj, 'nested'), 'tag');
+  const objStore = createObjectStore(scope, { user: { name: 'Ada' }, count: 1, extra: 'x' });
+  const objNameLens = focus(objStore, 'user', 'name');
+  const deepStore = createDeepStore(scope, { nested: { flag: false }, label: 'init' });
+  const deepFlagLens = focus(deepStore, 'nested', 'flag');
+  const keyedObj = hydratable(createObjectStore(scope, { k: 1 }), 'keyedObj');
+  const keyedLensRoot = scope.atom({ alias: 'a1' });
+  const keyedLens = hydratable(focus(keyedLensRoot, 'alias'), 'keyedAlias');
 
   let txCount = 0;
   const bridge = createSyncBridge(scope, adapter, {
     atoms: {
       explicit: explicitAtom,
       title: titleLens,
+      nestedTag: nestedTagLens,
+      obj: objStore,
+      objName: objNameLens,
+      deep: deepStore,
+      deepFlag: deepFlagLens,
     },
     filter: (k) => !k.startsWith('internal.'),
     createTxId: () => `custom_${++txCount}`,
@@ -252,6 +267,52 @@ function testCreateSyncBridge(): void {
     { key: 'explicit', value: 2, origin: 'local', txId: 'custom_1' },
   ]);
 
+  // Outbound local writes for focus() lenses (direct, nested, keyed) & ObjectStore/DeepStore
+  scope.batch(() => {
+    titleLens.set('v1-local');
+    nestedTagLens.set('t2');
+    objStore.setKey('user', { name: 'Grace' });
+    objStore.setKey('count', 2); // coalesces obj patch; objName stays 'Grace'
+    deepFlagLens.set(true);
+    keyedObj.setKey('k', 2);
+    keyedLens.set('a2');
+  });
+  assert.strictEqual(pushedBatches.length, 2);
+  assert.deepStrictEqual(pushedBatches[1], [
+    { key: 'title', value: 'v1-local', origin: 'local', txId: 'custom_2' },
+    { key: 'nestedTag', value: 't2', origin: 'local', txId: 'custom_2' },
+    {
+      key: 'obj',
+      value: { user: { name: 'Grace' }, count: 2, extra: 'x' },
+      origin: 'local',
+      txId: 'custom_2',
+    },
+    { key: 'objName', value: 'Grace', origin: 'local', txId: 'custom_2' },
+    {
+      key: 'deep',
+      value: { nested: { flag: true }, label: 'init' },
+      origin: 'local',
+      txId: 'custom_2',
+    },
+    { key: 'deepFlag', value: true, origin: 'local', txId: 'custom_2' },
+    { key: 'keyedObj', value: { k: 2 }, origin: 'local', txId: 'custom_2' },
+    { key: 'keyedAlias', value: 'a2', origin: 'local', txId: 'custom_2' },
+  ]);
+
+  // Unrelated field writes on root atom / ObjectStore must NOT push spurious focus() lens patches
+  rootObj.set((prev) => ({ ...prev, unrelated: prev.unrelated + 1 }));
+  assert.strictEqual(pushedBatches.length, 2);
+  objStore.setKey('extra', 'y');
+  assert.strictEqual(pushedBatches.length, 3);
+  assert.deepStrictEqual(pushedBatches[2], [
+    {
+      key: 'obj',
+      value: { user: { name: 'Grace' }, count: 2, extra: 'y' },
+      origin: 'local',
+      txId: 'custom_3',
+    },
+  ]);
+
   // Manual flush() inside a batch pushes immediately
   scope.batch(() => {
     user.set('Margaret');
@@ -259,33 +320,60 @@ function testCreateSyncBridge(): void {
     bridge.flush();
     assert.strictEqual(bridge.pendingCount, 0);
   });
-  assert.strictEqual(pushedBatches.length, 2);
-  assert.deepStrictEqual(pushedBatches[1], [
-    { key: 'user', value: 'Margaret', origin: 'local', txId: 'custom_2' },
+  assert.strictEqual(pushedBatches.length, 4);
+  assert.deepStrictEqual(pushedBatches[3], [
+    { key: 'user', value: 'Margaret', origin: 'local', txId: 'custom_4' },
   ]);
 
-  // Optimistic layer updates must NOT trigger local sync pushes; remote patches rebase them
+  // Optimistic layer updates on atom, focus lens, and ObjectStore.field() must NOT trigger pushes
+  const objCountField = objStore.field('count');
   const layer = createOptimisticLayer(scope);
   layer.update(explicitAtom, (n) => n + 10);
+  layer.update(titleLens, () => 'optimistic-title');
+  layer.update(objCountField, (n) => n + 100);
   assert.strictEqual(explicitAtom.get(), 12);
-  assert.strictEqual(pushedBatches.length, 2);
+  assert.strictEqual(titleLens.get(), 'optimistic-title');
+  assert.strictEqual(objStore.get().count, 102);
+  assert.strictEqual(pushedBatches.length, 4);
 
-  // Remote patches update keyed, explicit, lens, and late-registered atoms without echoing back
+  // Committed write via ObjectStore.field() pushes committed snapshot without leaking optimistic value
+  objCountField.set(3);
+  assert.strictEqual(objStore.get().count, 103); // effective still rebased (+100)
+  assert.strictEqual(pushedBatches.length, 5);
+  assert.deepStrictEqual(pushedBatches[4], [
+    {
+      key: 'obj',
+      value: { user: { name: 'Grace' }, count: 3, extra: 'y' },
+      origin: 'local',
+      txId: 'custom_5',
+    },
+  ]);
+
+  // Remote patches update keyed, explicit, lens, stores, and late atoms without echoing back
   const userSeen: string[] = [];
   const uUser = user.subscribe((v) => userSeen.push(v));
   remoteListener!([
     { key: 'user', value: 'Katherine', origin: 'remote', txId: 'r1' },
     { key: 'explicit', value: 5, origin: 'remote', txId: 'r1' },
     { key: 'title', value: 'v2', origin: 'remote', txId: 'r1' },
+    {
+      key: 'obj',
+      value: { user: { name: 'RemoteAda' }, count: 7, extra: 'z' },
+      origin: 'remote',
+      txId: 'r1',
+    },
+    { key: 'deepFlag', value: false, origin: 'remote', txId: 'r1' },
     { key: 'internal.secret', value: 'blocked', origin: 'remote', txId: 'r1' },
     { key: 'lateKey', value: 999, origin: 'remote', txId: 'r1' },
   ]);
 
-  assert.strictEqual(pushedBatches.length, 2); // zero echo loop
+  assert.strictEqual(pushedBatches.length, 5); // zero echo loop
   assert.strictEqual(user.get(), 'Katherine');
   assert.deepStrictEqual(userSeen, ['Katherine']);
   assert.strictEqual(explicitAtom.get(), 15); // rebased: remote base 5 + optimistic +10
-  assert.strictEqual(rootObj.get().title, 'v2');
+  assert.strictEqual(objStore.get().user.name, 'RemoteAda');
+  assert.strictEqual(objStore.get().count, 107); // rebased: remote base 7 + optimistic +100
+  assert.strictEqual(deepStore.get().nested.flag, false);
   assert.strictEqual(secret.get(), 'still-hidden'); // filtered out
 
   // Out-of-order remote patch buffered in _hydrated and consumed by late atom
@@ -295,6 +383,8 @@ function testCreateSyncBridge(): void {
 
   layer.revert();
   assert.strictEqual(explicitAtom.get(), 5);
+  assert.strictEqual(rootObj.get().title, 'v2');
+  assert.strictEqual(objStore.get().count, 7);
   uUser();
 
   // dispose() cancels pending pushes and tears down instrumentation + remote subscription
@@ -305,7 +395,7 @@ function testCreateSyncBridge(): void {
     assert.strictEqual(bridge.pendingCount, 0);
   });
   bridge.dispose(); // idempotent
-  assert.strictEqual(pushedBatches.length, 2);
+  assert.strictEqual(pushedBatches.length, 5);
   assert.strictEqual(remoteUnsubCount, 1);
   assert.strictEqual((scope as ScopeImpl)._inst, undefined);
 }
