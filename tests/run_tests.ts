@@ -26,6 +26,9 @@ import { createObjectStore } from '../src/object/index.ts';
 import { createDeepStore } from '../src/compat/index.ts';
 import { createCollection } from '../src/collections/index.ts';
 import { SelectorStabilizer } from '../src/react/stabilizer.ts';
+import { test17ProtocolAndInstrumentation } from './protocol.test.ts';
+import { test18React19RuntimeHooks } from './react.test.ts';
+import { test19OpticsCollectionsObjectCompatEdgeCases } from './edge_cases.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1209,11 +1212,9 @@ async function test15Gate16aDeepStoreAndSelectorStabilizer(): Promise<void> {
   }, snap0);
   assert.strictEqual(stab.shouldNotify({ a: 1, b: 99 }), true);
 
-  // When React peer dependency is resolvable (e.g. Bun), confirm @xwire/core/react re-exports same class
-  if (IS_BUN) {
-    const reactEntry = await import('../src/react/index.ts');
-    assert.strictEqual(reactEntry.SelectorStabilizer, SelectorStabilizer);
-  }
+  // Confirm @xwire/core/react re-exports the same SelectorStabilizer class on both Node and Bun
+  const reactEntry = await import('../src/react/index.ts');
+  assert.strictEqual(reactEntry.SelectorStabilizer, SelectorStabilizer);
 }
 
 // ---------------------------------------------------------------------------
@@ -1632,13 +1633,28 @@ const SUITES: readonly Suite[] = [
     name: 'Gate 16b: OptimisticLayer + runOptimistic AbortSignal + createDraft STM + Collection 500-step fuzz',
     fn: test16Gate16bTransactionsAndCollectionFuzz,
   },
+  {
+    id: 17,
+    name: 'Protocol: fromExternalSource + createSyncBridge + attachInspector + error/settle regressions',
+    fn: test17ProtocolAndInstrumentation,
+  },
+  {
+    id: 18,
+    name: 'React 19: ScopeProvider + useSignal + useDeferredSignal + useSelector (SSR + client DOM)',
+    fn: test18React19RuntimeHooks,
+  },
+  {
+    id: 19,
+    name: 'Edge cases: optics DeepPath/arrays/_lift + collections ID/keys/STM + object/compat traps',
+    fn: test19OpticsCollectionsObjectCompatEdgeCases,
+  },
 ];
 
 async function main(): Promise<void> {
   const runtime = IS_BUN
     ? `Bun ${(globalThis as unknown as { Bun: { version: string } }).Bun.version} (JSC)`
     : `Node ${process.version} (V8 ${process.versions.v8})`;
-  console.log(`\nRunning @xwire/core 16-gate test suite on ${runtime}...\n`);
+  console.log(`\nRunning @xwire/core ${SUITES.length}-suite test suite on ${runtime}...\n`);
 
   let passed = 0;
   const failures: { suite: Suite; err: unknown }[] = [];
@@ -1649,11 +1665,15 @@ async function main(): Promise<void> {
       await suite.fn();
       const dt = (performance.now() - t0).toFixed(1);
       passed++;
-      console.log(`  PASS [${String(suite.id).padStart(2, ' ')}/16] ${suite.name} (${dt}ms)`);
+      console.log(
+        `  PASS [${String(suite.id).padStart(2, ' ')}/${SUITES.length}] ${suite.name} (${dt}ms)`,
+      );
     } catch (err) {
       const dt = (performance.now() - t0).toFixed(1);
       failures.push({ suite, err });
-      console.error(`  FAIL [${String(suite.id).padStart(2, ' ')}/16] ${suite.name} (${dt}ms)`);
+      console.error(
+        `  FAIL [${String(suite.id).padStart(2, ' ')}/${SUITES.length}] ${suite.name} (${dt}ms)`,
+      );
       console.error(err);
     }
   }
