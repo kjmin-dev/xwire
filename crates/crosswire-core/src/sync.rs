@@ -2,7 +2,7 @@
 //! execution and zero-allocation stack-frame cycle detection.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
@@ -259,7 +259,7 @@ struct SyncComputedData {
 }
 
 struct SyncEffectData {
-    listener: SyncEffectFn,
+    listener: Option<SyncEffectFn>,
     dep_link: Option<u32>,
     next_queued: Option<u32>,
 }
@@ -1007,8 +1007,8 @@ impl SyncScope {
             Some(n) => n.flags,
             None => return SyncSubscription::noop(),
         };
-        if (init_flags & F_CHECK_MASK) != 0 {
-            drop(self.pull(target, None));
+        if (init_flags & F_CHECK_MASK) != 0 && self.pull(target, None).is_err() {
+            return SyncSubscription::noop();
         }
 
         let erased: SyncEffectFn = Arc::new(move |val: &dyn Any| {
@@ -1028,7 +1028,7 @@ impl SyncScope {
                 subs_head: None,
                 subs_tail: None,
                 kind: SyncNodeKind::Effect(SyncEffectData {
-                    listener: erased,
+                    listener: None,
                     dep_link: None,
                     next_queued: None,
                 }),
@@ -1050,22 +1050,44 @@ impl SyncScope {
             (eff_id, link_idx)
         };
 
+        // Install the cancellation guard before any post-link pull can unwind or fail.
+        let subscription = self.subscription_guard(eff_id, link_idx);
+
         let post_flags = self.lock().node(target).map_or(0, |n| n.flags);
-        if (post_flags & (F_DIRTY | F_PENDING)) != 0
-            && let Ok((_, pulled_ver)) = self.pull(target, None)
+        if (post_flags & (F_DIRTY | F_PENDING)) != 0 && self.pull(target, None).is_err() {
+            return SyncSubscription::noop();
+        }
+
         {
             let mut inner = self.lock();
+            let Some(version) = inner.node(target).map(|n| n.version) else {
+                return SyncSubscription::noop();
+            };
             let not_queued = inner
                 .node(eff_id)
                 .is_some_and(|n| (n.flags & F_QUEUED) == 0);
             if not_queued && inner.links[link_idx as usize].is_some() {
-                inner.link_mut(link_idx).ver = pulled_ver;
+                inner.link_mut(link_idx).ver = version;
+            }
+            if let Some(en) = inner.node_mut(eff_id)
+                && let SyncNodeKind::Effect(ef) = &mut en.kind
+            {
+                ef.listener = Some(erased);
             }
         }
 
-        let scope_clone = self.clone();
+        subscription
+    }
+
+    fn subscription_guard(&self, eff_id: NodeId, link_idx: u32) -> SyncSubscription {
+        let weak_inner: Weak<Mutex<SyncScopeInner>> = Arc::downgrade(&self.inner);
         SyncSubscription::new(Box::new(move || {
-            let mut inner = scope_clone.lock();
+            let Some(inner_arc) = weak_inner.upgrade() else {
+                return;
+            };
+            let mut inner = inner_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let should_dispose = inner
                 .node(eff_id)
                 .is_some_and(|n| (n.flags & F_DISPOSED) == 0);
@@ -1088,6 +1110,27 @@ impl SyncScope {
                 }
             }
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_node_count(&self) -> usize {
+        self.lock()
+            .nodes
+            .iter()
+            .filter(|slot| slot.node.is_some())
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sub_link_count(&self, id: NodeId) -> usize {
+        let inner = self.lock();
+        let mut count = 0usize;
+        let mut cur = inner.node(id).and_then(|n| n.subs_head);
+        while let Some(l_idx) = cur {
+            count += 1;
+            cur = inner.link(l_idx).next_sub;
+        }
+        count
     }
 
     fn update_computed(
@@ -1128,6 +1171,14 @@ impl SyncScope {
                 recorded: Some(&recorded),
             };
 
+            // Mark dirty + error if compute_fn or PartialEq unwinds so downstream subscribers
+            // re-propagate and recover on the next upstream write.
+            let error_guard = DropGuard::new(id, |id| {
+                if let Some(n) = self.lock().node_mut(id) {
+                    n.flags |= F_DIRTY | F_ERROR;
+                }
+            });
+
             // Run compute closure strictly with ZERO mutex lock held
             let prev_any: Option<&dyn Any> = prev_val.as_deref().map(|v| -> &dyn Any { v });
             let next_val = compute_fn(&cx, prev_any);
@@ -1138,6 +1189,7 @@ impl SyncScope {
                     Some(pv) => !sync_values_equal(&eq, pv, &next_val),
                     None => true,
                 };
+            let _ = DropGuard::dismiss(error_guard);
 
             let mut inner = self.lock();
             // Optimistic concurrency check: retry if another thread already updated this node
@@ -1437,12 +1489,14 @@ impl SyncScope {
                             Some((tn.version, val))
                         });
                         if let Some((tv, val)) = target_info {
-                            inner.link_mut(link_idx).ver = tv;
                             let listener = match &inner.node(eff_id).expect("alive").kind {
-                                SyncNodeKind::Effect(ef) => Arc::clone(&ef.listener),
+                                SyncNodeKind::Effect(ef) => ef.listener.as_ref().map(Arc::clone),
                                 _ => return,
                             };
-                            break Some((listener, val));
+                            if let Some(listener) = listener {
+                                inner.link_mut(link_idx).ver = tv;
+                                break Some((listener, val));
+                            }
                         }
                         break None;
                     };

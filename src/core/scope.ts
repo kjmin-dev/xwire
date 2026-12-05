@@ -335,10 +335,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
     next = node._f((pf & F_HAS_VALUE) !== 0 ? node._val : undefined);
   } catch (err) {
     node._r = undefined;
-    if (inst !== undefined && inst.onError !== undefined) {
-      inst.onError(err, 'compute');
-      if (scope._batchDepth > 0) _lastComputeErr = err;
-    }
+    safeOnError(scope, err, 'compute');
     throw err;
   } finally {
     scope._sub = prevSub;
@@ -372,10 +369,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   } catch (err) {
     node.flags |= F_DIRTY | F_ERROR;
     node._r = undefined;
-    if (inst?.onError !== undefined) {
-      inst.onError(err, 'compute');
-      if (scope._batchDepth > 0) _lastComputeErr = err;
-    }
+    safeOnError(scope, err, 'compute');
     throw err;
   }
   if (changed) {
@@ -553,12 +547,27 @@ function _drain(scope: ScopeImpl): number {
   }
 }
 
+function safeOnError(
+  scope: ScopeImpl,
+  err: unknown,
+  source: 'compute' | 'effect' | 'flushHook',
+): void {
+  const onError = scope._inst?.onError;
+  if (onError === undefined) return;
+  if (source === 'compute' && scope._batchDepth > 0) _lastComputeErr = err;
+  try {
+    onError(err, source);
+  } catch {
+    // Keep error recovery and sibling draining intact if an error reporter throws.
+  }
+}
+
 function reportDrainErr(scope: ScopeImpl, err: unknown): void {
   const isHook = _flushHookScope === scope;
   if (isHook) _flushHookScope = undefined;
   const wasComp = _lastComputeErr === err;
   _lastComputeErr = NO_ERR;
-  if (!wasComp) scope._inst?.onError?.(err, isHook ? 'flushHook' : 'effect');
+  if (!wasComp) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
 }
 
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
