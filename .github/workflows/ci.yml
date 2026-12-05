@@ -32,6 +32,11 @@ jobs:
       - name: Build ESM and declarations (tsrs)
         run: npm run build
 
+      - name: Verify built package exports, declarations, and sourcemaps (Node / Bun)
+        run: |
+          npm run verify:dist
+          npm run verify:dist:bun
+
       - name: Run 16-gate test suite (Node / V8)
         run: npm test
 
