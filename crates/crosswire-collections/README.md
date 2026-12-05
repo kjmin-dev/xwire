@@ -2,7 +2,7 @@
 
 Zero-dependency, `#![no_std]` (`alloc`) **exact incremental filtered + sorted Top-K collection** backed by a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`) with deterministic key tie-breaking and `O(1)` Top-K boundary pruning.
 
-Part of the [`crosswire`](../crosswire/README.md) Rust workspace (native companion to [`@xwire/core`](../../README.md)).
+Part of the [`crosswire`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire/README.md) Rust workspace (native companion to [`@xwire/core`](https://github.com/kjmin-dev/xwire#readme)).
 
 ## Why `crosswire-collections`?
 

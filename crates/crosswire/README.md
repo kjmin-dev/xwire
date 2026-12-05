@@ -1,6 +1,6 @@
 # `crosswire`
 
-**Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`), Rust 1.100 (Edition 2024) transactional reactive state engine for Rust** — combining a scoped push-pull arena (`Copy` handles + `SyncScope`), **rebaseable optimistic mutation layers + STM read-verify drafts**, **exact incremental 2-level Chunked B-Tree Top-K collections**, and **open JSON wire protocols** compatible with [`@xwire/core`](../../README.md).
+**Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`), Rust 1.100 (Edition 2024) transactional reactive state engine for Rust** — combining a scoped push-pull arena (`Copy` handles + `SyncScope`), **rebaseable optimistic mutation layers + STM read-verify drafts**, **exact incremental 2-level Chunked B-Tree Top-K collections**, and **open JSON wire protocols** compatible with [`@xwire/core`](https://github.com/kjmin-dev/xwire#readme).
 
 ## Feature Flags & Modular Workspace
 
@@ -8,10 +8,10 @@ Use the umbrella `crosswire` crate with granular feature flags, or depend direct
 
 | Crate | Feature | Standalone? | What It Provides |
 | :--- | :--- | :---: | :--- |
-| [`crosswire-collections`](../crosswire-collections/README.md) | `collections` | ✅ | Exact 2-level Chunked B-Tree + `O(1)` Top-K boundary pruning (zero `T: Clone`) |
-| [`crosswire-core`](../crosswire-core/README.md) | `core`, `sync` | ✅ | Zero-global `Scope` + `Copy` handles + deadlock-free `SyncScope` (`Send + Sync`) |
-| [`crosswire-tx`](../crosswire-tx/README.md) | `tx` | `core` | `OptimisticLayer`, RAII `OptimisticGuard`, atomic zero-flicker `try_settle`, STM `Draft` |
-| [`crosswire-protocol`](../crosswire-protocol/README.md) | `protocol` | `core` | Zero-dep JSON `WireValue`, out-of-order `hydrate`/`dehydrate`, `ExternalSource`, `SyncBridge`, `InspectorHook` |
+| [`crosswire-collections`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire-collections/README.md) | `collections` | ✅ | Exact 2-level Chunked B-Tree + `O(1)` Top-K boundary pruning (zero `T: Clone`) |
+| [`crosswire-core`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire-core/README.md) | `core`, `sync` | ✅ | Zero-global `Scope` + `Copy` handles + deadlock-free `SyncScope` (`Send + Sync`) |
+| [`crosswire-tx`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire-tx/README.md) | `tx` | `core` | `OptimisticLayer`, RAII `OptimisticGuard`, atomic zero-flicker `try_settle`, STM `Draft` |
+| [`crosswire-protocol`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire-protocol/README.md) | `protocol` | `core` | Zero-dep JSON `WireValue`, out-of-order `hydrate`/`dehydrate`, `ExternalSource`, `SyncBridge`, `InspectorHook` |
 
 ```toml
 # Only exact incremental Top-K collections (no_std + alloc, zero deps)
@@ -67,4 +67,4 @@ cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features -
 cargo run -p crosswire --example orderbook_optimistic
 ```
 
-See [`docs/RUST-1.100-GUIDELINES.md`](../../docs/RUST-1.100-GUIDELINES.md) for Rust 1.100 patterns, Clippy configuration, and invariants.
+See [`docs/RUST-1.100-GUIDELINES.md`](https://github.com/kjmin-dev/xwire/blob/main/docs/RUST-1.100-GUIDELINES.md) for Rust 1.100 patterns, Clippy configuration, and invariants.

@@ -1,8 +1,8 @@
 # `crosswire-tx`
 
-**Rebaseable Optimistic Mutation Layers**, **RAII `OptimisticGuard`**, **zero-flicker atomic `settle()`**, and **STM read-verify `Draft`** transactions for [`crosswire-core`](../crosswire-core/README.md).
+**Rebaseable Optimistic Mutation Layers**, **RAII `OptimisticGuard`**, **zero-flicker atomic `settle()`**, and **STM read-verify `Draft`** transactions for [`crosswire-core`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire-core/README.md).
 
-Part of the [`crosswire`](../crosswire/README.md) Rust workspace (native companion to [`@xwire/core/transactions`](../../README.md)).
+Part of the [`crosswire`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire/README.md) Rust workspace (native companion to [`@xwire/core/transactions`](https://github.com/kjmin-dev/xwire#readme)).
 
 ## Why `crosswire-tx`?
 

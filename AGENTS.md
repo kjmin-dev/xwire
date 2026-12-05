@@ -5,6 +5,7 @@
 - **Commit messages**: MUST always be written in **English** using Conventional Commits format (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`).
 - **Pull request titles and bodies**: MUST always be written in **English**, regardless of chat language.
 - Never include Korean or other non-English prose in commit messages, PR titles, or PR bodies.
+- **Conflict-free changelog**: User-visible changes add a dedicated fragment file under `changes/<slug>.md` (see [`changes/README.md`](changes/README.md)); never edit `CHANGELOG.md` directly except via `npm run release:changelog` before tagging.
 
 ## Repository Map
 
@@ -27,7 +28,7 @@
 
 - Pinned runtimes: `mise.toml` (`node`, `bun`) and `crates/rust-toolchain.toml` (`1.100.0`, Edition 2024).
 - Run before committing or opening/updating a PR:
-  - **TypeScript**: `npm run check` (`oxfmt --check`, `oxlint` with `tsrs`, `tsrs` typecheck), `npm run typecheck:bench`, `npm run build`, `npm run verify:dist`, `npm run verify:dist:bun`, `npm test`, `npm run test:bun`.
+  - **TypeScript**: `npm run check` (`oxfmt --check`, `oxlint` with `tsrs`, `tsrs` typecheck, `check:changelog`), `npm run typecheck:bench`, `npm run build`, `npm run verify:dist`, `npm run verify:dist:bun`, `npm test`, `npm run test:bun`.
   - **Rust (`cd crates`)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo clippy --workspace --no-default-features -- -D warnings`, `cargo clippy -p crosswire --no-default-features --features "core tx collections protocol" -- -D warnings`, `cargo test --workspace --all-targets --all-features`, `cargo test --workspace --doc`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps`, `cargo check --workspace --target wasm32-unknown-unknown --no-default-features`, `cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"`.
 
 ## Progressive-Disclosure Docs (Read Only When Relevant)
