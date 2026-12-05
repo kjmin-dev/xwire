@@ -1,6 +1,6 @@
 // Publishes the five `crosswire*` workspace crates to crates.io in strict dependency order,
-// preferring OIDC Trusted Publishing (`CRATES_OIDC_TOKEN` from `rust-lang/crates-io-auth-action`)
-// and falling back to `CARGO_REGISTRY_TOKEN` only when Trusted Publishing is not yet linked.
+// authenticating exclusively through OIDC Trusted Publishing (`CRATES_OIDC_TOKEN` from
+// `rust-lang/crates-io-auth-action`); there is no static `CARGO_REGISTRY_TOKEN` fallback.
 //
 //   node ./scripts/publish-crates.ts [--dry-run]
 //
@@ -139,25 +139,18 @@ async function main(): Promise<void> {
   const version = await readWorkspaceVersion(ROOT_DIR);
 
   const oidcToken = process.env.CRATES_OIDC_TOKEN || undefined;
-  const fallbackToken = process.env.CARGO_REGISTRY_TOKEN || undefined;
-  const activeToken = oidcToken ?? fallbackToken;
-  if (!activeToken) {
-    delete process.env.CARGO_REGISTRY_TOKEN;
-  }
+  // Never let an ambient static token authenticate `cargo publish`.
+  delete process.env.CARGO_REGISTRY_TOKEN;
 
   if (oidcToken) {
     console.log('crates.io OIDC Trusted Publishing active (ephemeral token issued).');
-  } else if (fallbackToken) {
+  } else if (dryRun && !process.env.GITHUB_ACTIONS) {
     warn(
-      'crates.io is falling back to CARGO_REGISTRY_TOKEN because OIDC Trusted Publishing did not issue a token. Configure Trusted Publishing (kjmin-dev/xwire, release.yml) on all five crosswire* crates on crates.io.',
-    );
-  } else if (dryRun) {
-    warn(
-      '[dry-run] Neither crates.io OIDC Trusted Publishing nor CARGO_REGISTRY_TOKEN is active; live publish would fail until Trusted Publishing is linked.',
+      '[dry-run] crates.io OIDC Trusted Publishing unavailable locally (CRATES_OIDC_TOKEN unset); live publishes only run from GitHub Actions.',
     );
   } else {
     throw new Error(
-      'Cannot publish to crates.io: OIDC Trusted Publishing did not issue a token and CARGO_REGISTRY_TOKEN is not set.',
+      'Cannot publish to crates.io: OIDC Trusted Publishing did not issue a token (CRATES_OIDC_TOKEN unset). Check Trusted Publishing (kjmin-dev/xwire, release.yml) on all five crosswire* crates.',
     );
   }
 
@@ -181,7 +174,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const cargoAuthEnv = activeToken ? { CARGO_REGISTRY_TOKEN: activeToken } : undefined;
+  const cargoAuthEnv = oidcToken ? { CARGO_REGISTRY_TOKEN: oidcToken } : undefined;
   for (const crateName of CRATES_IN_ORDER) {
     // oxlint-disable-next-line no-await-in-loop -- crates must publish strictly in dependency order
     if (await isPublished(crateName, version)) {

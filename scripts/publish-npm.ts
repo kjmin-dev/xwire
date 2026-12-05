@@ -1,11 +1,12 @@
-// Publishes `@xwire/core` to npm using OIDC Trusted Publishing first (zero long-lived secrets),
-// falling back to `NPM_TOKEN` only when Trusted Publishing is not yet linked on npmjs.com.
+// Publishes `@xwire/core` to npm exclusively through OIDC Trusted Publishing (zero long-lived
+// secrets); there is no static `NPM_TOKEN` fallback.
 //
 //   node ./scripts/publish-npm.ts <tarball-path> [--dry-run]
 //
-// With `--dry-run`, this script verifies the OIDC token exchange against npm (or verifies the
-// `NPM_TOKEN` fallback), checks whether the target version is already published, and runs
-// `npm publish --dry-run` when the version is new. Raw tokens are never written to disk.
+// With `--dry-run`, this script verifies the OIDC token exchange against npm, checks whether the
+// target version is already published, and runs `npm publish --dry-run` when the version is new.
+// Inside GitHub Actions a refused OIDC exchange fails the run even in dry-run mode; outside GitHub
+// Actions a local `--dry-run` warns and continues anonymously. Raw tokens are never written to disk.
 
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import fs from 'node:fs';
@@ -152,7 +153,6 @@ async function main(): Promise<void> {
 
   const pkg = readPackageInfo();
   const distTag = pkg.version.includes('-') ? 'next' : 'latest';
-  const fallbackToken = process.env.NPM_TOKEN || process.env.NODE_AUTH_TOKEN || undefined;
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-npm-publish-'));
   try {
@@ -169,31 +169,17 @@ async function main(): Promise<void> {
     // even when the current version is already published on npm.
     const oidc = await exchangeNpmOidcToken(pkg.name);
     let authToken: string | undefined;
-    let useProvenance = false;
 
     if ('token' in oidc) {
       console.log(`npm OIDC Trusted Publishing active for ${pkg.name} (ephemeral token issued).`);
       authToken = oidc.token;
-      useProvenance = true;
-    } else if (fallbackToken) {
-      const whoami = runNpm(['whoami'], workDir, authenticatedNpmrc, fallbackToken, false);
-      if (whoami.status !== 0) {
-        throw new Error(
-          `npm OIDC unavailable (${oidc.refused}) and NPM_TOKEN authentication failed:\n${whoami.stderr.trim()}`,
-        );
-      }
+    } else if (dryRun && !process.env.GITHUB_ACTIONS) {
       warn(
-        `${pkg.name} is falling back to NPM_TOKEN (${whoami.stdout.trim()}) because OIDC Trusted Publishing is not active yet (${oidc.refused}). Configure Trusted Publisher at https://www.npmjs.com/package/${pkg.name}/access (kjmin-dev/xwire, release.yml).`,
-      );
-      authToken = fallbackToken;
-      useProvenance = Boolean(process.env.GITHUB_ACTIONS);
-    } else if (dryRun) {
-      warn(
-        `[dry-run] npm OIDC Trusted Publishing not active (${oidc.refused}) and NPM_TOKEN is unset; live publish would fail until Trusted Publisher is linked.`,
+        `[dry-run] npm OIDC Trusted Publishing unavailable locally (${oidc.refused}); continuing anonymously. Live publishes only run from GitHub Actions.`,
       );
     } else {
       throw new Error(
-        `Cannot publish ${pkg.name}: OIDC Trusted Publishing failed (${oidc.refused}) and NPM_TOKEN is not set. Configure Trusted Publisher at https://www.npmjs.com/package/${pkg.name}/access.`,
+        `Cannot ${dryRun ? 'rehearse publishing' : 'publish'} ${pkg.name}: OIDC Trusted Publishing failed (${oidc.refused}). Check the Trusted Publisher at https://www.npmjs.com/package/${pkg.name}/access (kjmin-dev/xwire, release.yml).`,
       );
     }
 
@@ -203,7 +189,7 @@ async function main(): Promise<void> {
     }
 
     const args = ['publish', tarballPath, '--access', 'public', '--tag', distTag];
-    if (useProvenance) args.push('--provenance');
+    if (authToken) args.push('--provenance');
     if (dryRun) args.push('--dry-run');
 
     const npmrc = authToken ? authenticatedNpmrc : anonymousNpmrc;
