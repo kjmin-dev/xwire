@@ -14,8 +14,13 @@ import {
   type MaybeRefOrGetter,
   type Ref,
 } from 'vue';
-import { defaultScope } from '../core/internal.ts';
-import type { EqualityFn, ReactiveScope, ReadableSignal, WritableSignal } from '../core/types.ts';
+import {
+  defaultScope,
+  type EqualityFn,
+  type ReactiveScope,
+  type ReadableSignal,
+  type WritableSignal,
+} from '@xwire/core';
 
 export interface ScopeProviderProps {
   scope: ReactiveScope;

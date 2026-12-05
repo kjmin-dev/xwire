@@ -15,11 +15,11 @@ import {
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
-} from '../../src/index.ts';
-import { hydratable, hydrate } from '../../src/ssr/index.ts';
-import { createOptimisticLayer } from '../../src/transactions/index.ts';
-import { createObjectStore } from '../../src/object/index.ts';
-import { createDeepStore } from '../../src/compat/index.ts';
+} from '@xwire/core';
+import { hydratable, hydrate } from '@xwire/core/ssr';
+import { createOptimisticLayer } from '@xwire/core/transactions';
+import { createObjectStore } from '@xwire/core/object';
+import { createDeepStore } from '@xwire/core/compat';
 import {
   toReadable,
   toWritable,
@@ -28,7 +28,7 @@ import {
   useSignal,
   useStoreScope,
   type AtomRef,
-} from '../../src/svelte/index.ts';
+} from '@xwire/svelte';
 import { captureDiagnostics, subLinkCount } from './harness.ts';
 import { loadFixtures } from './svelte-fixtures.ts';
 

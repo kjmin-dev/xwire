@@ -1,101 +1,18 @@
 {
-  "name": "@xwire/core",
-  "version": "0.1.0",
-  "description": "Zero-global scoped reactive core with rebaseable optimistic layers, type-safe optics, and open delta/sync protocols",
-  "keywords": [
-    "optics",
-    "optimistic-ui",
-    "react",
-    "reactive",
-    "signals",
-    "solid",
-    "ssr",
-    "state-management",
-    "stm",
-    "store",
-    "svelte",
-    "typescript",
-    "vue"
-  ],
-  "homepage": "https://github.com/kjmin-dev/xwire#readme",
-  "bugs": {
-    "url": "https://github.com/kjmin-dev/xwire/issues"
-  },
-  "license": "MIT",
-  "author": "Kyoungjun Min",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/kjmin-dev/xwire.git"
-  },
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
+  "name": "xwire-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/*"
   ],
   "type": "module",
-  "sideEffects": false,
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
-    },
-    "./ssr": {
-      "types": "./dist/ssr/index.d.ts",
-      "default": "./dist/ssr/index.js"
-    },
-    "./transactions": {
-      "types": "./dist/transactions/index.d.ts",
-      "default": "./dist/transactions/index.js"
-    },
-    "./optics": {
-      "types": "./dist/optics/index.d.ts",
-      "default": "./dist/optics/index.js"
-    },
-    "./object": {
-      "types": "./dist/object/index.d.ts",
-      "default": "./dist/object/index.js"
-    },
-    "./compat": {
-      "types": "./dist/compat/index.d.ts",
-      "default": "./dist/compat/index.js"
-    },
-    "./protocol": {
-      "types": "./dist/protocol/index.d.ts",
-      "default": "./dist/protocol/index.js"
-    },
-    "./collections": {
-      "types": "./dist/collections/index.d.ts",
-      "default": "./dist/collections/index.js"
-    },
-    "./react": {
-      "types": "./dist/react/index.d.ts",
-      "default": "./dist/react/index.js"
-    },
-    "./vue": {
-      "types": "./dist/vue/index.d.ts",
-      "default": "./dist/vue/index.js"
-    },
-    "./solid": {
-      "types": "./dist/solid/index.d.ts",
-      "default": "./dist/solid/index.js"
-    },
-    "./svelte": {
-      "types": "./dist/svelte/index.d.ts",
-      "default": "./dist/svelte/index.js"
-    },
-    "./package.json": "./package.json"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
   "scripts": {
     "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
-    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
-    "build": "npm run clean && tsrs -p tsconfig.build.json && node ./scripts/rewrite-dts-extensions.ts",
+    "clean": "node ./scripts/build.ts --clean",
+    "build": "node ./scripts/build.ts",
     "verify:dist": "node ./scripts/verify-dist.ts",
     "verify:dist:bun": "bun ./scripts/verify-dist.ts",
     "verify:dist:runtime": "node ./scripts/verify-dist-runtime.mjs",
-    "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.build.json --noEmit --fast",
+    "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.packages.json --noEmit --fast",
     "typecheck:bench": "tsrs -p bench/tsconfig.json --noEmit --fast",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
@@ -108,8 +25,7 @@
     "test": "node --expose-gc ./tests/run_tests.ts",
     "test:bun": "bun ./tests/run_tests.ts",
     "bench": "node --expose-gc ./bench/run_precision_bench.ts",
-    "bench:bun": "bun ./bench/run_precision_bench.ts",
-    "prepublishOnly": "npm run check && npm run build && npm run verify:dist && npm run verify:dist:runtime && npm test"
+    "bench:bun": "bun ./bench/run_precision_bench.ts"
   },
   "devDependencies": {
     "@solidjs/web": "^2.0.4",
@@ -126,26 +42,6 @@
     "tsrs": "7.1.0-beta.tsrs9",
     "typescript": "^7.0.2",
     "vue": "^3.5.47"
-  },
-  "peerDependencies": {
-    "react": ">=18.0.0",
-    "solid-js": ">=2.0.0",
-    "svelte": ">=5.7.0",
-    "vue": ">=3.5.0"
-  },
-  "peerDependenciesMeta": {
-    "react": {
-      "optional": true
-    },
-    "solid-js": {
-      "optional": true
-    },
-    "svelte": {
-      "optional": true
-    },
-    "vue": {
-      "optional": true
-    }
   },
   "engines": {
     "node": ">=20.0.0"

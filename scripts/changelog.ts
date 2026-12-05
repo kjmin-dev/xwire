@@ -12,6 +12,7 @@ import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { WORKSPACE_PACKAGES } from './packages.ts';
 
 /** Directory holding unreleased changelog fragments relative to repo root. */
 export const CHANGES_DIR = 'changes';
@@ -144,27 +145,58 @@ export function checkChangelog(changelog: string): string[] {
     : [];
 }
 
-/** Reads and asserts matching versions between `package.json` and `crates/Cargo.toml`. */
+/** Reads and asserts matching versions across all workspace package manifests and `crates/Cargo.toml`. */
 export async function readWorkspaceVersion(root: string): Promise<string> {
-  const [pkgRaw, cargoRaw] = await Promise.all([
-    readFile(path.join(root, 'package.json'), 'utf8'),
+  const pkgPaths = WORKSPACE_PACKAGES.map((pkg) => ({
+    name: pkg.name,
+    isCore: pkg.isCore,
+    rel: path.join('packages', pkg.dirName, 'package.json'),
+    abs: path.join(root, 'packages', pkg.dirName, 'package.json'),
+  }));
+  const [cargoRaw, ...pkgRaws] = await Promise.all([
     readFile(path.join(root, 'crates', 'Cargo.toml'), 'utf8'),
+    ...pkgPaths.map((p) => readFile(p.abs, 'utf8')),
   ]);
-  const pkg = JSON.parse(pkgRaw) as { version?: unknown };
-  if (typeof pkg.version !== 'string' || !SEMVER_RE.test(pkg.version)) {
-    throw new FragmentError(`package.json has an invalid version: ${String(pkg.version)}`);
-  }
   const cargoMatch = CARGO_WORKSPACE_VERSION_RE.exec(cargoRaw.replaceAll('\r\n', '\n'));
   const cargoVersion = cargoMatch?.[1];
   if (cargoVersion === undefined || !SEMVER_RE.test(cargoVersion)) {
     throw new FragmentError('crates/Cargo.toml is missing a valid [workspace.package] version');
   }
-  if (pkg.version !== cargoVersion) {
+
+  let version: string | undefined;
+  for (let i = 0; i < pkgPaths.length; i++) {
+    const meta = pkgPaths[i]!;
+    const parsed = JSON.parse(pkgRaws[i]!) as {
+      version?: unknown;
+      peerDependencies?: Record<string, unknown>;
+    };
+    if (typeof parsed.version !== 'string' || !SEMVER_RE.test(parsed.version)) {
+      throw new FragmentError(`${meta.rel} has an invalid version: ${String(parsed.version)}`);
+    }
+    if (version === undefined) {
+      version = parsed.version;
+    } else if (parsed.version !== version) {
+      throw new FragmentError(
+        `Version mismatch: ${pkgPaths[0]!.rel} has ${version}, but ${meta.rel} has ${parsed.version}`,
+      );
+    }
+    if (!meta.isCore) {
+      const expectedPeer = `^${version}`;
+      const actualPeer = parsed.peerDependencies?.['@xwire/core'];
+      if (actualPeer !== expectedPeer) {
+        throw new FragmentError(
+          `Peer range mismatch: ${meta.rel} declares "@xwire/core": ${String(actualPeer)}, expected "${expectedPeer}"`,
+        );
+      }
+    }
+  }
+
+  if (version === undefined || version !== cargoVersion) {
     throw new FragmentError(
-      `Version mismatch: package.json has ${pkg.version}, but crates/Cargo.toml has ${cargoVersion}`,
+      `Version mismatch: workspace packages have ${String(version)}, but crates/Cargo.toml has ${cargoVersion}`,
     );
   }
-  return pkg.version;
+  return version;
 }
 
 async function main(): Promise<number> {

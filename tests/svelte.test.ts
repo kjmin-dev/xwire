@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { render } from 'svelte/server';
-import { createScope, defaultScope, type ReactiveScope } from '../src/index.ts';
-import { dehydrate, hydratable } from '../src/ssr/index.ts';
-import { toReadable, useSignal, useStoreScope } from '../src/svelte/index.ts';
+import { createScope, defaultScope, type ReactiveScope } from '@xwire/core';
+import { dehydrate, hydratable } from '@xwire/core/ssr';
+import { toReadable, useSignal, useStoreScope } from '@xwire/svelte';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 import { loadFixtures } from './adapters/svelte-fixtures.ts';
 

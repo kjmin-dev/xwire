@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createSSRApp, defineComponent, h, type PropType } from 'vue';
 import { renderToString } from 'vue/server-renderer';
-import { createScope, defaultScope, type Atom, type ReactiveScope } from '../src/index.ts';
+import { createScope, defaultScope, type Atom, type ReactiveScope } from '@xwire/core';
 import {
   ScopeProvider,
   useAtom,
@@ -9,7 +9,7 @@ import {
   useSelector,
   useSignal,
   useStoreScope,
-} from '../src/vue/index.ts';
+} from '@xwire/vue';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 
 type User = { name: string; score: number };

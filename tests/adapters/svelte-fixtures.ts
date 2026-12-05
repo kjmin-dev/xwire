@@ -6,7 +6,7 @@ import { compile, compileModule } from 'svelte/compiler';
 
 const ADAPTERS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(ADAPTERS_DIR, '..', '..');
-const ADAPTER_URL = pathToFileURL(path.join(ROOT_DIR, 'src', 'svelte', 'index.ts')).href;
+const ADAPTER_URL = '@xwire/svelte';
 
 /** A `$state.raw` cell that plain TypeScript test code can read and write. */
 export interface Box<T> {

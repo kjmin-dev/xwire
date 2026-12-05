@@ -9,18 +9,18 @@
 
 ## Repository Map
 
-| Path                                                                | Role                                                                                       |
-| :------------------------------------------------------------------ | :----------------------------------------------------------------------------------------- |
-| `src/core/`                                                         | `@xwire/core` Layer 0 push-pull engine (`scope.ts`, `internal.ts`, `flags.ts`, `types.ts`) |
-| `src/{ssr,transactions,optics,object,compat,protocol,collections}/` | Tree-shakeable TS subpaths (compose with `src/core/` only)                                 |
-| `src/{react,vue,solid,svelte}/`                                     | UI framework adapters (optional peers; compose with `src/core/` only)                      |
-| `crates/crosswire{,-core,-tx,-collections,-protocol}/`              | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace             |
-| `spec/conformance.json`                                             | Shared cross-language test vectors (TS Suite 20 + Rust `conformance.rs`)                   |
-| `tests/`, `bench/`, `scripts/`                                      | 24-suite Node/Bun tests, 15-run isolated benchmarks, dist verifiers                        |
+| Path                                                                              | Role                                                                                       |
+| :-------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
+| `packages/core/src/core/`                                                         | `@xwire/core` Layer 0 push-pull engine (`scope.ts`, `internal.ts`, `flags.ts`, `types.ts`) |
+| `packages/core/src/{ssr,transactions,optics,object,compat,protocol,collections}/` | Tree-shakeable `@xwire/core/*` subpaths (compose with `packages/core/src/core/` only)      |
+| `packages/{react,vue,solid,svelte}/`                                              | Companion `@xwire/*` UI adapter packages (peer-depend on `@xwire/core` public API only)    |
+| `crates/crosswire{,-core,-tx,-collections,-protocol}/`                            | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace             |
+| `spec/conformance.json`                                                           | Shared cross-language test vectors (TS Suite 20 + Rust `conformance.rs`)                   |
+| `tests/`, `bench/`, `scripts/`                                                    | 24-suite Node/Bun tests, 15-run isolated benchmarks, dist verifiers                        |
 
 ## Core Invariants (Non-Negotiable)
 
-- **Strict 2-Tier Star Topology**: Core (`src/core/`, `crates/crosswire-core/`) never imports companion subpaths/crates, and companions never import each other; cross-feature state uses the 5 lazy extension slots (`src/core/internal.ts`, `crosswire_core::internal`).
+- **Strict 2-Tier Star Topology**: Core (`packages/core/src/core/`, `crates/crosswire-core/`) never imports companion subpaths/packages/crates, and companions never import each other; cross-feature state uses the 5 lazy extension slots (`packages/core/src/core/internal.ts`, `crosswire_core::internal`), while UI adapter packages (`packages/{react,vue,solid,svelte}/`) depend solely on `@xwire/core`'s public entrypoint.
 - **Zero-Global Scopes**: No module-level mutable reactive state; isolate graphs per `ReactiveScope` / `Scope` / `SyncScope`.
 - **Re-entrancy & Deadlock Freedom (Rust)**: Release `RefCell` borrows and `MutexGuard` before every user callback; store `WeakScope` (never strong `Scope`) in scope-owned closures; zero external runtime dependencies.
 - **Cross-Language Parity**: Any change to optimistic rebase, Top-K collection semantics, or wire JSON format must update `spec/conformance.json` and pass both TS and Rust suites.

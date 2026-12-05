@@ -1,64 +1,126 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createElement } from 'react';
-import { renderToString } from 'react-dom/server';
-import { createSSRApp, defineComponent, h } from 'vue';
-import { renderToString as renderVueToString } from 'vue/server-renderer';
+import { fileURLToPath } from 'node:url';
 
-const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DIST_DIR = path.join(ROOT_DIR, 'dist');
-const PKG_PATH = path.join(ROOT_DIR, 'package.json');
+const THIS_FILE = fileURLToPath(import.meta.url);
+const IS_WIN = process.platform === 'win32';
+const PACKAGES = [
+  { dirName: 'core', name: '@xwire/core' },
+  { dirName: 'react', name: '@xwire/react' },
+  { dirName: 'vue', name: '@xwire/vue' },
+  { dirName: 'solid', name: '@xwire/solid' },
+  { dirName: 'svelte', name: '@xwire/svelte' },
+];
 
-// solid-js 2 declares `engines.node >= 22.12`; older Node lines still verify every other subpath.
+// @xwire/solid declares `engines.node >= 22.12` (matching solid-js 2); older Node lines still verify every other package.
 const [NODE_MAJOR = 0, NODE_MINOR = 0] = process.versions.node.split('.').map(Number);
 const SUPPORTS_SOLID = NODE_MAJOR > 22 || (NODE_MAJOR === 22 && NODE_MINOR >= 12);
 
-function verifyManifestAndExportPaths(pkg) {
-  assert.strictEqual(pkg.name, '@xwire/core');
+function verifyManifestAndExportPaths(pkgDir, expectedName, pkg) {
+  assert.strictEqual(pkg.name, expectedName);
   assert.strictEqual(pkg.type, 'module');
   assert.strictEqual(pkg.sideEffects, false);
-  assert.ok(pkg.files?.includes('dist'), 'package.json files must include dist');
+  assert.ok(pkg.files?.includes('dist'), `${expectedName} package.json files must include dist`);
 
   for (const [subpath, target] of Object.entries(pkg.exports)) {
     if (typeof target === 'string') {
-      const resolved = path.resolve(ROOT_DIR, target);
-      assert.ok(fs.existsSync(resolved), `Missing export target for "${subpath}": ${target}`);
+      const resolved = path.resolve(pkgDir, target);
+      assert.ok(
+        fs.existsSync(resolved),
+        `Missing export target for "${expectedName}" "${subpath}": ${target}`,
+      );
       continue;
     }
-    assert.ok(target.types, `Missing "types" condition for export "${subpath}"`);
-    assert.ok(target.default, `Missing "default" condition for export "${subpath}"`);
-    const typesPath = path.resolve(ROOT_DIR, target.types);
-    const defaultPath = path.resolve(ROOT_DIR, target.default);
-    assert.ok(fs.existsSync(typesPath), `Missing types file for "${subpath}": ${target.types}`);
-    assert.ok(fs.existsSync(defaultPath), `Missing JS file for "${subpath}": ${target.default}`);
+    assert.ok(target.types, `Missing "types" condition for "${expectedName}" export "${subpath}"`);
+    assert.ok(
+      target.default,
+      `Missing "default" condition for "${expectedName}" export "${subpath}"`,
+    );
+    const typesPath = path.resolve(pkgDir, target.types);
+    const defaultPath = path.resolve(pkgDir, target.default);
+    assert.ok(
+      fs.existsSync(typesPath),
+      `Missing types file for "${expectedName}" "${subpath}": ${target.types}`,
+    );
+    assert.ok(
+      fs.existsSync(defaultPath),
+      `Missing JS file for "${expectedName}" "${subpath}": ${target.default}`,
+    );
   }
 }
 
-async function loadBuiltModule(rel) {
-  return import(pathToFileURL(path.join(DIST_DIR, rel)).href);
+function runStagedSmoke(rootDir) {
+  const linkType = IS_WIN ? 'junction' : 'dir';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-runtime-smoke-'));
+  try {
+    const tmpNodeModules = path.join(tmpDir, 'node_modules');
+    const tmpScope = path.join(tmpNodeModules, '@xwire');
+    fs.mkdirSync(tmpScope, { recursive: true });
+
+    // Stage only the shipped `package.json` + `dist/` of each workspace package so both Node
+    // and Bun resolve bare `@xwire/*` specifiers exclusively against built artifacts.
+    for (const pkgSpec of PACKAGES) {
+      const srcPkgDir = path.join(rootDir, 'packages', pkgSpec.dirName);
+      const dstPkgDir = path.join(tmpScope, pkgSpec.dirName);
+      fs.mkdirSync(dstPkgDir, { recursive: true });
+      fs.copyFileSync(path.join(srcPkgDir, 'package.json'), path.join(dstPkgDir, 'package.json'));
+      fs.cpSync(path.join(srcPkgDir, 'dist'), path.join(dstPkgDir, 'dist'), { recursive: true });
+    }
+
+    // Link peer/runtime dependencies from root node_modules (excluding @xwire and hidden caches).
+    const rootNodeModules = path.join(rootDir, 'node_modules');
+    for (const entry of fs.readdirSync(rootNodeModules, { withFileTypes: true })) {
+      if (entry.name === '@xwire' || entry.name.startsWith('.')) continue;
+      fs.symlinkSync(
+        path.join(rootNodeModules, entry.name),
+        path.join(tmpNodeModules, entry.name),
+        linkType,
+      );
+    }
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'xwire-runtime-smoke', private: true, type: 'module' }, null, 2),
+    );
+    const stagedScript = path.join(tmpDir, 'smoke.mjs');
+    fs.copyFileSync(THIS_FILE, stagedScript);
+
+    execFileSync(process.execPath, [stagedScript, '--staged'], {
+      cwd: tmpDir,
+      stdio: 'inherit',
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 async function verifyRuntimeExportsAndSmoke() {
-  const core = await loadBuiltModule('index.js');
-  const ssr = await loadBuiltModule('ssr/index.js');
-  const tx = await loadBuiltModule('transactions/index.js');
-  const optics = await loadBuiltModule('optics/index.js');
-  const obj = await loadBuiltModule('object/index.js');
-  const compat = await loadBuiltModule('compat/index.js');
-  const protocol = await loadBuiltModule('protocol/index.js');
-  const collections = await loadBuiltModule('collections/index.js');
-  const react = await loadBuiltModule('react/index.js');
-  const vue = await loadBuiltModule('vue/index.js');
-  const solid = SUPPORTS_SOLID ? await loadBuiltModule('solid/index.js') : undefined;
-  const svelte = await loadBuiltModule('svelte/index.js');
+  const { createElement } = await import('react');
+  const { renderToString } = await import('react-dom/server');
+  const { createSSRApp, defineComponent, h } = await import('vue');
+  const { renderToString: renderVueToString } = await import('vue/server-renderer');
+
+  const core = await import('@xwire/core');
+  const ssr = await import('@xwire/core/ssr');
+  const tx = await import('@xwire/core/transactions');
+  const optics = await import('@xwire/core/optics');
+  const obj = await import('@xwire/core/object');
+  const compat = await import('@xwire/core/compat');
+  const protocol = await import('@xwire/core/protocol');
+  const collections = await import('@xwire/core/collections');
+  const react = await import('@xwire/react');
+  const vue = await import('@xwire/vue');
+  const solid = SUPPORTS_SOLID ? await import('@xwire/solid') : undefined;
+  const svelte = await import('@xwire/svelte');
 
   const expectedExports = [
-    [
-      '@xwire/core',
-      core,
-      [
+    {
+      pkgName: '@xwire/core',
+      mod: core,
+      names: [
         'atom',
         'batch',
         'computed',
@@ -69,26 +131,26 @@ async function verifyRuntimeExportsAndSmoke() {
         'subscribe',
         'untracked',
       ],
-    ],
-    ['@xwire/core/ssr', ssr, ['dehydrate', 'hydratable', 'hydrate']],
-    [
-      '@xwire/core/transactions',
-      tx,
-      ['StmConflictError', 'createDraft', 'createOptimisticLayer', 'runOptimistic'],
-    ],
-    ['@xwire/core/optics', optics, ['createAtomMap', 'focus']],
-    ['@xwire/core/object', obj, ['createObjectStore']],
-    ['@xwire/core/compat', compat, ['createDeepStore']],
-    [
-      '@xwire/core/protocol',
-      protocol,
-      ['attachInspector', 'createSyncBridge', 'fromExternalSource'],
-    ],
-    ['@xwire/core/collections', collections, ['createCollection']],
-    [
-      '@xwire/core/react',
-      react,
-      [
+    },
+    { pkgName: '@xwire/core/ssr', mod: ssr, names: ['dehydrate', 'hydratable', 'hydrate'] },
+    {
+      pkgName: '@xwire/core/transactions',
+      mod: tx,
+      names: ['StmConflictError', 'createDraft', 'createOptimisticLayer', 'runOptimistic'],
+    },
+    { pkgName: '@xwire/core/optics', mod: optics, names: ['createAtomMap', 'focus'] },
+    { pkgName: '@xwire/core/object', mod: obj, names: ['createObjectStore'] },
+    { pkgName: '@xwire/core/compat', mod: compat, names: ['createDeepStore'] },
+    {
+      pkgName: '@xwire/core/protocol',
+      mod: protocol,
+      names: ['attachInspector', 'createSyncBridge', 'fromExternalSource'],
+    },
+    { pkgName: '@xwire/core/collections', mod: collections, names: ['createCollection'] },
+    {
+      pkgName: '@xwire/react',
+      mod: react,
+      names: [
         'ScopeProvider',
         'SelectorStabilizer',
         'useAtomValue',
@@ -98,11 +160,11 @@ async function verifyRuntimeExportsAndSmoke() {
         'useSignal',
         'useStoreScope',
       ],
-    ],
-    [
-      '@xwire/core/vue',
-      vue,
-      [
+    },
+    {
+      pkgName: '@xwire/vue',
+      mod: vue,
+      names: [
         'ScopeKey',
         'ScopeProvider',
         'provideScope',
@@ -112,11 +174,11 @@ async function verifyRuntimeExportsAndSmoke() {
         'useSignal',
         'useStoreScope',
       ],
-    ],
-    [
-      '@xwire/core/svelte',
-      svelte,
-      [
+    },
+    {
+      pkgName: '@xwire/svelte',
+      mod: svelte,
+      names: [
         'provideScope',
         'toReadable',
         'toWritable',
@@ -126,13 +188,13 @@ async function verifyRuntimeExportsAndSmoke() {
         'useSignal',
         'useStoreScope',
       ],
-    ],
+    },
   ];
   if (solid !== undefined) {
-    expectedExports.push([
-      '@xwire/core/solid',
-      solid,
-      [
+    expectedExports.push({
+      pkgName: '@xwire/solid',
+      mod: solid,
+      names: [
         'ScopeContext',
         'ScopeProvider',
         'useAtomValue',
@@ -140,10 +202,10 @@ async function verifyRuntimeExportsAndSmoke() {
         'useSignal',
         'useStoreScope',
       ],
-    ]);
+    });
   }
 
-  for (const [pkgName, mod, names] of expectedExports) {
+  for (const { pkgName, mod, names } of expectedExports) {
     for (const exportName of names) {
       assert.ok(
         exportName in mod && mod[exportName] !== undefined,
@@ -278,7 +340,7 @@ async function verifyRuntimeExportsAndSmoke() {
     [4, 2],
   );
 
-  // 9) @xwire/core/react (SSR renderToString)
+  // 9) @xwire/react (SSR renderToString)
   const reactSsrScope = core.createScope({ mode: 'ssr' });
   const reactUser = reactSsrScope.atom({ name: 'Ada', score: 42 });
   function ProfileView() {
@@ -294,7 +356,7 @@ async function verifyRuntimeExportsAndSmoke() {
   );
   assert.strictEqual(html, '<span>Ada:42:42</span>');
 
-  // 10) @xwire/core/vue (SSR renderToString)
+  // 10) @xwire/vue (SSR renderToString)
   const vueSsrScope = core.createScope({ mode: 'ssr' });
   const vueUser = vueSsrScope.atom({ name: 'Ada', score: 42 });
   const VueProfile = defineComponent({
@@ -313,7 +375,7 @@ async function verifyRuntimeExportsAndSmoke() {
   );
   assert.ok(vueHtml.includes('<span>Ada:42:42</span>'), vueHtml);
 
-  // 11) @xwire/core/svelte (server runtime: read-through refs + store contract)
+  // 11) @xwire/svelte (server runtime: read-through refs + store contract)
   const svelteScope = core.createScope();
   const svelteUser = svelteScope.atom({ name: 'Ada', score: 42 });
   assert.strictEqual(svelte.useStoreScope(), core.defaultScope);
@@ -330,7 +392,7 @@ async function verifyRuntimeExportsAndSmoke() {
   svelteStore.set({ name: 'Hopper', score: 0 });
   assert.deepStrictEqual(svelteSeen, [43, 44]);
 
-  // 12) @xwire/core/solid (SSR renderToString; requires the Node line solid-js 2 supports)
+  // 12) @xwire/solid (SSR renderToString; requires Node >= 22.12 per @xwire/solid engines.node)
   if (solid !== undefined) {
     const { createComponent } = await import('solid-js');
     const { renderToString: renderSolidToString } = await import('@solidjs/web');
@@ -357,17 +419,26 @@ async function verifyRuntimeExportsAndSmoke() {
 }
 
 async function main() {
-  const pkg = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8'));
-  verifyManifestAndExportPaths(pkg);
-  await verifyRuntimeExportsAndSmoke();
+  if (process.argv.includes('--staged')) {
+    await verifyRuntimeExportsAndSmoke();
+    return;
+  }
+
+  const rootDir = path.resolve(path.dirname(THIS_FILE), '..');
+  for (const pkgSpec of PACKAGES) {
+    const pkgDir = path.join(rootDir, 'packages', pkgSpec.dirName);
+    const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    verifyManifestAndExportPaths(pkgDir, pkgSpec.name, pkg);
+  }
+  runStagedSmoke(rootDir);
   const runtime =
     typeof globalThis.Bun !== 'undefined'
       ? `Bun ${globalThis.Bun.version}`
       : `Node ${process.version}`;
   const coverage = SUPPORTS_SOLID
-    ? 'all 12 built ESM subpaths'
-    : '11 of 12 built ESM subpaths; @xwire/core/solid needs Node >= 22.12';
-  console.log(`dist/ runtime verification passed on ${runtime} (${coverage}).`);
+    ? 'all 5 built ESM packages (12 entrypoints)'
+    : '4 of 5 built ESM packages (11 of 12 entrypoints); @xwire/solid needs Node >= 22.12';
+  console.log(`packages/*/dist/ runtime verification passed on ${runtime} (${coverage}).`);
 }
 
 await main();

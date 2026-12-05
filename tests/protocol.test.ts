@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { createScope, type Unsubscribe } from '../src/index.ts';
-import type { AtomNode, Link, ScopeImpl } from '../src/core/internal.ts';
-import { hydratable } from '../src/ssr/index.ts';
-import { StmConflictError, createDraft, createOptimisticLayer } from '../src/transactions/index.ts';
-import { focus } from '../src/optics/index.ts';
-import { createObjectStore } from '../src/object/index.ts';
-import { createDeepStore } from '../src/compat/index.ts';
+import { createScope, type Unsubscribe } from '../packages/core/src/index.ts';
+import type { AtomNode, Link, ScopeImpl } from '../packages/core/src/core/internal.ts';
+import { hydratable } from '../packages/core/src/ssr/index.ts';
+import {
+  StmConflictError,
+  createDraft,
+  createOptimisticLayer,
+} from '../packages/core/src/transactions/index.ts';
+import { focus } from '../packages/core/src/optics/index.ts';
+import { createObjectStore } from '../packages/core/src/object/index.ts';
+import { createDeepStore } from '../packages/core/src/compat/index.ts';
 import {
   attachInspector,
   createSyncBridge,
@@ -16,7 +20,7 @@ import {
   type StatePatch,
   type SyncAdapter,
   type WriteTraceEvent,
-} from '../src/protocol/index.ts';
+} from '../packages/core/src/protocol/index.ts';
 
 function subLinkCount(node: unknown): number {
   let n = 0;

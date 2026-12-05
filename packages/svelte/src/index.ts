@@ -1,8 +1,13 @@
 import { getContext, setContext } from 'svelte';
 import { createSubscriber } from 'svelte/reactivity';
 import type { Readable, Writable } from 'svelte/store';
-import { defaultScope } from '../core/internal.ts';
-import type { EqualityFn, ReactiveScope, ReadableSignal, WritableSignal } from '../core/types.ts';
+import {
+  defaultScope,
+  type EqualityFn,
+  type ReactiveScope,
+  type ReadableSignal,
+  type WritableSignal,
+} from '@xwire/core';
 
 /** A static value, or a getter read on every access to switch sources reactively. */
 export type MaybeGetter<T> = T | (() => T);

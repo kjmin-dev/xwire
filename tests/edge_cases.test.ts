@@ -6,20 +6,29 @@ import {
   subscribe,
   type Atom,
   type WritableSignal,
-} from '../src/index.ts';
+} from '../packages/core/src/index.ts';
 import {
   scheduleFlushHook,
   type AtomNode,
   type Link,
   type ScopeImpl,
-} from '../src/core/internal.ts';
-import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
-import { StmConflictError, createDraft, createOptimisticLayer } from '../src/transactions/index.ts';
-import { createAtomMap, focus, type DeepPath, type DeepValue } from '../src/optics/index.ts';
-import { createObjectStore } from '../src/object/index.ts';
-import { createDeepStore } from '../src/compat/index.ts';
-import { createCollection } from '../src/collections/index.ts';
-import { attachInspector } from '../src/protocol/index.ts';
+} from '../packages/core/src/core/internal.ts';
+import { dehydrate, hydratable, hydrate } from '../packages/core/src/ssr/index.ts';
+import {
+  StmConflictError,
+  createDraft,
+  createOptimisticLayer,
+} from '../packages/core/src/transactions/index.ts';
+import {
+  createAtomMap,
+  focus,
+  type DeepPath,
+  type DeepValue,
+} from '../packages/core/src/optics/index.ts';
+import { createObjectStore } from '../packages/core/src/object/index.ts';
+import { createDeepStore } from '../packages/core/src/compat/index.ts';
+import { createCollection } from '../packages/core/src/collections/index.ts';
+import { attachInspector } from '../packages/core/src/protocol/index.ts';
 
 function subLinkCount(node: unknown): number {
   let n = 0;

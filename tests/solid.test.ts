@@ -1,14 +1,8 @@
 import assert from 'node:assert/strict';
 import { createComponent, type Element as SolidElement } from 'solid-js';
 import { renderToString } from '@solidjs/web';
-import { createScope, defaultScope, type Atom, type ReactiveScope } from '../src/index.ts';
-import {
-  ScopeProvider,
-  useAtomValue,
-  useSelector,
-  useSignal,
-  useStoreScope,
-} from '../src/solid/index.ts';
+import { createScope, defaultScope, type Atom, type ReactiveScope } from '@xwire/core';
+import { ScopeProvider, useAtomValue, useSelector, useSignal, useStoreScope } from '@xwire/solid';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 
 type User = { name: string; score: number };

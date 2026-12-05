@@ -1,12 +1,12 @@
 # `@xwire/core` & `crosswire` API Reference
 
-Complete API reference covering all **9 TypeScript ESM subpaths** (`@xwire/core`) and all **5 native Rust crates** (`crosswire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`).
+Complete API reference covering all **8 `@xwire/core` TypeScript ESM subpaths**, **4 `@xwire/*` framework adapter packages**, and all **5 native Rust crates** (`crosswire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`).
 
 ---
 
 ## Table of Contents
 
-- **Part I — TypeScript (`@xwire/core`)**
+- **Part I — TypeScript (`@xwire/*`)**
   1. [`@xwire/core` (Layer 0 Core)](#1-xwirecore-layer-0-core)
   2. [`@xwire/core/ssr`](#2-xwirecoressr)
   3. [`@xwire/core/transactions`](#3-xwirecoretransactions)
@@ -15,10 +15,10 @@ Complete API reference covering all **9 TypeScript ESM subpaths** (`@xwire/core`
   6. [`@xwire/core/compat`](#6-xwirecorecompat)
   7. [`@xwire/core/protocol`](#7-xwirecoreprotocol)
   8. [`@xwire/core/collections`](#8-xwirecorecollections)
-  9. [`@xwire/core/react`](#9-xwirecorereact)
-     - [9.1 `@xwire/core/vue`](#91-xwirecorevue)
-     - [9.2 `@xwire/core/solid`](#92-xwirecoresolid)
-     - [9.3 `@xwire/core/svelte`](#93-xwirecoresvelte)
+  9. [`@xwire/react`](#9-xwirereact)
+     - [9.1 `@xwire/vue`](#91-xwirevue)
+     - [9.2 `@xwire/solid`](#92-xwiresolid)
+     - [9.3 `@xwire/svelte`](#93-xwiresvelte)
 - **Part II — Rust (`crosswire` Workspace)**
   10. [`crosswire-core`](#10-crosswire-core)
   11. [`crosswire-tx`](#11-crosswire-tx)
@@ -171,9 +171,9 @@ Generalized 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deter
 
 ---
 
-## 9. `@xwire/core/react`
+## 9. `@xwire/react`
 
-React 19 Compiler-safe hooks (`peerDependencies: { react: ">=18.0.0" }`, optional).
+React 18/19 Compiler-safe hooks (`peerDependencies: { "@xwire/core": "^0.1.0", "react": ">=18.0.0" }`).
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
@@ -184,11 +184,11 @@ React 19 Compiler-safe hooks (`peerDependencies: { react: ">=18.0.0" }`, optiona
 | `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect` (immune to aborted concurrent render corruption). |
 | `SelectorStabilizer` | `class SelectorStabilizer<T, S>` | Pure state holder separating render-phase snapshot memoization from committed subscription comparison. |
 
-The Vue, Solid and Svelte adapters below share the same vocabulary. All of them read through to `signal.get()`, accept a reactive source (ref / accessor / getter) wherever a signal is expected, and release their subscriptions with the owning component or effect scope, including after server rendering.
+The Vue, Solid and Svelte adapter packages below share the same vocabulary and depend only on `@xwire/core`'s public API. All of them read through to `signal.get()`, accept a reactive source (ref / accessor / getter) wherever a signal is expected, and release their subscriptions with the owning component or effect scope, including after server rendering.
 
-### 9.1 `@xwire/core/vue`
+### 9.1 `@xwire/vue`
 
-Vue 3 composables (`peerDependencies: { vue: ">=3.5.0" }`, optional).
+Vue 3 composables (`peerDependencies: { "@xwire/core": "^0.1.0", "vue": ">=3.5.0" }`).
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
@@ -200,9 +200,9 @@ Vue 3 composables (`peerDependencies: { vue: ">=3.5.0" }`, optional).
 | `useAtom` | `useAtom<T>(signal: MaybeRefOrGetter<WritableSignal<T>>, scope?): Ref<T>` | Two-way ref for `v-model`; assignment stores the value literally (function values included). |
 | `useSelector` | `useSelector<T, S>(source: MaybeRefOrGetter<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): ComputedRef<S>` | Lazy `computed` slice; an equal slice keeps its previous reference so dependents do not re-run. |
 
-### 9.2 `@xwire/core/solid`
+### 9.2 `@xwire/solid`
 
-Solid 2 primitives (`peerDependencies: { "solid-js": ">=2.0.0" }`, optional; `solid-js` 2 requires Node.js 22.12+ on the server).
+Solid 2 primitives (`peerDependencies: { "@xwire/core": "^0.1.0", "solid-js": ">=2.0.0" }`, `engines.node >= 22.12.0`).
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
@@ -212,9 +212,9 @@ Solid 2 primitives (`peerDependencies: { "solid-js": ">=2.0.0" }`, optional; `so
 | `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, scope?): Accessor<T>` | Read-through accessor. The subscription is owned by the current owner (`onCleanup`); notifications use an `ownedWrite` signal, so `atom.set()` is safe from inside memos and effects. |
 | `useSelector` | `useSelector<T, S>(source: MaybeAccessor<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): Accessor<S>` | `createMemo` slice with `equals` (default `Object.is`) as its cutoff. |
 
-### 9.3 `@xwire/core/svelte`
+### 9.3 `@xwire/svelte`
 
-Svelte 5 runes-compatible refs and store adapters (`peerDependencies: { svelte: ">=5.7.0" }`, optional). Plain TypeScript: no Svelte compiler step is required to consume the subpath.
+Svelte 5 runes-compatible refs and store adapters (`peerDependencies: { "@xwire/core": "^0.1.0", "svelte": ">=5.7.0" }`). Plain TypeScript: no Svelte compiler step is required to consume the package.
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |

@@ -19,10 +19,10 @@ import {
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
-} from '../../src/index.ts';
-import { dehydrate, hydratable, hydrate } from '../../src/ssr/index.ts';
-import { createObjectStore } from '../../src/object/index.ts';
-import { createDeepStore } from '../../src/compat/index.ts';
+} from '@xwire/core';
+import { dehydrate, hydratable, hydrate } from '@xwire/core/ssr';
+import { createObjectStore } from '@xwire/core/object';
+import { createDeepStore } from '@xwire/core/compat';
 import {
   ScopeKey,
   ScopeProvider,
@@ -32,7 +32,7 @@ import {
   useSelector,
   useSignal,
   useStoreScope,
-} from '../../src/vue/index.ts';
+} from '@xwire/vue';
 import { captureDiagnostics, subLinkCount } from './harness.ts';
 
 function mountInto(root: Component): { el: HTMLElement; unmount(): void } {

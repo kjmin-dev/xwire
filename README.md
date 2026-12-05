@@ -25,22 +25,23 @@ Empirically designed and benchmarked head-to-head against `@tanstack/store@0.11.
 
 ## Architecture Overview
 
-Strict **2-Tier Star Topology** — `@xwire/core` has **0 bytes** of subpath code and **0 circular dependencies**; all extensions compose via 5 lazy zero-cost slots in `src/core/scope.ts`. See [docs/API.md](docs/API.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [docs/ADR-001-empirical-selection.md](docs/ADR-001-empirical-selection.md).
+Strict **2-Tier Star Topology** — `@xwire/core` has **0 bytes** of subpath code, **0 UI framework peer dependencies**, and **0 circular dependencies**; core subpaths compose via 5 lazy zero-cost slots in `packages/core/src/core/scope.ts`, while UI framework adapters ship as separate companion packages (`@xwire/{react,vue,solid,svelte}`) depending only on `@xwire/core`'s public API. See [docs/API.md](docs/API.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [docs/ADR-001-empirical-selection.md](docs/ADR-001-empirical-selection.md).
 
 ```text
-src/
-├── index.ts                 # `@xwire/core`             — Layer 0 core (Scope, Atom, Computed, subscribe, batch, hooks)
-├── ssr/index.ts             # `@xwire/core/ssr`         — hydratable, dehydrate, hydrate (out-of-order buffer)
-├── transactions/index.ts    # `@xwire/core/transactions`— createOptimisticLayer, runOptimistic, createDraft (STM)
-├── optics/index.ts          # `@xwire/core/optics`      — createAtomMap, type-safe subscribable focus()
-├── object/index.ts          # `@xwire/core/object`      — lazy AtomMap + CoW immutable createObjectStore
-├── compat/index.ts          # `@xwire/core/compat`      — deep PathTrie Auto-Tracking Proxy (legacy migration)
-├── protocol/index.ts        # `@xwire/core/protocol`    — fromExternalSource, createSyncBridge, attachInspector
-├── collections/index.ts     # `@xwire/core/collections` — generic 2-level Chunked B-Tree + reactive topK(k)
-├── react/index.ts           # `@xwire/core/react`       — React 19 Compiler-safe hooks + concurrent SelectorStabilizer
-├── vue/index.ts             # `@xwire/core/vue`         — Vue 3 read-through refs (`customRef`) + `v-model` atoms
-├── solid/index.ts           # `@xwire/core/solid`       — Solid 2 accessors + owner-scoped subscriptions
-└── svelte/index.ts          # `@xwire/core/svelte`      — Svelte 5 `createSubscriber` refs + store contract
+packages/
+├── core/src/
+│   ├── index.ts             # `@xwire/core`             — Layer 0 core (Scope, Atom, Computed, subscribe, batch, hooks)
+│   ├── ssr/index.ts         # `@xwire/core/ssr`         — hydratable, dehydrate, hydrate (out-of-order buffer)
+│   ├── transactions/index.ts# `@xwire/core/transactions`— createOptimisticLayer, runOptimistic, createDraft (STM)
+│   ├── optics/index.ts      # `@xwire/core/optics`      — createAtomMap, type-safe subscribable focus()
+│   ├── object/index.ts      # `@xwire/core/object`      — lazy AtomMap + CoW immutable createObjectStore
+│   ├── compat/index.ts      # `@xwire/core/compat`      — deep PathTrie Auto-Tracking Proxy (legacy migration)
+│   ├── protocol/index.ts    # `@xwire/core/protocol`    — fromExternalSource, createSyncBridge, attachInspector
+│   └── collections/index.ts # `@xwire/core/collections` — generic 2-level Chunked B-Tree + reactive topK(k)
+├── react/src/index.ts       # `@xwire/react`            — React 18/19 Compiler-safe hooks + concurrent SelectorStabilizer
+├── vue/src/index.ts         # `@xwire/vue`              — Vue 3.5+ read-through refs (`customRef`) + `v-model` atoms
+├── solid/src/index.ts       # `@xwire/solid`            — Solid 2 accessors + owner-scoped subscriptions
+└── svelte/src/index.ts      # `@xwire/svelte`           — Svelte 5.7+ `createSubscriber` refs + store contract
 ```
 
 ---
@@ -235,10 +236,14 @@ const top50 = leaderboard.topK(50);
 const leader = computed(() => top50.get()[0]?.id);
 ```
 
-### React 19 Compiler-Safe Adapter (`@xwire/core/react`)
+### React 19 Compiler-Safe Adapter (`@xwire/react`)
+
+```bash
+npm install @xwire/core @xwire/react
+```
 
 ```ts
-import { ScopeProvider, useSignal, useDeferredSignal, useSelector } from '@xwire/core/react';
+import { ScopeProvider, useSignal, useDeferredSignal, useSelector } from '@xwire/react';
 
 // Tearing-free urgent read (100% React Compiler pure)
 const value = useSignal(count);
@@ -247,13 +252,13 @@ const value = useSignal(count);
 const { value: rows, isPending } = useDeferredSignal(top50);
 ```
 
-### Vue 3, Solid 2 & Svelte 5 Adapters
+### Vue 3, Solid 2 & Svelte 5 Adapters (`@xwire/vue`, `@xwire/solid`, `@xwire/svelte`)
 
-Each adapter is an optional-peer subpath that imports only `src/core/`, shares the `useSignal` / `useSelector` / `useStoreScope` vocabulary, reads through to `signal.get()` (snapshots are never copied or deeply proxied), and releases its subscription with the owning component — including after server rendering. Pass a getter instead of a signal to switch sources reactively (`useSignal(() => props.atom)`).
+Each UI adapter ships as its own package (`peerDependencies` on `@xwire/core` and the host framework) depending only on `@xwire/core`'s public API. All adapters share the `useSignal` / `useSelector` / `useStoreScope` vocabulary, read through to `signal.get()` (snapshots are never copied or deeply proxied), and release their subscriptions with the owning component — including after server rendering. Pass a getter instead of a signal to switch sources reactively (`useSignal(() => props.atom)`).
 
 ```ts
-// Vue 3.5+ — `<script setup>`
-import { ScopeProvider, useAtom, useSelector, useSignal } from '@xwire/core/vue';
+// npm install @xwire/core @xwire/vue  (Vue 3.5+ — `<script setup>`)
+import { ScopeProvider, useAtom, useSelector, useSignal } from '@xwire/vue';
 
 const value = useSignal(count); //            Readonly<Ref<number>>
 const draft = useAtom(title); //              Ref<string>, works with v-model
@@ -261,8 +266,8 @@ const name = useSelector(user, (u) => u.name); // ComputedRef<string> with early
 ```
 
 ```tsx
-// Solid 2.0+
-import { ScopeProvider, useSelector, useSignal } from '@xwire/core/solid';
+// npm install @xwire/core @xwire/solid  (Solid 2.0+)
+import { ScopeProvider, useSelector, useSignal } from '@xwire/solid';
 
 const value = useSignal(count); //            Accessor<number>
 const name = useSelector(user, (u) => u.name); // memo with custom `equals`
@@ -270,9 +275,9 @@ return <ScopeProvider scope={scope}>{value()}</ScopeProvider>;
 ```
 
 ```svelte
-<!-- Svelte 5.7+ (runes) -->
+<!-- npm install @xwire/core @xwire/svelte  (Svelte 5.7+ runes) -->
 <script>
-  import { toWritable, useAtom, useSelector, useSignal } from '@xwire/core/svelte';
+  import { toWritable, useAtom, useSelector, useSignal } from '@xwire/svelte';
 
   const value = useSignal(count); //            { readonly current }
   const draft = useAtom(title); //              { current }, works with bind:value
@@ -283,7 +288,7 @@ return <ScopeProvider scope={scope}>{value()}</ScopeProvider>;
 <input bind:value={draft.current} /> {value.current} {name.current} {$store}
 ```
 
-Signals read inside a framework's own `computed` / `createMemo` / `$derived` are tracked only through these adapters; a bare `atom.get()` is an untracked read there. `@xwire/core/solid` targets `solid-js` 2, whose server build requires Node.js 22.12+.
+Signals read inside a framework's own `computed` / `createMemo` / `$derived` are tracked only through these adapters; a bare `atom.get()` is an untracked read there. `@xwire/solid` targets `solid-js` 2 and declares `engines.node >= 22.12.0`.
 
 ---
 

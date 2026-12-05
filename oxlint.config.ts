@@ -35,7 +35,7 @@ export default defineConfig({
     suspicious: 'warn',
     perf: 'warn',
   },
-  ignorePatterns: ['dist/**', 'coverage/**', 'bench/**'],
+  ignorePatterns: ['dist/**', 'packages/*/dist/**', 'coverage/**', 'bench/**'],
   settings: {
     react: {
       version: '19',
@@ -53,7 +53,7 @@ export default defineConfig({
   },
   overrides: [
     {
-      files: ['src/core/**/*.ts'],
+      files: ['packages/core/src/core/**/*.ts'],
       rules: {
         // Core reactive graph uses bitflags for monomorphic state packing
         'no-bitwise': 'off',
@@ -62,9 +62,9 @@ export default defineConfig({
     {
       // Vue, Solid and Svelte adapters share the `use*` naming convention but are not React Hooks
       files: [
-        'src/vue/**/*.ts',
-        'src/solid/**/*.ts',
-        'src/svelte/**/*.ts',
+        'packages/vue/src/**/*.ts',
+        'packages/solid/src/**/*.ts',
+        'packages/svelte/src/**/*.ts',
         'tests/vue.test.ts',
         'tests/solid.test.ts',
         'tests/svelte.test.ts',

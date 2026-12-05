@@ -18,10 +18,10 @@ import {
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
-} from '../../src/index.ts';
-import { createOptimisticLayer } from '../../src/transactions/index.ts';
-import { createObjectStore } from '../../src/object/index.ts';
-import { createDeepStore } from '../../src/compat/index.ts';
+} from '@xwire/core';
+import { createOptimisticLayer } from '@xwire/core/transactions';
+import { createObjectStore } from '@xwire/core/object';
+import { createDeepStore } from '@xwire/core/compat';
 import {
   ScopeContext,
   ScopeProvider,
@@ -29,7 +29,7 @@ import {
   useSelector,
   useSignal,
   useStoreScope,
-} from '../../src/solid/index.ts';
+} from '@xwire/solid';
 import { captureDiagnostics, subLinkCount } from './harness.ts';
 
 function mount(view: () => SolidElement): { el: HTMLElement; dispose(): void } {

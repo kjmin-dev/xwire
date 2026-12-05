@@ -12,20 +12,25 @@ import {
   type Atom,
   type Computed,
   type ReactiveScope,
-} from '../src/index.ts';
-import type { AtomNode, ComputedNode, Link, ScopeImpl } from '../src/core/internal.ts';
-import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
+} from '../packages/core/src/index.ts';
+import type {
+  AtomNode,
+  ComputedNode,
+  Link,
+  ScopeImpl,
+} from '../packages/core/src/core/internal.ts';
+import { dehydrate, hydratable, hydrate } from '../packages/core/src/ssr/index.ts';
 import {
   StmConflictError,
   createDraft,
   createOptimisticLayer,
   runOptimistic,
-} from '../src/transactions/index.ts';
-import { createAtomMap, focus } from '../src/optics/index.ts';
-import { createObjectStore } from '../src/object/index.ts';
-import { createDeepStore } from '../src/compat/index.ts';
-import { createCollection } from '../src/collections/index.ts';
-import { SelectorStabilizer } from '../src/react/stabilizer.ts';
+} from '../packages/core/src/transactions/index.ts';
+import { createAtomMap, focus } from '../packages/core/src/optics/index.ts';
+import { createObjectStore } from '../packages/core/src/object/index.ts';
+import { createDeepStore } from '../packages/core/src/compat/index.ts';
+import { createCollection } from '../packages/core/src/collections/index.ts';
+import { SelectorStabilizer } from '@xwire/react';
 import { test17ProtocolAndInstrumentation } from './protocol.test.ts';
 import { test18React19RuntimeHooks } from './react.test.ts';
 import { test19OpticsCollectionsObjectCompatEdgeCases } from './edge_cases.test.ts';
@@ -1298,8 +1303,8 @@ async function test15Gate16aDeepStoreAndSelectorStabilizer(): Promise<void> {
   }, snap0);
   assert.strictEqual(stab.shouldNotify({ a: 1, b: 99 }), true);
 
-  // Confirm @xwire/core/react re-exports the same SelectorStabilizer class on both Node and Bun
-  const reactEntry = await import('../src/react/index.ts');
+  // Confirm @xwire/react re-exports the same SelectorStabilizer class on both Node and Bun
+  const reactEntry = await import('@xwire/react');
   assert.strictEqual(reactEntry.SelectorStabilizer, SelectorStabilizer);
 }
 

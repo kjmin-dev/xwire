@@ -10,10 +10,12 @@ export default defineConfig({
   endOfLine: 'lf',
   ignorePatterns: [
     'dist/**',
+    'packages/*/dist/**',
     'coverage/**',
     'bench/**',
     'package-lock.json',
     'docs/**',
     'README.md',
+    'packages/*/README.md',
   ],
 });

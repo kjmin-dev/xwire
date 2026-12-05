@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { AtomNode, Link } from '../../src/core/internal.ts';
+import type { AtomNode, Link } from '../../packages/core/src/core/internal.ts';
 
 const ADAPTERS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';

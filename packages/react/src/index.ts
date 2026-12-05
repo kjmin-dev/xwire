@@ -10,8 +10,12 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react';
-import { defaultScope } from '../core/internal.ts';
-import type { EqualityFn, ReactiveScope, ReadableSignal } from '../core/types.ts';
+import {
+  defaultScope,
+  type EqualityFn,
+  type ReactiveScope,
+  type ReadableSignal,
+} from '@xwire/core';
 import { SelectorStabilizer } from './stabilizer.ts';
 
 export { SelectorStabilizer };
