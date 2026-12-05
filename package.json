@@ -57,6 +57,7 @@
     "access": "public"
   },
   "scripts": {
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "build": "npm run clean && tsrs -p tsconfig.build.json",
     "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.build.json --noEmit --fast",

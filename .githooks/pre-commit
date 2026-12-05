@@ -1,0 +1,15 @@
+#!/usr/bin/env sh
+set -eu
+
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+run_cmd() {
+  if command -v mise >/dev/null 2>&1; then
+    mise exec -- "$@"
+  else
+    "$@"
+  fi
+}
+
+run_cmd npm run fmt:check
+run_cmd npm run lint
