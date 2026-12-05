@@ -91,6 +91,12 @@ type UndoEntry = [prevBase: unknown, prevBaseVer: number, prevEff: unknown, prev
 type WriteRecord = [atom: AtomNode<any>, prevBase: unknown, nextBase: unknown, prevBaseVer: number];
 type StoreWriteRecord = [store: DraftStoreTarget<any>, prevBase: unknown, nextBase: unknown];
 
+function assertSameScope(expected: ScopeImpl, actual: ScopeImpl): void {
+  if (actual !== expected) {
+    throw new Error('[@xwire/core/transactions] Signal belongs to a different scope');
+  }
+}
+
 function resolveTarget<T>(
   sig: WritableSignal<T>,
   updater: (prev: T) => T,
@@ -220,6 +226,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
   update<T>(sig: WritableSignal<T>, updater: (prev: T) => T): void {
     if (!this._a) return;
     const { atom, updater: lifted } = resolveTarget(sig, updater);
+    assertSameScope(this._sc, atom._scope);
     const ext = ensureAtomExt(atom);
     const rec: LayerIntentRecord<any> = { layer: this, updater: lifted };
     let intents = ext.intents;
@@ -523,6 +530,7 @@ class DraftImpl implements Draft, DraftInterceptor {
 
   readAtom<T>(atom: AtomNode<T>): T {
     assertOpen(this);
+    assertSameScope(this._sc, atom._scope);
     if (this._w.has(atom)) return this._w.get(atom) as T;
     if (atom.flags & F_EXTERNAL) refreshExternal(atom);
     if (this.base === 'effective') {
@@ -535,12 +543,14 @@ class DraftImpl implements Draft, DraftInterceptor {
 
   writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T)): void {
     assertOpen(this);
+    assertSameScope(this._sc, atom._scope);
     const val = typeof next === 'function' ? (next as (prev: T) => T)(this.readAtom(atom)) : next;
     this._w.set(atom, val);
   }
 
   readStore<T>(store: DraftStoreTarget<T>): T {
     assertOpen(this);
+    assertSameScope(this._sc, store._dep._scope);
     if (this._sw !== undefined && this._sw.has(store)) return this._sw.get(store) as T;
     const srv = (this._srv ??= new Map());
     if (!srv.has(store)) {
@@ -551,6 +561,7 @@ class DraftImpl implements Draft, DraftInterceptor {
 
   writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void {
     assertOpen(this);
+    assertSameScope(this._sc, store._dep._scope);
     const val =
       !raw && typeof next === 'function'
         ? (next as (prev: T) => T)(this.readStore(store))
@@ -560,6 +571,7 @@ class DraftImpl implements Draft, DraftInterceptor {
 
   readComputed<T>(comp: ComputedNode<T>): T {
     assertOpen(this);
+    assertSameScope(this._sc, comp._scope);
     if (comp.flags & F_RECURSED_CHECK) throw new Error('Cycle');
     const sc = comp._scope;
     const prevDraft = sc._draft;

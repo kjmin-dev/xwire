@@ -41,7 +41,8 @@ pub mod prelude {
     };
     #[cfg(feature = "sync")]
     pub use crate::core::{
-        SyncAtom, SyncComputed, SyncEvalContext, SyncScope, SyncSignal, SyncSubscription,
+        SyncAtom, SyncAtomOptions, SyncCleanupFn, SyncComputed, SyncComputedOptions,
+        SyncEvalContext, SyncHookGuard, SyncScope, SyncSignal, SyncSubscription, WeakSyncScope,
     };
     #[cfg(feature = "protocol")]
     pub use crate::protocol::{

@@ -2646,7 +2646,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     standalone: await bundleVirtual(`export * from '@tanstack/store';`),
   });
 
-  // @xwire/core minimal & full (v0.1 Rolldown + Oxc minifier caps: ~5-10% headroom)
+  // @xwire/core minimal & full (v0.2 Rolldown + Oxc minifier caps with effect() & scope.dispose(): ~5-8% headroom)
   const xwireMin = await bundleVirtual(
     `export { atom, computed, subscribe, batch } from './packages/core/src/index.ts';`,
   );
@@ -2654,9 +2654,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'xwire_core_minimal',
     label: '@xwire/core { atom, computed, subscribe, batch }',
     standalone: xwireMin,
-    budgetGzipBytes: 3226,
+    budgetGzipBytes: 3950,
     budgetKind: 'standalone',
-    budgetPass: xwireMin.gzippedBytes <= 3226,
+    budgetPass: xwireMin.gzippedBytes <= 3950,
   });
 
   const xwireFull = await bundleVirtual(`export * from './packages/core/src/index.ts';`);
@@ -2664,9 +2664,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'xwire_core_full',
     label: '@xwire/core (export *)',
     standalone: xwireFull,
-    budgetGzipBytes: 3328,
+    budgetGzipBytes: 4050,
     budgetKind: 'standalone',
-    budgetPass: xwireFull.gzippedBytes <= 3328,
+    budgetPass: xwireFull.gzippedBytes <= 4050,
   });
 
   // Every @xwire/core subpath + @xwire/* framework adapter: standalone + incremental delta over core full

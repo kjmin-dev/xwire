@@ -50,11 +50,14 @@ interface ScopeOptions {
 
 interface ReactiveScope {
   readonly mode: ScopeMode;
+  readonly disposed: boolean;
   atom<T>(initial: T, options?: AtomOptions<T>): Atom<T>;
   computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T>): Computed<T>;
   subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>): Unsubscribe;
+  effect(fn: EffectFn): Unsubscribe;
   batch<R>(fn: () => R): R;
   untracked<R>(fn: () => R): R;
+  dispose(): void;
 }
 ```
 
@@ -65,6 +68,7 @@ interface ReactiveScope {
 | `atom` | `atom<T>(initial: T, options?: AtomOptions<T> & { scope?: ReactiveScope }): Atom<T>` | Creates a writable signal. `set(next)` treats functions as updaters `(prev) => next`; use `setValue(val)` to store function values literally. Safe with `undefined`, `NaN`, and `-0`/`+0` (`Object.is` default equality). |
 | `computed` | `computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T> & { scope?: ReactiveScope }): Computed<T>` | Lazy derived signal with diamond glitch-freedom, early cutoff, cycle detection (throws `Error('Cycle')`), and GC-safe forward-only unwatched links. |
 | `subscribe` | `subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>, scope?: ReactiveScope): Unsubscribe` | Subscribes to changes on any `ReadableSignal<T>` (promotes unwatched computeds to bidirectional watched links; unsubscribing cascades `unwatch` upstream). |
+| `effect` | `effect(fn: EffectFn, options?: EffectOptions): Unsubscribe` | Auto-tracking side effect that runs eagerly once and re-runs when any tracked dependency changes. Supports both `onCleanup(cb)` registration and returning a `CleanupFn` (invoked in LIFO order before re-runs and on disposal). Silent no-op in `'ssr'` mode or disposed scopes. |
 | `batch` | `batch<R>(fn: () => R, scope?: ReactiveScope): R` | Coalesces writes into a single glitch-free flush upon outermost batch exit. Exception-safe: throwing subscribers never poison the queue or skip siblings. |
 | `untracked` | `untracked<R>(fn: () => R, scope?: ReactiveScope): R` | Evaluates `fn` without recording dependencies in any enclosing `computed()`. |
 | `onWatched` | `onWatched(sig: ReadableSignal<any>, listener: WatchedHook): Unsubscribe` | Fires when `sig` transitions from 0 → ≥1 subscribers. May return a `CleanupFn` invoked on unwatch. |
@@ -239,14 +243,17 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
   - `scope.computed(|cx| ...)` / `scope.computed_with_prev(|cx, prev| ...)` / `scope.computed_with(|cx, prev| ..., ComputedOptions)` -> `Computed<T>` (scope-bound `Copy`)
   - Zero-`Clone` reads: `scope.with(sig, |v| ...)`, `scope.get_rc(sig)`, plus `scope.get(sig)` (`T: Clone`), `scope.try_get(sig) -> Result<T, CoreError>`
   - Writes & batching: `scope.set(atom, val)`, `scope.update(atom, |v| ...)`, `scope.batch(|| ...)`, `scope.untracked(|| ...)`
-  - Lifecycle & RAII guards (`#[must_use]`): `scope.subscribe(sig, |v| ...) -> Subscription`, `scope.on_watched(sig, ...) -> HookGuard`, `scope.on_unwatched(sig, ...) -> HookGuard`
+  - Lifecycle & RAII guards (`#[must_use]`): `scope.subscribe(sig, |v| ...) -> Subscription`, `scope.effect(|cx| ...) -> Subscription`, `scope.on_watched(sig, ...) -> HookGuard`, `scope.on_unwatched(sig, ...) -> HookGuard`, `scope.dispose(sig) -> bool`
   - Weak back-references: `scope.downgrade() -> WeakScope` (mandatory inside scope-owned closures to prevent `Rc` cycles)
 - Handles identify their owning arena. A foreign or disposed handle returns `CoreError::Disposed` on fallible reads. Scope identity allocation requires pointer-width atomic compare-and-swap.
 - **Thread-safe arena (`SyncScope`, `feature = "sync"`, `Send + Sync`):**
-  - `SyncScope::new()`, `SyncScope::ssr()`, `sync.atom(val) -> SyncAtom<T>`, `sync.computed(|cx| ...) -> SyncComputed<T>`
-  - `sync.get`, `sync.try_get`, `sync.get_arc`, `sync.with`, `sync.set`, `sync.update`, `sync.batch`, `sync.subscribe -> SyncSubscription`
-  - `sync.update(atom, updater)` retries its `FnMut` callback on a version conflict. Use `sync.try_update_once(atom, updater)` for a consuming or side-effecting callback and handle `Ok(false)` when another writer wins.
-  - Every user callback executes strictly outside the internal mutex with optimistic concurrency validation on `pull()` and `update_computed()`.
+  - `SyncScope::new()`, `SyncScope::ssr()`, `SyncScope::with_mode(ScopeMode)`, `sync.downgrade() -> WeakSyncScope`
+  - `sync.atom(val)` / `sync.atom_with(val, SyncAtomOptions)` / `sync.atom_with_eq(val, SyncAtomOptions)` -> `SyncAtom<T>`
+  - `sync.computed(|cx| ...)` / `sync.computed_with_prev(|cx, prev| ...)` / `sync.computed_with(|cx, prev| ..., SyncComputedOptions)` -> `SyncComputed<T>`
+  - `sync.get`, `sync.try_get`, `sync.get_arc`, `sync.try_get_arc`, `sync.with`, `sync.try_with`, `sync.set`, `sync.update`, `sync.mutate`, `sync.try_update_once`, `sync.batch` (per-thread isolated batching), `sync.untracked`
+  - Lifecycle & RAII guards (`#[must_use]`): `sync.subscribe(sig, |v| ...) -> SyncSubscription`, `sync.effect(|cx| ...) -> SyncSubscription`, `sync.on_watched(sig, ...) -> SyncHookGuard`, `sync.on_unwatched(sig, ...) -> SyncHookGuard`, `sync.on_error(|msg, src| ...) -> SyncHookGuard`, `sync.dispose(sig) -> bool`, `sync.live_node_count()`
+  - `sync.update(atom, updater)` and `sync.mutate(atom, f)` retry their `FnMut` callback on a version conflict. Use `sync.try_update_once(atom, updater)` for a consuming or side-effecting callback and handle `Ok(false)` when another writer wins.
+  - Every user callback (computeds, equality checks, updaters, hooks, and subscribers) executes strictly outside the internal mutex with optimistic concurrency validation on `pull()` and `update_computed()`. Per-thread `batch()` never blocks unrelated threads from flushing their own writes.
 - **Errors:** `CoreError::{Cycle, Disposed, TypeMismatch}` (unconditional `core::error::Error`).
 
 ## 11. `crosswire-tx`

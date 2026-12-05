@@ -14,3 +14,4 @@ export const F_HAS_HOOKS: number = 1 << 11;
 export const F_ERROR: number = 1 << 12;
 export const F_EXTERNAL: number = 1 << 13;
 export const F_UNWATCHED: number = 1 << 14;
+export const F_USER_EFFECT: number = 1 << 15;

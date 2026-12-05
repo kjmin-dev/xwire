@@ -126,6 +126,7 @@ async function verifyRuntimeExportsAndSmoke() {
         'computed',
         'createScope',
         'defaultScope',
+        'effect',
         'onUnwatched',
         'onWatched',
         'subscribe',
@@ -228,6 +229,19 @@ async function verifyRuntimeExportsAndSmoke() {
   assert.strictEqual(doubled.get(), 10);
   assert.deepStrictEqual(seen, [10]);
   stopDoubled();
+
+  const tempScope = core.createScope();
+  const tempAtom = tempScope.atom(1);
+  const effectLog = [];
+  tempScope.effect((onCleanup) => {
+    const val = tempAtom.get();
+    effectLog.push(`run:${val}`);
+    onCleanup(() => effectLog.push(`clean:${val}`));
+  });
+  tempAtom.set(2);
+  tempScope.dispose();
+  assert.strictEqual(tempScope.disposed, true);
+  assert.deepStrictEqual(effectLog, ['run:1', 'clean:1', 'run:2', 'clean:2']);
 
   // 2) @xwire/core/ssr
   const ssrScope = core.createScope({ mode: 'ssr' });
