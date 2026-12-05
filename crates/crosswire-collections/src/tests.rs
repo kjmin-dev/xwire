@@ -1,3 +1,6 @@
+#[cfg(feature = "std")]
+extern crate std;
+
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -334,4 +337,77 @@ fn randomized_parity_against_naive_filter_sort_with_block_splits_and_merges() {
         col.view_items(v_top20),
         expected.iter().take(20).copied().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn clear_invalidates_view_slots_without_oob_or_stale_item_leak() {
+    let mut col = Collection::new(|r: &Row| r.id, |a, b| b.score.cmp(&a.score));
+    for i in 1..=5u32 {
+        col.upsert(Row {
+            id: i,
+            score: i32::try_from(i).unwrap() * 10,
+            active: true,
+            tag: format!("r{i}"),
+        });
+    }
+    let view = col.watch_top_k(3);
+    assert_eq!(col.view_items(view).len(), 3);
+
+    col.clear();
+    assert!(col.is_view_dirty(view));
+    assert!(
+        col.view_items(view).is_empty(),
+        "view_items immediately after clear() must return empty without OOB panic"
+    );
+
+    // Reusing slot 0 before sync_view() must not leak an unrelated row through stale slots.
+    col.upsert(Row {
+        id: 99,
+        score: 1,
+        active: true,
+        tag: "fresh".into(),
+    });
+    assert_eq!(col.view_items(view), Vec::<&Row>::new());
+
+    assert!(col.sync_view(view));
+    let ids: Vec<u32> = col.view_items(view).into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![99]);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn mutate_panic_preserves_index_invariants() {
+    let mut col = Collection::new(|r: &Row| r.id, |a, b| b.score.cmp(&a.score));
+    col.upsert_many([
+        Row {
+            id: 1,
+            score: 10,
+            active: true,
+            tag: "a".into(),
+        },
+        Row {
+            id: 2,
+            score: 20,
+            active: true,
+            tag: "b".into(),
+        },
+        Row {
+            id: 3,
+            score: 30,
+            active: true,
+            tag: "c".into(),
+        },
+    ]);
+
+    let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        col.mutate(&2, |r| {
+            r.score = 100;
+            panic!("mutate panic");
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(col.len(), 3);
+    assert_eq!(col.indexed_len(), 3);
+    let ids: Vec<u32> = col.top_k_refs(3).into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![2, 3, 1]);
 }

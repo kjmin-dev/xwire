@@ -329,3 +329,26 @@ fn conformance_unsigned_hydration_is_lossless() {
     }
     assert_eq!(dehydrate_json(&scope), json);
 }
+
+#[test]
+fn conformance_signed_hydration_is_lossless() {
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    let fixtures = root.as_object().unwrap()["wireFixtures"]
+        .as_object()
+        .unwrap();
+    let json = fixtures["signedJson"].as_str().unwrap();
+    let scope = Scope::new();
+    hydrate_json(&scope, json).unwrap();
+    for (key, expected) in [
+        ("aboveSafe", 1i64 << 53),
+        ("belowSafe", -(1i64 << 53)),
+        ("max", i64::MAX),
+        ("maxSafe", (1i64 << 53) - 1),
+        ("min", i64::MIN),
+        ("minSafe", -((1i64 << 53) - 1)),
+    ] {
+        let atom = hydratable(&scope, key, 0i64);
+        assert_eq!(scope.get(atom), expected);
+    }
+    assert_eq!(dehydrate_json(&scope), json);
+}

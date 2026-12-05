@@ -209,7 +209,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   get(key: K): Atom<V> {
-    if (this._la !== undefined && this._lk === key) return this._la;
+    if (this._la !== undefined && Object.is(this._lk, key)) return this._la;
     let atom = this._m.get(key);
     if (atom === undefined) {
       atom = createMapEntry(this, key);
@@ -220,7 +220,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   peek(key: K): Atom<V> | undefined {
-    if (this._la !== undefined && this._lk === key) return this._la;
+    if (this._la !== undefined && Object.is(this._lk, key)) return this._la;
     const atom = this._m.get(key);
     if (atom !== undefined) {
       this._lk = key;
@@ -230,7 +230,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   has(key: K): boolean {
-    return (this._la !== undefined && this._lk === key) || this._m.has(key);
+    return (this._la !== undefined && Object.is(this._lk, key)) || this._m.has(key);
   }
 
   set(key: K, next: V | ((prev: V) => V)): void {
@@ -240,7 +240,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   delete(key: K): boolean {
     clearTimer(this, key);
     this._in?.delete(key);
-    if (this._lk === key) {
+    if (Object.is(this._lk, key)) {
       this._lk = UNSET;
       this._la = undefined;
     }
@@ -318,7 +318,7 @@ function setRec(cur: any, path: readonly (string | number)[], idx: number, val: 
       return cur.with(key, nextChild);
     }
     const copy = cur.slice();
-    (copy as any)[key] = nextChild;
+    defineProp(copy, key, nextChild);
     return copy;
   }
 

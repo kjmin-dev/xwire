@@ -1,3 +1,5 @@
+'use client';
+
 import {
   createContext,
   createElement,
@@ -5,6 +7,7 @@ import {
   useContext,
   useDeferredValue,
   useInsertionEffect,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactElement,
@@ -79,12 +82,19 @@ export function useSelector<T, S>(
   const activeScope = useStoreScope(scope);
   const eq = equals ?? Object.is;
   const [stabilizer] = useState(() => new SelectorStabilizer<T, S>(eq));
+  const notifyRef = useRef<(() => void) | undefined>(undefined);
 
   const sub = useCallback(
-    (onStoreChange: () => void) =>
-      activeScope.subscribe(source, (nextVal) => {
+    (onStoreChange: () => void) => {
+      notifyRef.current = onStoreChange;
+      const unsub = activeScope.subscribe(source, (nextVal) => {
         if (stabilizer.shouldNotify(nextVal)) onStoreChange();
-      }),
+      });
+      return () => {
+        if (notifyRef.current === onStoreChange) notifyRef.current = undefined;
+        unsub();
+      };
+    },
     [activeScope, source, stabilizer],
   );
 
@@ -97,7 +107,11 @@ export function useSelector<T, S>(
 
   useInsertionEffect(() => {
     stabilizer.syncCommitted(selector, selected, eq);
-  }, [stabilizer, selector, selected, eq]);
+    const live = source.get();
+    if (!Object.is(stabilizer._si, live) && stabilizer.shouldNotify(live)) {
+      notifyRef.current?.();
+    }
+  }, [stabilizer, source, selector, selected, eq]);
 
   return selected;
 }

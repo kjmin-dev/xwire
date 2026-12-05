@@ -383,3 +383,174 @@ fn external_source_reverts_to_polling_after_failed_startup() {
     assert_eq!(scope.get(external), 2);
     assert_eq!(scope.live_node_count(), 1);
 }
+
+#[test]
+fn wire_value_json_depth_limit_non_finite_and_float_roundtrip() {
+    // Nesting beyond MAX_JSON_DEPTH (128) returns Err instead of overflowing stack.
+    let too_deep = alloc::format!("{}{}", "[".repeat(129), "]".repeat(129));
+    assert!(WireValue::from_json(&too_deep).is_err());
+
+    // Exactly 128 levels parses and round-trips iteratively.
+    let ok_deep = alloc::format!("{}{}", "[".repeat(128), "]".repeat(128));
+    let parsed = WireValue::from_json(&ok_deep).expect("depth 128 should parse");
+    assert_eq!(parsed.to_json(), ok_deep);
+
+    // Iterative serializer handles arbitrarily deep programmatic trees (200 levels).
+    let mut tree = WireValue::Null;
+    for _ in 0..200 {
+        tree = WireValue::Array(vec![tree]);
+    }
+    let serialized = tree.to_json();
+    assert_eq!(serialized.len(), 404); // 200 '[' + "null" + 200 ']'
+
+    // Non-finite numbers are rejected.
+    assert!(WireValue::from_json("1e400").is_err());
+    assert!(WireValue::from_json("-1e400").is_err());
+
+    // Float round-trip preserves Float variant and normalizes -0.0.
+    assert_eq!(WireValue::Float(1.0).to_json(), "1.0");
+    assert_eq!(
+        WireValue::from_json(&WireValue::Float(1.0).to_json()),
+        Ok(WireValue::Float(1.0))
+    );
+    assert_eq!(WireValue::Float(-0.0).to_json(), "0.0");
+}
+
+#[test]
+fn signed_and_unsigned_64bit_wire_codec_boundaries() {
+    use crate::{WireCodec, WireError};
+
+    let safe_max = (1i64 << 53) - 1;
+    assert_eq!(safe_max.to_wire(), WireValue::Int(safe_max));
+    assert_eq!(i64::from_wire(&safe_max.to_wire()), Ok(safe_max));
+
+    let safe_min = -safe_max;
+    assert_eq!(safe_min.to_wire(), WireValue::Int(safe_min));
+    assert_eq!(i64::from_wire(&safe_min.to_wire()), Ok(safe_min));
+
+    for boundary in [safe_max + 1, safe_min - 1, i64::MAX, i64::MIN] {
+        let encoded = boundary.to_wire();
+        assert!(
+            matches!(encoded, WireValue::String(_)),
+            "unsafe JS i64 {boundary} must encode as string"
+        );
+        assert_eq!(i64::from_wire(&encoded), Ok(boundary));
+    }
+
+    assert!(matches!(
+        u64::from_wire(&WireValue::String(String::new())),
+        Err(WireError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_decode_errors() {
+    let scope = Scope::new();
+    let adapter = MockSyncAdapter::new();
+    let a = hydratable(&scope, "a", 1i64);
+    let b = hydratable(&scope, "b", 0i64);
+
+    let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+    let errors_c = Rc::clone(&errors);
+    let _insp = attach_inspector(
+        &scope,
+        InspectorHook {
+            on_error: Some(Rc::new(move |msg, _| {
+                errors_c.borrow_mut().push(String::from(msg));
+            })),
+            ..InspectorHook::default()
+        },
+    );
+
+    let sc_sub = scope.clone();
+    let _sub = scope.subscribe(a, move |v| {
+        if *v == 10 {
+            sc_sub.set(b, 20);
+        }
+    });
+
+    let _bridge = create_sync_bridge(&scope, adapter.clone(), SyncBridgeOptions::new());
+
+    // 1. hydrate_json must NOT push local patches through SyncBridge.
+    hydrate_json(&scope, r#"{"a":5}"#).unwrap();
+    assert_eq!(scope.get(a), 5);
+    assert!(adapter.pushed.borrow().is_empty());
+
+    // 2. Remote patch triggers subscriber write -> subscriber write MUST be pushed!
+    adapter.emit_remote(&[StatePatch {
+        key: "a".into(),
+        value: WireValue::Int(10),
+        origin: PatchOrigin::Remote,
+        tx_id: "srv_10".into(),
+    }]);
+    assert_eq!(scope.get(a), 10);
+    assert_eq!(scope.get(b), 20);
+    assert_eq!(adapter.pushed.borrow().len(), 1);
+    let echoed_batch = adapter.pushed.borrow()[0].clone();
+    assert_eq!(echoed_batch.len(), 1);
+    assert_eq!(echoed_batch[0].key, "b");
+    assert_eq!(echoed_batch[0].value, WireValue::Int(20));
+
+    // 3. Loopback echo of our own tx_id is deduplicated; foreign Local peer relay still applies!
+    scope.set(b, 25);
+    assert_eq!(adapter.pushed.borrow().len(), 2);
+    adapter.emit_remote(&echoed_batch);
+    assert_eq!(scope.get(b), 25, "loopback echo must be ignored");
+
+    adapter.emit_remote(&[StatePatch {
+        key: "b".into(),
+        value: WireValue::Int(30),
+        origin: PatchOrigin::Local,
+        tx_id: "peer_tx_99".into(),
+    }]);
+    assert_eq!(
+        scope.get(b),
+        30,
+        "peer patch with unseen tx_id must still be applied"
+    );
+
+    // 4. Decode failures in both SyncBridge remote patch and hydrate_json report via on_error.
+    adapter.emit_remote(&[StatePatch {
+        key: "a".into(),
+        value: WireValue::String("not-an-int".into()),
+        origin: PatchOrigin::Remote,
+        tx_id: "srv_bad".into(),
+    }]);
+    assert_eq!(scope.get(a), 10);
+
+    hydrate_json(&scope, r#"{"a":"still-bad"}"#).unwrap();
+    assert_eq!(scope.get(a), 10);
+    assert_eq!(errors.borrow().len(), 2);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn inspector_on_flush_preserves_effect_count_across_panicking_subscriber() {
+    let scope = Scope::new();
+    let a = scope.atom(1i64);
+    let counts = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let counts_c = Rc::clone(&counts);
+    let _insp = attach_inspector(
+        &scope,
+        InspectorHook {
+            on_flush: Some(Rc::new(move |ev| {
+                counts_c.borrow_mut().push(ev.effect_count);
+            })),
+            ..InspectorHook::default()
+        },
+    );
+
+    let seen = Rc::new(RefCell::new(Vec::<i64>::new()));
+    let seen_c = Rc::clone(&seen);
+    let _s1 = scope.subscribe(a, |v| {
+        assert!(*v != 2, "first subscriber boom");
+    });
+    let _s2 = scope.subscribe(a, move |v| seen_c.borrow_mut().push(*v));
+
+    let err = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        scope.set(a, 2);
+    }));
+    assert!(err.is_err());
+    assert_eq!(*seen.borrow(), vec![2]);
+    assert_eq!(*counts.borrow(), vec![2]);
+}

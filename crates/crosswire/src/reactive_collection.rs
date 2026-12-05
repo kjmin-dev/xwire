@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -7,7 +8,7 @@ use core::cmp::Ordering;
 use crosswire_collections::{AcceptAll, Collection, ItemFilter, TopKViewId};
 use crosswire_core::internal::{
     alloc_token, batch_depth, create_external_signal, emit_external, is_node_alive,
-    propagate_external, schedule_flush_hook, update_external_silent,
+    propagate_external, remove_flush_hook, schedule_flush_hook, update_external_silent,
 };
 use crosswire_core::{CleanupFn, Computed, NodeId, Scope};
 
@@ -15,7 +16,7 @@ struct WatchedTopK {
     view_id: TopKViewId,
     signal_id: NodeId,
     watched: Rc<Cell<bool>>,
-    dirty_notified: Cell<bool>,
+    dirty_notified: Rc<Cell<bool>>,
 }
 
 /// Reactive bridge wrapping [`crosswire_collections::Collection`] with [`crosswire_core::Scope`].
@@ -34,6 +35,7 @@ where
     scope: Scope,
     inner: Rc<RefCell<Collection<T, K, IdFn, Cmp, Flt>>>,
     views: Rc<RefCell<Vec<WatchedTopK>>>,
+    cached_top_k: RefCell<BTreeMap<usize, Computed<Vec<T>>>>,
     flush_token: u64,
     flush_scheduled: Rc<Cell<bool>>,
 }
@@ -104,6 +106,7 @@ where
                 get_id, compare, filter,
             ))),
             views: Rc::new(RefCell::new(Vec::new())),
+            cached_top_k: RefCell::new(BTreeMap::new()),
             flush_token,
             flush_scheduled: Rc::new(Cell::new(false)),
         }
@@ -145,13 +148,22 @@ where
         self.inner.borrow().top_k(k)
     }
 
-    /// Creates a first-class reactive [`Computed<Vec<T>>`] tracking the exact top `k` items.
+    /// Creates (or returns a cached live) first-class reactive [`Computed<Vec<T>>`] tracking the
+    /// exact top `k` items.
     ///
     /// Mutations strictly outside the K-th boundary skip materialization and propagation in `O(1)`.
     pub fn top_k_signal(&self, k: usize) -> Computed<Vec<T>> {
+        self.prune_disposed_views();
+        if let Some(&sig) = self.cached_top_k.borrow().get(&k)
+            && is_node_alive(&self.scope, sig.id())
+        {
+            return sig;
+        }
         let view_id = self.inner.borrow_mut().watch_top_k(k);
         let initial = self.inner.borrow().view_cloned(view_id);
-        self.build_top_k_signal(view_id, initial)
+        let sig = self.build_top_k_signal(view_id, initial);
+        self.cached_top_k.borrow_mut().insert(k, sig);
+        sig
     }
 
     /// Creates a first-class reactive [`Computed<Vec<T>>`] with an additional per-view predicate.
@@ -159,6 +171,7 @@ where
     where
         P: Fn(&T) -> bool + 'static,
     {
+        self.prune_disposed_views();
         let view_id = self.inner.borrow_mut().watch_top_k_filtered(k, predicate);
         let initial = self.inner.borrow().view_cloned(view_id);
         self.build_top_k_signal(view_id, initial)
@@ -168,6 +181,9 @@ where
     /// owning [`Scope`].
     pub fn dispose_top_k_signal(&self, sig: Computed<Vec<T>>) -> bool {
         let target = sig.id();
+        self.cached_top_k
+            .borrow_mut()
+            .retain(|_, cached| cached.id() != target);
         let removed_view = {
             let mut views = self.views.borrow_mut();
             views
@@ -182,19 +198,42 @@ where
         removed_view.is_some() || disposed
     }
 
+    fn prune_disposed_views(&self) {
+        let dead: Vec<TopKViewId> = {
+            let mut views = self.views.borrow_mut();
+            views
+                .extract_if(.., |v| !is_node_alive(&self.scope, v.signal_id))
+                .map(|v| v.view_id)
+                .collect()
+        };
+        if !dead.is_empty() {
+            let mut col = self.inner.borrow_mut();
+            for vid in dead {
+                col.unwatch_top_k(vid);
+            }
+            self.cached_top_k
+                .borrow_mut()
+                .retain(|_, sig| is_node_alive(&self.scope, sig.id()));
+        }
+    }
+
     fn build_top_k_signal(&self, view_id: TopKViewId, initial: Vec<T>) -> Computed<Vec<T>> {
         let watched = Rc::new(Cell::new(false));
+        let dirty_notified = Rc::new(Cell::new(false));
         let signal_id_cell: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
 
         let poll_inner = Rc::clone(&self.inner);
         let poll_id = Rc::clone(&signal_id_cell);
+        let poll_dirty = Rc::clone(&dirty_notified);
         let poll = Rc::new(move |sc: &Scope| {
             let Some(sid) = poll_id.get() else {
                 return;
             };
             let maybe_next = {
                 let mut col = poll_inner.borrow_mut();
-                if col.sync_view(view_id) {
+                let changed = col.sync_view(view_id);
+                poll_dirty.set(false);
+                if changed {
                     Some(col.view_cloned(view_id))
                 } else {
                     None
@@ -207,6 +246,7 @@ where
 
         let watch_inner = Rc::clone(&self.inner);
         let watch_flag = Rc::clone(&watched);
+        let watch_dirty = Rc::clone(&dirty_notified);
         let watch_id = Rc::clone(&signal_id_cell);
         let weak_sc = self.scope.downgrade();
         let on_watched = Rc::new(move || -> Option<CleanupFn> {
@@ -214,7 +254,9 @@ where
             if let (Some(sid), Some(sc_watch)) = (watch_id.get(), weak_sc.upgrade()) {
                 let maybe_next = {
                     let mut col = watch_inner.borrow_mut();
-                    if col.sync_view(view_id) {
+                    let changed = col.sync_view(view_id);
+                    watch_dirty.set(false);
+                    if changed {
                         Some(col.view_cloned(view_id))
                     } else {
                         None
@@ -225,8 +267,10 @@ where
                 }
             }
             let unw = Rc::clone(&watch_flag);
+            let unw_dirty = Rc::clone(&watch_dirty);
             Some(Box::new(move || {
                 unw.set(false);
+                unw_dirty.set(false);
             }))
         });
 
@@ -239,7 +283,7 @@ where
             view_id,
             signal_id: sig.id(),
             watched,
-            dirty_notified: Cell::new(false),
+            dirty_notified,
         });
 
         sig
@@ -314,20 +358,7 @@ where
     }
 
     fn notify_views(&self) {
-        let stale_views: Vec<TopKViewId> = {
-            let mut views = self.views.borrow_mut();
-            views
-                .extract_if(.., |v| !is_node_alive(&self.scope, v.signal_id))
-                .map(|v| v.view_id)
-                .collect()
-        };
-        if !stale_views.is_empty() {
-            let mut col = self.inner.borrow_mut();
-            for vid in stale_views {
-                col.unwatch_top_k(vid);
-            }
-        }
-
+        self.prune_disposed_views();
         let dirty_watched: Vec<(TopKViewId, NodeId)> = {
             let col = self.inner.borrow();
             let views = self.views.borrow();
@@ -372,17 +403,23 @@ where
 
         // Inside an active batch: mark downstream pending once and coalesce materialization to
         // a single flush hook at batch end!
-        {
+        let to_propagate: Vec<NodeId> = {
+            let col = self.inner.borrow();
             let views = self.views.borrow();
-            for v in views.iter() {
-                if v.watched.get()
-                    && !v.dirty_notified.get()
-                    && self.inner.borrow().is_view_dirty(v.view_id)
-                {
-                    v.dirty_notified.set(true);
-                    propagate_external(&self.scope, v.signal_id);
-                }
-            }
+            views
+                .iter()
+                .filter_map(|v| {
+                    if v.watched.get() && !v.dirty_notified.get() && col.is_view_dirty(v.view_id) {
+                        v.dirty_notified.set(true);
+                        Some(v.signal_id)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for sid in to_propagate {
+            propagate_external(&self.scope, sid);
         }
 
         if !self.flush_scheduled.get() {
@@ -420,5 +457,18 @@ where
                 }),
             );
         }
+    }
+}
+
+impl<T, K, IdFn, Cmp, Flt> Drop for ReactiveCollection<T, K, IdFn, Cmp, Flt>
+where
+    T: Clone + PartialEq + 'static,
+    K: Ord + Clone + 'static,
+    IdFn: Fn(&T) -> K + 'static,
+    Cmp: Fn(&T, &T) -> Ordering + 'static,
+    Flt: ItemFilter<T> + 'static,
+{
+    fn drop(&mut self) {
+        remove_flush_hook(&self.scope, self.flush_token);
     }
 }

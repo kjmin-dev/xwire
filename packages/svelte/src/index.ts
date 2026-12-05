@@ -47,7 +47,7 @@ export function useStoreScope(override?: ReactiveScope): ReactiveScope {
 function tracker<T, Sig extends ReadableSignal<T>>(
   source: MaybeGetter<Sig>,
   scope: ReactiveScope,
-  shouldNotify?: (next: T) => boolean,
+  createFilter?: (signal: Sig) => (next: T) => boolean,
 ): () => Sig {
   let active: Sig | undefined;
   let subscribe: (() => void) | undefined;
@@ -55,16 +55,17 @@ function tracker<T, Sig extends ReadableSignal<T>>(
     const signal = typeof source === 'function' ? source() : source;
     if (subscribe === undefined || signal !== active) {
       active = signal;
-      subscribe = createSubscriber((update) =>
-        scope.subscribe(
+      subscribe = createSubscriber((update) => {
+        const shouldNotify = createFilter?.(signal);
+        return scope.subscribe(
           signal,
           shouldNotify === undefined
             ? update
             : (next) => {
                 if (shouldNotify(next)) update();
               },
-        ),
-      );
+        );
+      });
     }
     subscribe();
     return signal;
@@ -118,14 +119,27 @@ export function useSelector<T, S>(
   const eq = equals ?? Object.is;
   let has = false;
   let last: S;
-  const read = tracker<T, ReadableSignal<T>>(source, useStoreScope(scope), (next) => {
-    if (!has) return true;
+  const read = tracker<T, ReadableSignal<T>>(source, useStoreScope(scope), (signal) => {
+    let hasActive = false;
+    let activeVal: S;
     try {
-      return !eq(last, selector(next));
+      activeVal = selector(signal.get());
+      hasActive = true;
     } catch {
-      // Let the next read surface the selector error to its consumer.
-      return true;
+      // Initial selector error will be surfaced on read.
     }
+    return (next) => {
+      try {
+        const nextSel = selector(next);
+        if (hasActive && eq(activeVal, nextSel)) return false;
+        activeVal = nextSel;
+        hasActive = true;
+        return true;
+      } catch {
+        hasActive = false;
+        return true;
+      }
+    };
   });
   return {
     get current(): S {
@@ -144,7 +158,12 @@ export function toReadable<T>(signal: ReadableSignal<T>, scope?: ReactiveScope):
   return {
     subscribe(run) {
       const stop = activeScope.subscribe(signal, run);
-      run(signal.get());
+      try {
+        run(signal.get());
+      } catch (err) {
+        stop();
+        throw err;
+      }
       return stop;
     },
   };

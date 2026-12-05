@@ -1,6 +1,6 @@
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -10,12 +10,15 @@ use core::mem::DropGuard;
 
 use crosswire_core::internal::{
     ScopeInstrumentation, alloc_token, delete_hydrated_key, find_atom_key, find_keyed_atom,
-    register_instrumentation, remove_flush_hook, schedule_flush_hook, write_atom_base_raw,
+    is_hydrating, register_instrumentation, remove_flush_hook, report_error, schedule_flush_hook,
+    write_atom_base_raw,
 };
-use crosswire_core::{Atom, CleanupFn, HookGuard, NodeId, Scope};
+use crosswire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
 use crate::ssr::WireRegistry;
 use crate::wire::{JsonError, WireCodec, WireError, WireValue};
+
+const MAX_SENT_TX_IDS: usize = 64;
 
 /// Origin of a [`StatePatch`], wire-compatible with `@xwire/core/protocol`'s `'local' | 'remote'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +291,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
     };
 
     let pending: Rc<RefCell<BTreeMap<String, WireValue>>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let sent_tx_ids: Rc<RefCell<VecDeque<String>>> = Rc::new(RefCell::new(VecDeque::new()));
     let applying_remote = Rc::new(Cell::new(false));
     let disposed = Rc::new(Cell::new(false));
     let flush_token = alloc_token(scope);
@@ -295,6 +299,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
     let flush_fn: Rc<dyn Fn()> = {
         let disposed = Rc::clone(&disposed);
         let pending = Rc::clone(&pending);
+        let sent_tx_ids = Rc::clone(&sent_tx_ids);
         let adapter = Rc::clone(&adapter);
         let mk_tx_id = Rc::clone(&mk_tx_id);
         Rc::new(move || {
@@ -303,6 +308,13 @@ pub fn create_sync_bridge<A: SyncAdapter>(
             }
             let entries = core::mem::take(&mut *pending.borrow_mut());
             let tx_id = mk_tx_id();
+            {
+                let mut recent = sent_tx_ids.borrow_mut();
+                if recent.len() >= MAX_SENT_TX_IDS {
+                    recent.pop_front();
+                }
+                recent.push_back(tx_id.clone());
+            }
             let patches: Vec<StatePatch> = entries
                 .into_iter()
                 .map(|(key, value)| StatePatch {
@@ -336,6 +348,9 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     let Some(sc) = weak_sc.upgrade() else {
                         return;
                     };
+                    if is_hydrating(&sc) {
+                        return;
+                    }
                     let Some(key) = explicit_by_id
                         .get(&id)
                         .cloned()
@@ -365,6 +380,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         let applying_remote = Rc::clone(&applying_remote);
         let explicit_by_key = Rc::clone(&explicit_by_key);
         let filter = filter.clone();
+        let sent_tx_ids = Rc::clone(&sent_tx_ids);
         let reg = Rc::clone(&reg);
 
         adapter.subscribe(Box::new(move |patches: &[StatePatch]| {
@@ -374,11 +390,15 @@ pub fn create_sync_bridge<A: SyncAdapter>(
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
-            let prev_applying = applying_remote.replace(true);
-            let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
 
             sc.batch(|| {
+                let prev_applying = applying_remote.replace(true);
+                let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
+
                 for patch in patches {
+                    if sent_tx_ids.borrow().iter().any(|id| id == &patch.tx_id) {
+                        continue;
+                    }
                     if let Some(f) = &filter
                         && !f(&patch.key)
                     {
@@ -391,8 +411,19 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     if let Some(id) = target {
                         reg.remove_pending(&patch.key);
                         delete_hydrated_key(&sc, &patch.key);
-                        if let Ok(Some(typed_val)) = reg.decode(id, &patch.value) {
-                            write_atom_base_raw(&sc, id, typed_val);
+                        match reg.decode(id, &patch.value) {
+                            Ok(Some(typed_val)) => write_atom_base_raw(&sc, id, typed_val),
+                            Ok(None) => {}
+                            Err(err) => {
+                                report_error(
+                                    &sc,
+                                    &format!(
+                                        "crosswire-protocol: remote patch decode error for key '{}': {err}",
+                                        patch.key
+                                    ),
+                                    ErrorSource::Effect,
+                                );
+                            }
                         }
                     } else {
                         reg.put_pending(patch.key.clone(), patch.value.clone());

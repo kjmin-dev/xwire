@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::mem::DropGuard;
 
 const BLOCK_TARGET: usize = 128;
 const BLOCK_MAX: usize = 256;
@@ -431,50 +432,62 @@ where
 
         self.next_rev += 1;
         let rev = self.next_rev;
+        // Re-index the entry if `mutator` or `get_id` panics so `by_id` and `blocks` stay in sync.
+        let mut guard = DropGuard::new(self, |col| {
+            if let Some(entry) = col.entries.get(slot as usize).and_then(Option::as_ref)
+                && col.filter.matches(&entry.value)
+            {
+                col.index_insert(slot);
+            }
+            col.version += 1;
+            col.mark_all_views_dirty();
+        });
         let next_id = {
-            let entry = self.entries[slot as usize]
+            let col: &mut Self = &mut guard;
+            let entry = col.entries[slot as usize]
                 .as_mut()
                 .expect("live slot missing");
             mutator(&mut entry.value);
             entry.rev = rev;
-            (self.get_id)(&entry.value)
+            (col.get_id)(&entry.value)
         };
+        let this = DropGuard::dismiss(guard);
 
-        let new_in = self.filter.matches(&self.entry(slot).value);
+        let new_in = this.filter.matches(&this.entry(slot).value);
         if &next_id == id {
             if new_in {
-                self.index_insert(slot);
+                this.index_insert(slot);
             }
-            self.version += 1;
+            this.version += 1;
             if new_in {
-                self.mark_views_after(slot, true);
+                this.mark_views_after(slot, true);
             }
             return true;
         }
 
         // Key migrated during in-place mutation
-        self.by_id.remove(id);
-        let displaced_in = if let Some(disp_slot) = self.by_id.insert(next_id.clone(), slot) {
-            let disp_in = self.filter.matches(&self.entry(disp_slot).value);
+        this.by_id.remove(id);
+        let displaced_in = if let Some(disp_slot) = this.by_id.insert(next_id.clone(), slot) {
+            let disp_in = this.filter.matches(&this.entry(disp_slot).value);
             if disp_in {
-                self.index_remove(disp_slot);
+                this.index_remove(disp_slot);
             }
-            self.free_slot(disp_slot);
+            this.free_slot(disp_slot);
             disp_in
         } else {
             false
         };
-        if let Some(entry) = self.entries[slot as usize].as_mut() {
+        if let Some(entry) = this.entries[slot as usize].as_mut() {
             entry.key = next_id;
         }
         if new_in {
-            self.index_insert(slot);
+            this.index_insert(slot);
         }
-        self.version += 1;
+        this.version += 1;
         if displaced_in {
-            self.mark_all_views_dirty();
+            this.mark_all_views_dirty();
         } else if new_in {
-            self.mark_views_after(slot, true);
+            this.mark_views_after(slot, true);
         }
         true
     }
@@ -506,6 +519,12 @@ where
         self.blocks.clear();
         self.indexed_len = 0;
         self.version += 1;
+        for view in self.views.iter_mut().flatten() {
+            if !view.slots.is_empty() {
+                view.slots.clear();
+                view.dirty = true;
+            }
+        }
         if had_indexed {
             self.mark_all_views_dirty();
         }
@@ -682,7 +701,13 @@ where
         };
         view.slots
             .iter()
-            .filter_map(|&(slot, _rev)| self.entries[slot as usize].as_ref().map(|e| &e.value))
+            .filter_map(|&(slot, rev)| {
+                self.entries
+                    .get(slot as usize)
+                    .and_then(Option::as_ref)
+                    .filter(|e| e.rev == rev)
+                    .map(|e| &e.value)
+            })
             .collect()
     }
 

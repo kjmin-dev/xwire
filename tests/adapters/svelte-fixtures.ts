@@ -56,12 +56,13 @@ const COMPONENTS = {
   SelectorView: `
 <script>
   import { useSelector } from '$ADAPTER';
-  let { profile, prefix, onslice = () => {} } = $props();
+  let { profile, prefix, onslice = () => {}, expose = () => {} } = $props();
   const slice = useSelector(
     profile,
     (s) => ({ name: prefix.value + s.user.name }),
     (a, b) => a.name === b.name,
   );
+  expose(slice);
   $effect(() => {
     onslice(slice.current);
   });

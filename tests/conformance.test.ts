@@ -68,6 +68,7 @@ interface ConformanceSpec {
   collectionTopKCases: CollectionCase[];
   wireFixtures: {
     unsignedJson: string;
+    signedJson: string;
     hydratedJson: string;
     statePatchesJson: string;
     nestedEscapedJson: string;
@@ -232,6 +233,22 @@ export function test20CrossLanguageConformanceSpec(): void {
   assert.strictEqual(safe.get(), Number.MAX_SAFE_INTEGER);
   assert.strictEqual(BigInt(upper.get()), 2n ** 63n);
   assert.strictEqual(JSON.stringify(dehydrate(unsignedScope)), spec.wireFixtures.unsignedJson);
+
+  const signedScope = createScope();
+  hydrate(signedScope, JSON.parse(spec.wireFixtures.signedJson) as Record<string, unknown>);
+  const aboveSafe = hydratable('aboveSafe', '', { scope: signedScope });
+  const belowSafe = hydratable('belowSafe', '', { scope: signedScope });
+  const sMax = hydratable('max', '', { scope: signedScope });
+  const maxSafe = hydratable('maxSafe', 0, { scope: signedScope });
+  const sMin = hydratable('min', '', { scope: signedScope });
+  const minSafe = hydratable('minSafe', 0, { scope: signedScope });
+  assert.strictEqual(BigInt(aboveSafe.get()), 2n ** 53n);
+  assert.strictEqual(BigInt(belowSafe.get()), -(2n ** 53n));
+  assert.strictEqual(BigInt(sMax.get()), (1n << 63n) - 1n);
+  assert.strictEqual(maxSafe.get(), Number.MAX_SAFE_INTEGER);
+  assert.strictEqual(BigInt(sMin.get()), -(1n << 63n));
+  assert.strictEqual(minSafe.get(), Number.MIN_SAFE_INTEGER);
+  assert.strictEqual(JSON.stringify(dehydrate(signedScope)), spec.wireFixtures.signedJson);
 
   const patches = JSON.parse(spec.wireFixtures.statePatchesJson) as StatePatch[];
   assert.strictEqual(patches.length, 2);

@@ -5,6 +5,7 @@ export class SelectorStabilizer<T, S> {
   declare _hs: boolean;
   declare _si: T;
   declare _ss: ((value: T) => S) | undefined;
+  declare _seq: EqualityFn<S>;
   declare _so: S;
   declare _hc: boolean;
   declare _cs: ((value: T) => S) | undefined;
@@ -15,6 +16,7 @@ export class SelectorStabilizer<T, S> {
     this._hs = false;
     this._si = undefined as T;
     this._ss = undefined;
+    this._seq = equals;
     this._so = undefined as S;
     this._hc = false;
     this._cs = undefined;
@@ -22,7 +24,7 @@ export class SelectorStabilizer<T, S> {
   }
 
   getSnapshot(input: T, selector: (value: T) => S, equals: EqualityFn<S> = this._eq): S {
-    if (this._hs && this._ss === selector && Object.is(this._si, input)) {
+    if (this._hs && this._ss === selector && this._seq === equals && Object.is(this._si, input)) {
       return this._so;
     }
     const next = selector(input);
@@ -37,6 +39,7 @@ export class SelectorStabilizer<T, S> {
     this._hs = true;
     this._si = input;
     this._ss = selector;
+    this._seq = equals;
     this._so = stable;
     return stable;
   }
