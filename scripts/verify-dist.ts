@@ -167,6 +167,93 @@ function verifyDistFilesAndSourceMaps(): void {
   }
 }
 
+function extractExportedNames(dtsContent: string): string[] {
+  const names = new Set<string>();
+  // Match named export lists: `export [type] { a, b as c }`
+  for (const m of dtsContent.matchAll(/\bexport\s+(?:type\s+)?\{([^}]+)\}/g)) {
+    for (const part of m[1]!.split(',')) {
+      const cleaned = part.replace(/^\s*type\s+/, '').trim();
+      if (!cleaned) continue;
+      const asMatch = /\bas\s+([A-Za-z_$][\w$]*)$/.exec(cleaned);
+      const name = asMatch ? asMatch[1]! : cleaned;
+      if (/^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+    }
+  }
+  // Match direct exported declarations: `export declare (const|let|var|function|class|type|interface|enum) Name`
+  for (const m of dtsContent.matchAll(
+    /\bexport\s+(?:declare\s+)?(?:const|let|var|function|class|type|interface|enum)\s+([A-Za-z_$][\w$]*)/g,
+  )) {
+    if (m[1] !== undefined) names.add(m[1]);
+  }
+  return [...names].toSorted();
+}
+
+function verifyDtsCompilerParity(pkg: PackageManifest): void {
+  const tscBin = path.join(ROOT_DIR, 'node_modules', '.bin', 'tsc');
+  assert.ok(fs.existsSync(tscBin), `tsc binary not found at ${tscBin}`);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-tsc-dts-parity-'));
+  try {
+    try {
+      execFileSync(
+        tscBin,
+        [
+          '-p',
+          path.join(ROOT_DIR, 'tsconfig.build.json'),
+          '--emitDeclarationOnly',
+          '--outDir',
+          tmpDir,
+        ],
+        {
+          cwd: ROOT_DIR,
+          stdio: 'pipe',
+          encoding: 'utf8',
+        },
+      );
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      throw new Error(
+        `tsc --emitDeclarationOnly failed on tsconfig.build.json:\n${e.stdout ?? ''}${e.stderr ?? ''}${e.message ?? ''}`,
+        { cause: err },
+      );
+    }
+
+    const distFiles: string[] = [];
+    walkFiles(DIST_DIR, distFiles);
+    const tsrsDtsRel = distFiles
+      .filter((f) => f.endsWith('.d.ts'))
+      .map((f) => path.relative(DIST_DIR, f))
+      .toSorted();
+
+    const tscFiles: string[] = [];
+    walkFiles(tmpDir, tscFiles);
+    const tscDtsRel = tscFiles
+      .filter((f) => f.endsWith('.d.ts'))
+      .map((f) => path.relative(tmpDir, f))
+      .toSorted();
+
+    assert.deepStrictEqual(
+      tsrsDtsRel,
+      tscDtsRel,
+      'Emitted .d.ts file set differs between tsrs (dist/) and stock tsc',
+    );
+
+    for (const [subpath, target] of Object.entries(pkg.exports)) {
+      if (typeof target === 'string' || !target.types) continue;
+      const relFromDist = path.relative(DIST_DIR, path.resolve(ROOT_DIR, target.types));
+      const tsrsDts = fs.readFileSync(path.join(DIST_DIR, relFromDist), 'utf8');
+      const tscDts = fs.readFileSync(path.join(tmpDir, relFromDist), 'utf8');
+      assert.deepStrictEqual(
+        extractExportedNames(tsrsDts),
+        extractExportedNames(tscDts),
+        `Exported declaration symbols differ between tsrs and tsc for "${subpath}" (${relFromDist})`,
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function verifyRuntimeExports(): void {
   execFileSync(process.execPath, [RUNTIME_VERIFY_SCRIPT], {
     cwd: ROOT_DIR,
@@ -358,6 +445,7 @@ function main(): void {
   const pkg = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8')) as PackageManifest;
   verifyManifestAndExportPaths(pkg);
   verifyDistFilesAndSourceMaps();
+  verifyDtsCompilerParity(pkg);
   verifyRuntimeExports();
   verifyConsumerTypecheck();
   const runtime =
@@ -365,7 +453,7 @@ function main(): void {
       ? `Bun ${(globalThis as unknown as { Bun: { version: string } }).Bun.version}`
       : `Node ${process.version}`;
   console.log(
-    `dist/ package verification passed on ${runtime} (exports, .d.ts, sourcemaps, 9-subpath runtime smoke, consumer NodeNext + Bundler typecheck via tsrs + tsc).`,
+    `dist/ package verification passed on ${runtime} (exports, .d.ts, sourcemaps, tsrs/tsc declaration parity, 9-subpath runtime smoke, consumer NodeNext + Bundler typecheck via tsrs + tsc).`,
   );
 }
 

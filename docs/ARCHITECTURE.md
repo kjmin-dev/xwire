@@ -83,3 +83,11 @@ The pure-Rust workspace under `crates/` (`rustc 1.100.0`, Edition 2024, `#![forb
 
 - **Cross-language conformance:** Shared vectors in [`spec/conformance.json`](../spec/conformance.json) validate identical optimistic rebase, Top-K ordering/pruning, and JSON wire round-trips across both TypeScript (`tests/conformance.test.ts`) and Rust (`crates/crosswire/tests/conformance.rs`).
 - **Rust engineering & lint guidelines:** See [`docs/RUST-1.100-GUIDELINES.md`](RUST-1.100-GUIDELINES.md).
+
+---
+
+## 6. TypeScript Compiler Pipeline (`tsrs` + `tsc` Parity & `.d.ts` Rewrite)
+
+- **Why `scripts/rewrite-dts-extensions.ts` is required:** Source files use explicit `.ts` relative specifiers for native TypeScript execution on Node 26+ and Bun 1.3+, with `"rewriteRelativeImportExtensions": true` in `tsconfig.json` and `"isolatedDeclarations": true` in `tsconfig.build.json`. Both `tsrs@7.1.0-beta.tsrs9` and stock `tsc@5.9.3` rewrite relative `.ts` specifiers to `.js` in emitted `.js` files while preserving `.ts` specifiers inside emitted `.d.ts` declaration files. Consumers compiling with default `"allowImportingTsExtensions": false` and `"skipLibCheck": false` reject `.ts` specifiers inside `node_modules/**/*.d.ts`, so `npm run build` runs `node ./scripts/rewrite-dts-extensions.ts` immediately after `tsrs`.
+- **Self-detecting compiler upgrade check:** `scripts/rewrite-dts-extensions.ts` logs an explicit retirement notice whenever `0/N` files require rewriting after a fresh `tsrs` emit, and supports `--check` for non-mutating CI/local audits.
+- **Continuous `tsrs` vs. `tsc` parity guard:** Because `tsrs` is pinned to a beta release (`7.1.0-beta.tsrs9`), `scripts/verify-dist.ts` runs both producer parity (`tsc -p tsconfig.build.json --emitDeclarationOnly`, verifying 0 diagnostics, identical emitted `.d.ts` file sets, and identical exported symbol surfaces for every `package.json` subpath) and consumer parity (`NodeNext` + `Bundler` typechecks under both `tsrs` and `tsc`). When a stable `tsrs` release ships, upgrade `devDependencies.tsrs`, run `npm run build && npm run verify:dist`, and retire `scripts/rewrite-dts-extensions.ts` only if `rewrite-dts-extensions.ts` reports `0/N` rewritten files on a clean build.
