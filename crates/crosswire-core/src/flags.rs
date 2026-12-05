@@ -1,0 +1,20 @@
+pub(crate) const F_IS_ATOM: u16 = 1 << 0;
+pub(crate) const F_IS_COMPUTED: u16 = 1 << 1;
+pub(crate) const F_IS_EFFECT: u16 = 1 << 2;
+pub(crate) const F_MUTABLE: u16 = 1 << 3;
+pub(crate) const F_WATCHING: u16 = 1 << 4;
+pub(crate) const F_UNWATCHED: u16 = 1 << 5;
+pub(crate) const F_DIRTY: u16 = 1 << 6;
+pub(crate) const F_PENDING: u16 = 1 << 7;
+pub(crate) const F_HAS_VALUE: u16 = 1 << 8;
+pub(crate) const F_ERROR: u16 = 1 << 9;
+pub(crate) const F_RECURSED_CHECK: u16 = 1 << 10;
+pub(crate) const F_QUEUED: u16 = 1 << 11;
+pub(crate) const F_DISPOSED: u16 = 1 << 12;
+pub(crate) const F_HAS_HOOKS: u16 = 1 << 13;
+pub(crate) const F_EXTERNAL: u16 = 1 << 14;
+
+pub(crate) const F_ATOM_INIT: u16 = F_IS_ATOM | F_MUTABLE | F_HAS_VALUE;
+pub(crate) const F_COMP_INIT: u16 = F_IS_COMPUTED | F_UNWATCHED | F_DIRTY;
+pub(crate) const F_CHECK_MASK: u16 = F_UNWATCHED | F_DIRTY | F_PENDING;
+pub(crate) const F_ATOM_EXT: u16 = F_IS_ATOM | F_EXTERNAL;

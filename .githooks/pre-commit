@@ -11,5 +11,17 @@ run_cmd() {
   fi
 }
 
-run_cmd npm run fmt:check
-run_cmd npm run lint
+STAGED="$(git diff --cached --name-only)"
+
+if printf '%s\n' "$STAGED" | grep -qv '^crates/'; then
+  if [ -n "$STAGED" ]; then
+    run_cmd npm run fmt:check
+    run_cmd npm run lint
+  fi
+fi
+
+if printf '%s\n' "$STAGED" | grep -q '^crates/'; then
+  if command -v cargo >/dev/null 2>&1; then
+    (cd crates && cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings)
+  fi
+fi

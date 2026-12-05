@@ -20,3 +20,13 @@ if run_cmd sh -c 'command -v bun >/dev/null 2>&1'; then
   run_cmd npm run verify:dist:bun
   run_cmd npm run test:bun
 fi
+
+if [ -f crates/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+  (
+    cd crates
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo test --workspace --all-targets --all-features
+    cargo test --workspace --doc
+  )
+fi

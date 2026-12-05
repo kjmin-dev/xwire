@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   verify:
+    name: Verify TypeScript (Node V8 + Bun JSC)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -42,10 +43,10 @@ jobs:
           npm run verify:dist
           npm run verify:dist:bun
 
-      - name: Run 19-suite test suite (Node / V8)
+      - name: Run 20-suite test & conformance suite (Node / V8)
         run: npm test
 
-      - name: Run 19-suite test suite (Bun / JSC)
+      - name: Run 20-suite test & conformance suite (Bun / JSC)
         run: npm run test:bun
 
       - name: Upload built dist artifact
@@ -81,3 +82,41 @@ jobs:
 
       - name: Verify built ESM subpaths on Node ${{ matrix.node-version }}
         run: npm run verify:dist:runtime
+
+  verify-rust:
+    name: Verify Rust 1.100 Workspace (crosswire)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Verify Rust compiler version
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace (clippy pedantic)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run workspace unit, integration, conformance, and doc tests
+        run: |
+          cargo test --workspace --all-targets --all-features
+          cargo test --workspace --doc
+
+      - name: Verify no_std + alloc builds (wasm32-unknown-unknown)
+        run: |
+          cargo check --workspace --target wasm32-unknown-unknown --no-default-features
+          cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
+
+      - name: Run orderbook optimistic example
+        run: cargo run -p crosswire --example orderbook_optimistic

@@ -29,6 +29,7 @@ import { SelectorStabilizer } from '../src/react/stabilizer.ts';
 import { test17ProtocolAndInstrumentation } from './protocol.test.ts';
 import { test18React19RuntimeHooks } from './react.test.ts';
 import { test19OpticsCollectionsObjectCompatEdgeCases } from './edge_cases.test.ts';
+import { test20CrossLanguageConformanceSpec } from './conformance.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1647,6 +1648,11 @@ const SUITES: readonly Suite[] = [
     id: 19,
     name: 'Edge cases: optics DeepPath/arrays/_lift + collections ID/keys/STM + object/compat traps',
     fn: test19OpticsCollectionsObjectCompatEdgeCases,
+  },
+  {
+    id: 20,
+    name: 'Conformance: shared spec/conformance.json cross-language parity with Rust crosswire',
+    fn: test20CrossLanguageConformanceSpec,
   },
 ];
 

@@ -1,0 +1,628 @@
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::{self, Write as _};
+
+/// Language-neutral JSON-compatible value used for hydration snapshots and [`crate::StatePatch`]
+/// payloads shared with `@xwire/core`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WireValue {
+    /// JSON `null`.
+    Null,
+    /// JSON boolean.
+    Bool(bool),
+    /// Exact signed 64-bit integer.
+    Int(i64),
+    /// 64-bit IEEE-754 floating point number.
+    Float(f64),
+    /// UTF-8 string.
+    String(String),
+    /// Ordered JSON array.
+    Array(Vec<WireValue>),
+    /// Deterministic sorted-key JSON object.
+    Object(BTreeMap<String, WireValue>),
+}
+
+/// Errors produced while decoding a [`WireValue`] into a typed Rust value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireError {
+    /// Wire value had an unexpected JSON type.
+    TypeMismatch {
+        /// Expected type name.
+        expected: &'static str,
+    },
+    /// Numeric value was out of range for the target integer type.
+    OutOfRange,
+    /// Required object field was missing.
+    MissingField(&'static str),
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TypeMismatch { expected } => write!(f, "wire type mismatch: expected {expected}"),
+            Self::OutOfRange => write!(f, "wire integer out of range"),
+            Self::MissingField(k) => write!(f, "wire object missing field '{k}'"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for WireError {}
+
+/// Errors produced by the built-in zero-dependency JSON parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonError {
+    /// Byte offset where parsing failed.
+    pub offset: usize,
+    /// Human-readable diagnostic message.
+    pub message: String,
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JSON error at byte {}: {}", self.offset, self.message)
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for JsonError {}
+
+/// Bidirectional conversion between a Rust value `T` and [`WireValue`].
+pub trait WireCodec: Sized + 'static {
+    /// Encodes `&self` into a [`WireValue`].
+    fn to_wire(&self) -> WireValue;
+    /// Decodes a [`WireValue`] into `Self`.
+    fn from_wire(value: &WireValue) -> Result<Self, WireError>;
+}
+
+impl WireCodec for WireValue {
+    #[inline]
+    fn to_wire(&self) -> WireValue {
+        self.clone()
+    }
+    #[inline]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        Ok(value.clone())
+    }
+}
+
+impl WireCodec for bool {
+    #[inline]
+    fn to_wire(&self) -> WireValue {
+        WireValue::Bool(*self)
+    }
+    #[inline]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Bool(b) => Ok(*b),
+            _ => Err(WireError::TypeMismatch { expected: "bool" }),
+        }
+    }
+}
+
+impl WireCodec for i64 {
+    #[inline]
+    fn to_wire(&self) -> WireValue {
+        WireValue::Int(*self)
+    }
+    #[inline]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Int(i) => Ok(*i),
+            _ => Err(WireError::TypeMismatch { expected: "i64" }),
+        }
+    }
+}
+
+impl WireCodec for i32 {
+    #[inline]
+    fn to_wire(&self) -> WireValue {
+        WireValue::Int(i64::from(*self))
+    }
+    #[inline]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
+            _ => Err(WireError::TypeMismatch { expected: "i32" }),
+        }
+    }
+}
+
+impl WireCodec for u64 {
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn to_wire(&self) -> WireValue {
+        match i64::try_from(*self) {
+            Ok(i) => WireValue::Int(i),
+            Err(_) => WireValue::Float(*self as f64),
+        }
+    }
+    #[inline]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
+            _ => Err(WireError::TypeMismatch { expected: "u64" }),
+        }
+    }
+}
+
+impl WireCodec for u32 {
+    #[inline]
+    fn to_wire(&self) -> WireValue {
+        WireValue::Int(i64::from(*self))
+    }
+    #[inline]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
+            _ => Err(WireError::TypeMismatch { expected: "u32" }),
+        }
+    }
+}
+
+impl WireCodec for f64 {
+    #[inline]
+    fn to_wire(&self) -> WireValue {
+        WireValue::Float(*self)
+    }
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Float(v) => Ok(*v),
+            WireValue::Int(i) => Ok(*i as f64),
+            _ => Err(WireError::TypeMismatch { expected: "f64" }),
+        }
+    }
+}
+
+impl WireCodec for String {
+    #[inline]
+    fn to_wire(&self) -> WireValue {
+        WireValue::String(self.clone())
+    }
+    #[inline]
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::String(s) => Ok(s.clone()),
+            _ => Err(WireError::TypeMismatch { expected: "String" }),
+        }
+    }
+}
+
+impl<T: WireCodec> WireCodec for Option<T> {
+    fn to_wire(&self) -> WireValue {
+        match self {
+            Some(v) => v.to_wire(),
+            None => WireValue::Null,
+        }
+    }
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Null => Ok(None),
+            other => T::from_wire(other).map(Some),
+        }
+    }
+}
+
+impl<T: WireCodec> WireCodec for Vec<T> {
+    fn to_wire(&self) -> WireValue {
+        WireValue::Array(self.iter().map(WireCodec::to_wire).collect())
+    }
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        match value {
+            WireValue::Array(items) => items.iter().map(T::from_wire).collect(),
+            _ => Err(WireError::TypeMismatch { expected: "Array" }),
+        }
+    }
+}
+
+impl From<bool> for WireValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+impl From<i32> for WireValue {
+    fn from(v: i32) -> Self {
+        Self::Int(i64::from(v))
+    }
+}
+impl From<i64> for WireValue {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+impl From<f64> for WireValue {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+impl From<&str> for WireValue {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_string())
+    }
+}
+impl From<String> for WireValue {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl WireValue {
+    /// Returns `&str` if this value is [`WireValue::String`].
+    #[inline]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `i64` if this value is [`WireValue::Int`].
+    #[inline]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// Returns `bool` if this value is [`WireValue::Bool`].
+    #[inline]
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Returns `&[WireValue]` if this value is [`WireValue::Array`].
+    #[inline]
+    pub fn as_array(&self) -> Option<&[WireValue]> {
+        match self {
+            Self::Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns `&BTreeMap<String, WireValue>` if this value is [`WireValue::Object`].
+    #[inline]
+    pub fn as_object(&self) -> Option<&BTreeMap<String, WireValue>> {
+        match self {
+            Self::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Serializes this value into deterministic compact RFC-8259 JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Int(i) => out.push_str(&i.to_string()),
+            Self::Float(f) => {
+                if f.is_finite() {
+                    let _ = write!(out, "{f}");
+                } else {
+                    out.push_str("null");
+                }
+            }
+            Self::String(s) => write_json_string(s, out),
+            Self::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_string(k, out);
+                    out.push(':');
+                    v.write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    /// Parses an RFC-8259 JSON string into a [`WireValue`].
+    pub fn from_json(input: &str) -> Result<Self, JsonError> {
+        let mut parser = JsonParser {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let val = parser.parse_value()?;
+        parser.skip_ws();
+        if parser.pos != parser.bytes.len() {
+            return Err(parser.err("trailing characters after JSON value"));
+        }
+        Ok(val)
+    }
+}
+
+fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn err(&self, msg: &str) -> JsonError {
+        JsonError {
+            offset: self.pos,
+            message: msg.to_string(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<WireValue, JsonError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => self.parse_literal(b"null", WireValue::Null),
+            Some(b't') => self.parse_literal(b"true", WireValue::Bool(true)),
+            Some(b'f') => self.parse_literal(b"false", WireValue::Bool(false)),
+            Some(b'"') => self.parse_string().map(WireValue::String),
+            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(_) => Err(self.err("unexpected token")),
+            None => Err(self.err("unexpected end of input")),
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8], val: WireValue) -> Result<WireValue, JsonError> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(self.err("invalid literal"))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, JsonError> {
+        if self.bump() != Some(b'"') {
+            return Err(self.err("expected '\"'"));
+        }
+        let mut out = String::new();
+        while let Some(b) = self.bump() {
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self.bump().ok_or_else(|| self.err("unterminated escape"))?;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // UTF-16 surrogate pair
+                                if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
+                                    return Err(self.err("expected low surrogate"));
+                                }
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(self.err("invalid low surrogate"));
+                                }
+                                let combined = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                let ch = char::from_u32(combined)
+                                    .ok_or_else(|| self.err("invalid unicode scalar"))?;
+                                out.push(ch);
+                            } else {
+                                let ch = char::from_u32(u32::from(code))
+                                    .ok_or_else(|| self.err("invalid unicode scalar"))?;
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err(self.err("invalid escape sequence")),
+                    }
+                }
+                c if c < 0x20 => return Err(self.err("unescaped control character in string")),
+                first => {
+                    // Valid UTF-8 slice directly from `&str` source
+                    let start = self.pos - 1;
+                    let width = utf8_char_width(first);
+                    let end = start + width;
+                    if end > self.bytes.len() {
+                        return Err(self.err("truncated UTF-8 sequence"));
+                    }
+                    let s = core::str::from_utf8(&self.bytes[start..end])
+                        .map_err(|_| self.err("invalid UTF-8"))?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+        }
+        Err(self.err("unterminated string"))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, JsonError> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = self
+                .bump()
+                .ok_or_else(|| self.err("truncated \\u escape"))?;
+            let digit = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return Err(self.err("invalid hex digit")),
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    }
+
+    fn parse_number(&mut self) -> Result<WireValue, JsonError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err("invalid number")),
+        }
+
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("expected digit after decimal point"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("expected exponent digits"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+
+        let slice = core::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| self.err("invalid number UTF-8"))?;
+
+        if !is_float {
+            if let Ok(i) = slice.parse::<i64>() {
+                return Ok(WireValue::Int(i));
+            }
+        }
+        let f = slice
+            .parse::<f64>()
+            .map_err(|_| self.err("invalid float literal"))?;
+        Ok(WireValue::Float(f))
+    }
+
+    fn parse_array(&mut self) -> Result<WireValue, JsonError> {
+        self.pos += 1; // '['
+        let mut out = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(WireValue::Array(out));
+        }
+        loop {
+            out.push(self.parse_value()?);
+            self.skip_ws();
+            match self.bump() {
+                Some(b',') => {}
+                Some(b']') => return Ok(WireValue::Array(out)),
+                _ => return Err(self.err("expected ',' or ']' in array")),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<WireValue, JsonError> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(WireValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump() != Some(b':') {
+                return Err(self.err("expected ':' after object key"));
+            }
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.bump() {
+                Some(b',') => {}
+                Some(b'}') => return Ok(WireValue::Object(map)),
+                _ => return Err(self.err("expected ',' or '}' in object")),
+            }
+        }
+    }
+}
+
+#[inline]
+const fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
+}

@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createScope } from '../src/index.ts';
+import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
+import { createOptimisticLayer, type OptimisticLayer } from '../src/transactions/index.ts';
+import { createCollection } from '../src/collections/index.ts';
+import type { StatePatch } from '../src/protocol/index.ts';
+
+interface OptimisticOp {
+  op: 'layer_add' | 'server_set' | 'layer_revert' | 'layer_settle' | 'assert';
+  layer?: string;
+  delta?: number;
+  mul?: number;
+  value?: number;
+  serverValue?: number;
+  expected?: number;
+}
+
+interface OptimisticCase {
+  name: string;
+  initial: number;
+  ops: OptimisticOp[];
+}
+
+interface CollectionRow {
+  id: number;
+  score: number;
+  active: boolean;
+}
+
+interface CollectionMutation {
+  op: 'upsert' | 'delete';
+  item?: CollectionRow;
+  id?: number;
+}
+
+interface CollectionCase {
+  name: string;
+  k: number;
+  minScore: number;
+  initial: CollectionRow[];
+  expectedInitialTopK: number[];
+  mutations: CollectionMutation[];
+  expectedFinalTopK: number[];
+}
+
+interface ConformanceSpec {
+  version: number;
+  optimisticRebaseCases: OptimisticCase[];
+  collectionTopKCases: CollectionCase[];
+  wireFixtures: {
+    hydratedJson: string;
+    statePatchesJson: string;
+  };
+}
+
+export function test20CrossLanguageConformanceSpec(): void {
+  const specUrl = new URL('../spec/conformance.json', import.meta.url);
+  const spec = JSON.parse(readFileSync(specUrl, 'utf8')) as ConformanceSpec;
+
+  // 1. Optimistic Rebase & Surgical Rollback vectors
+  for (const tc of spec.optimisticRebaseCases) {
+    const scope = createScope();
+    const a = scope.atom(tc.initial);
+    const layers = new Map<string, OptimisticLayer>();
+
+    for (const op of tc.ops) {
+      if (op.op === 'layer_add') {
+        const name = op.layer!;
+        let layer = layers.get(name);
+        if (layer === undefined) {
+          layer = createOptimisticLayer(scope);
+          layers.set(name, layer);
+        }
+        if (op.delta !== undefined) {
+          const d = op.delta;
+          layer.update(a, (v) => v + d);
+        } else if (op.mul !== undefined) {
+          const m = op.mul;
+          layer.update(a, (v) => v * m);
+        }
+      } else if (op.op === 'server_set') {
+        a.set(op.value!);
+      } else if (op.op === 'layer_revert') {
+        layers.get(op.layer!)!.revert();
+      } else if (op.op === 'layer_settle') {
+        const sv = op.serverValue!;
+        layers.get(op.layer!)!.settle(() => a.set(sv));
+      } else if (op.op === 'assert') {
+        assert.strictEqual(a.get(), op.expected, `conformance optimistic case '${tc.name}'`);
+      }
+    }
+  }
+
+  // 2. Deterministic Filtered + Sorted Top-K Collection vectors
+  for (const tc of spec.collectionTopKCases) {
+    const scope = createScope();
+    const col = createCollection<CollectionRow, number>({
+      scope,
+      getId: (r) => r.id,
+      compare: (x, y) => y.score - x.score,
+      filter: (r) => r.active && r.score >= tc.minScore,
+      initial: tc.initial,
+    });
+    const topK = col.topK(tc.k);
+    assert.deepStrictEqual(
+      topK.get().map((r) => r.id),
+      tc.expectedInitialTopK,
+      `conformance collection '${tc.name}' initial topK`,
+    );
+
+    for (const m of tc.mutations) {
+      if (m.op === 'upsert') col.upsert(m.item!);
+      else if (m.op === 'delete') col.delete(m.id!);
+    }
+
+    assert.deepStrictEqual(
+      topK.get().map((r) => r.id),
+      tc.expectedFinalTopK,
+      `conformance collection '${tc.name}' final topK`,
+    );
+  }
+
+  // 3. Wire JSON fixtures parity with Rust `crosswire-protocol`
+  const scope = createScope();
+  hydrate(scope, JSON.parse(spec.wireFixtures.hydratedJson) as Record<string, unknown>);
+  const count = hydratable('count', 0, { scope });
+  const enabled = hydratable('enabled', false, { scope });
+  const user = hydratable('user', '', { scope });
+  assert.strictEqual(count.get(), 42);
+  assert.strictEqual(enabled.get(), true);
+  assert.strictEqual(user.get(), 'Ada');
+
+  // Sort keys to match Rust deterministic JSON output
+  const dehydrated = dehydrate(scope);
+  const sortedKeys = Object.keys(dehydrated).toSorted();
+  const normalized: Record<string, unknown> = {};
+  for (const k of sortedKeys) normalized[k] = dehydrated[k];
+  assert.strictEqual(JSON.stringify(normalized), spec.wireFixtures.hydratedJson);
+
+  const patches = JSON.parse(spec.wireFixtures.statePatchesJson) as StatePatch[];
+  assert.strictEqual(patches.length, 2);
+  assert.strictEqual(patches[0]!.key, 'count');
+  assert.strictEqual(patches[0]!.origin, 'remote');
+  assert.strictEqual(patches[0]!.txId, 'srv_1');
+  assert.strictEqual(patches[0]!.value, 99);
+  assert.strictEqual(patches[1]!.key, 'user');
+  assert.strictEqual(patches[1]!.value, 'Grace');
+}

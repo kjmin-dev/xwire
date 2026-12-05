@@ -1,0 +1,698 @@
+//! Rebaseable optimistic mutation layers, RAII auto-revert guards, atomic zero-flicker settle,
+//! and STM read-verify drafts for [`crosswire_core::Scope`].
+//!
+//! - Zero external runtime dependencies
+//! - `#![forbid(unsafe_code)]`
+//! - `#![no_std]` with `alloc`
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::cell::RefCell;
+use core::fmt;
+
+use crosswire_core::internal::{
+    AnyVal, DraftInterceptor, LayerIntentRecord, alloc_token, emit_captured_write,
+    eval_computed_for_draft, get_committed_val, get_committed_ver, get_effective_val_and_ver,
+    is_external_node, poll_external_if_needed, pop_write_capture, push_layer_intent,
+    push_write_capture, recompute_atom_effective_value, restore_atom_snapshot,
+    should_forward_captured_write, strip_layer_intents, with_draft, write_atom_base_raw,
+};
+use crosswire_core::{Atom, CoreError, NodeId, Scope, Signal};
+
+/// Base view mode for a speculative [`Draft`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DraftBase {
+    /// Read committed base values (ignoring active optimistic layers).
+    #[default]
+    Committed,
+    /// Read effective UI values (including active optimistic layers).
+    Effective,
+}
+
+/// Errors returned by [`Draft`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftError {
+    /// Operation attempted after the draft was already committed or discarded.
+    Closed,
+    /// STM read-set verification detected a concurrent write to `node` since it was read.
+    StmConflict {
+        /// The atom whose version changed between read and verified commit.
+        node: NodeId,
+    },
+    /// Underlying [`CoreError`] (cycle, disposed handle, or type mismatch).
+    Core(CoreError),
+}
+
+impl From<CoreError> for DraftError {
+    #[inline]
+    fn from(err: CoreError) -> Self {
+        Self::Core(err)
+    }
+}
+
+impl fmt::Display for DraftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => write!(f, "crosswire-tx: draft is already closed"),
+            Self::StmConflict { node } => {
+                write!(f, "crosswire-tx: STM read conflict on node {node:?}")
+            }
+            Self::Core(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for DraftError {}
+
+struct UndoEntry {
+    base_val: AnyVal,
+    base_ver: u64,
+    eff_val: AnyVal,
+    eff_ver: u64,
+}
+
+struct SettleGuard {
+    scope: Scope,
+    cap_token: u64,
+    undo: Rc<RefCell<BTreeMap<NodeId, UndoEntry>>>,
+    committed: bool,
+}
+
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        pop_write_capture(&self.scope, self.cap_token);
+        if !self.committed {
+            let entries = core::mem::take(&mut *self.undo.borrow_mut());
+            for (id, entry) in entries {
+                restore_atom_snapshot(
+                    &self.scope,
+                    id,
+                    entry.base_val,
+                    entry.base_ver,
+                    &entry.eff_val,
+                    entry.eff_ver,
+                );
+            }
+        }
+    }
+}
+
+struct WriteRecord {
+    id: NodeId,
+    prev_base: AnyVal,
+    next_base: AnyVal,
+    prev_base_ver: u64,
+}
+
+/// A rebaseable optimistic mutation layer over atoms inside a [`Scope`].
+///
+/// Overlapping layers fold deterministically in creation order over each atom's committed base
+/// value. Concurrent authoritative writes to the base automatically rebase active layers with
+/// zero lost updates.
+pub struct OptimisticLayer {
+    scope: Scope,
+    seq: u64,
+    active: bool,
+    touched: Vec<NodeId>,
+}
+
+impl OptimisticLayer {
+    /// Creates a new active optimistic layer scoped to `scope`.
+    pub fn new(scope: &Scope) -> Self {
+        let seq = alloc_token(scope);
+        Self {
+            scope: scope.clone(),
+            seq,
+            active: true,
+            touched: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if this layer is still active (neither reverted nor settled).
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Converts this layer into an RAII [`OptimisticGuard`] that automatically reverts on `Drop`
+    /// unless settled.
+    #[inline]
+    pub fn into_guard(self) -> OptimisticGuard {
+        OptimisticGuard { layer: self }
+    }
+
+    /// Applies an optimistic intent updater to `atom` and immediately propagates the re-folded
+    /// effective value.
+    ///
+    /// No-op if the layer is already inactive.
+    pub fn update<T: 'static>(&mut self, atom: Atom<T>, updater: impl Fn(&T) -> T + 'static) {
+        if !self.active {
+            return;
+        }
+        let id = atom.id();
+        let erased: Rc<dyn Fn(&dyn Any) -> AnyVal> = Rc::new(move |prev: &dyn Any| {
+            let typed = prev
+                .downcast_ref::<T>()
+                .expect("crosswire-tx: optimistic updater type mismatch");
+            Rc::new(updater(typed))
+        });
+
+        let rec = LayerIntentRecord {
+            layer_seq: self.seq,
+            updater: erased,
+        };
+        if push_layer_intent(&self.scope, id, rec).is_ok() && !self.touched.contains(&id) {
+            self.touched.push(id);
+        }
+    }
+
+    /// Surgically rolls back only this layer's intents inside a single batch, preserving all
+    /// sibling active layers.
+    pub fn revert(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if self.touched.is_empty() {
+            return;
+        }
+        let touched = core::mem::take(&mut self.touched);
+        let seq = self.seq;
+        let sc = self.scope.clone();
+        sc.batch(|| {
+            for id in touched {
+                strip_layer_intents(&sc, id, seq);
+                let _ = recompute_atom_effective_value(&sc, id);
+            }
+        });
+    }
+
+    /// Strips this layer without applying a server update.
+    pub fn settle(&mut self) {
+        self.settle_with(|| {});
+    }
+
+    /// Atomically strips this layer and applies `server_update` in a single zero-flicker batch.
+    ///
+    /// If `server_update` panics, every touched or written atom is atomically rolled back to its
+    /// exact pre-settle base and effective snapshot.
+    pub fn settle_with(&mut self, server_update: impl FnOnce()) {
+        let _ = self.try_settle::<(), ()>(|| {
+            server_update();
+            Ok(())
+        });
+    }
+
+    /// Atomically strips this layer and applies a fallible `server_update` closure inside a single
+    /// zero-flicker batch.
+    ///
+    /// If `server_update` returns `Err(e)` or panics, every atom touched by this layer or written
+    /// inside `server_update` is atomically restored to its pre-settle base state (re-folding any
+    /// remaining sibling layers).
+    pub fn try_settle<R, E>(
+        &mut self,
+        server_update: impl FnOnce() -> Result<R, E>,
+    ) -> Result<R, E> {
+        if !self.active {
+            return server_update();
+        }
+        self.active = false;
+        let touched = core::mem::take(&mut self.touched);
+        let seq = self.seq;
+        let sc = self.scope.clone();
+
+        sc.batch(|| {
+            let undo: Rc<RefCell<BTreeMap<NodeId, UndoEntry>>> =
+                Rc::new(RefCell::new(BTreeMap::new()));
+            for &id in &touched {
+                if let (Ok(pb), Ok(pbv), Ok((pe, pev))) = (
+                    get_committed_val(&sc, id),
+                    get_committed_ver(&sc, id),
+                    get_effective_val_and_ver(&sc, id),
+                ) {
+                    undo.borrow_mut().insert(
+                        id,
+                        UndoEntry {
+                            base_val: pb,
+                            base_ver: pbv,
+                            eff_val: pe,
+                            eff_ver: pev,
+                        },
+                    );
+                }
+                strip_layer_intents(&sc, id, seq);
+            }
+
+            let buffered: Rc<RefCell<Vec<WriteRecord>>> = Rc::new(RefCell::new(Vec::new()));
+            let cap_token = alloc_token(&sc);
+            let undo_cap = Rc::clone(&undo);
+            let buf_cap = Rc::clone(&buffered);
+            let sc_cap = sc.clone();
+            push_write_capture(
+                &sc,
+                cap_token,
+                Rc::new(move |id, prev_base, next_base, prev_base_ver| {
+                    {
+                        let mut map = undo_cap.borrow_mut();
+                        map.entry(id).or_insert_with(|| {
+                            let (pe, pev) = get_effective_val_and_ver(&sc_cap, id)
+                                .unwrap_or_else(|_| (Rc::clone(prev_base), prev_base_ver));
+                            UndoEntry {
+                                base_val: Rc::clone(prev_base),
+                                base_ver: prev_base_ver,
+                                eff_val: pe,
+                                eff_ver: pev,
+                            }
+                        });
+                    }
+                    if should_forward_captured_write(&sc_cap) {
+                        buf_cap.borrow_mut().push(WriteRecord {
+                            id,
+                            prev_base: Rc::clone(prev_base),
+                            next_base: Rc::clone(next_base),
+                            prev_base_ver,
+                        });
+                    }
+                }),
+            );
+
+            let mut guard = SettleGuard {
+                scope: sc.clone(),
+                cap_token,
+                undo: Rc::clone(&undo),
+                committed: false,
+            };
+
+            let result = server_update();
+            match result {
+                Ok(val) => {
+                    guard.committed = true;
+                    drop(guard);
+
+                    let writes = core::mem::take(&mut *buffered.borrow_mut());
+                    for w in writes {
+                        emit_captured_write(&sc, w.id, &w.prev_base, &w.next_base, w.prev_base_ver);
+                    }
+                    for id in touched {
+                        let _ = recompute_atom_effective_value(&sc, id);
+                    }
+                    Ok(val)
+                }
+                Err(err) => {
+                    drop(guard);
+                    Err(err)
+                }
+            }
+        })
+    }
+}
+
+/// RAII wrapper around [`OptimisticLayer`] that automatically calls [`OptimisticLayer::revert`]
+/// on `Drop` unless settled.
+///
+/// Ideal for fallible workflows using `?`: any early error return cleanly rolls back optimistic
+/// UI state without manual cleanup.
+pub struct OptimisticGuard {
+    layer: OptimisticLayer,
+}
+
+impl OptimisticGuard {
+    /// Creates a new active RAII optimistic guard on `scope`.
+    pub fn new(scope: &Scope) -> Self {
+        Self {
+            layer: OptimisticLayer::new(scope),
+        }
+    }
+
+    /// Applies an optimistic intent updater to `atom`.
+    #[inline]
+    pub fn update<T: 'static>(&mut self, atom: Atom<T>, updater: impl Fn(&T) -> T + 'static) {
+        self.layer.update(atom, updater);
+    }
+
+    /// Consumes this guard and reverts its intents immediately.
+    #[inline]
+    pub fn revert(mut self) {
+        self.layer.revert();
+    }
+
+    /// Consumes this guard and settles without a server update.
+    #[inline]
+    pub fn settle(mut self) {
+        self.layer.settle();
+    }
+
+    /// Consumes this guard and atomically settles with `server_update`.
+    #[inline]
+    pub fn settle_with(mut self, server_update: impl FnOnce()) {
+        self.layer.settle_with(server_update);
+    }
+
+    /// Consumes this guard and atomically settles with a fallible `server_update`.
+    #[inline]
+    pub fn try_settle<R, E>(
+        mut self,
+        server_update: impl FnOnce() -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.layer.try_settle(server_update)
+    }
+}
+
+impl Drop for OptimisticGuard {
+    fn drop(&mut self) {
+        if self.layer.is_active() {
+            self.layer.revert();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detached Speculative Draft + STM Read-Set Conflict Verification
+// ---------------------------------------------------------------------------
+
+struct DraftState {
+    base: DraftBase,
+    closed: bool,
+    writes: BTreeMap<NodeId, AnyVal>,
+    read_versions: BTreeMap<NodeId, u64>,
+}
+
+struct DraftOverlay {
+    state: RefCell<DraftState>,
+}
+
+impl DraftOverlay {
+    fn read_atom_raw(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, DraftError> {
+        {
+            let st = self.state.borrow();
+            if st.closed {
+                return Err(DraftError::Closed);
+            }
+            if let Some(staged) = st.writes.get(&id) {
+                return Ok(Rc::clone(staged));
+            }
+        }
+
+        if is_external_node(scope, id) {
+            poll_external_if_needed(scope, id);
+        }
+
+        let base = self.state.borrow().base;
+        let (val, ver) = match base {
+            DraftBase::Effective => get_effective_val_and_ver(scope, id)?,
+            DraftBase::Committed => (get_committed_val(scope, id)?, get_committed_ver(scope, id)?),
+        };
+
+        let mut st = self.state.borrow_mut();
+        if st.closed {
+            return Err(DraftError::Closed);
+        }
+        st.read_versions.entry(id).or_insert(ver);
+        Ok(val)
+    }
+
+    fn write_atom_raw(&self, id: NodeId, next: AnyVal) -> Result<(), DraftError> {
+        let mut st = self.state.borrow_mut();
+        if st.closed {
+            return Err(DraftError::Closed);
+        }
+        st.writes.insert(id, next);
+        Ok(())
+    }
+}
+
+impl DraftInterceptor for DraftOverlay {
+    fn read_atom(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError> {
+        self.read_atom_raw(scope, id).map_err(|e| match e {
+            DraftError::Core(c) => c,
+            DraftError::Closed | DraftError::StmConflict { .. } => CoreError::Disposed,
+        })
+    }
+
+    fn write_atom(&self, _scope: &Scope, id: NodeId, next: AnyVal) -> Result<(), CoreError> {
+        self.write_atom_raw(id, next)
+            .map_err(|_| CoreError::Disposed)
+    }
+
+    fn update_atom(
+        &self,
+        scope: &Scope,
+        id: NodeId,
+        updater: &dyn Fn(&dyn Any) -> AnyVal,
+    ) -> Result<(), CoreError> {
+        let prev = self.read_atom(scope, id)?;
+        let next = updater(&*prev);
+        self.write_atom(scope, id, next)
+    }
+
+    fn read_computed(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError> {
+        if self.state.borrow().closed {
+            return Err(CoreError::Disposed);
+        }
+        // Re-wrap using a shared Rc passed from Draft::get_computed / Draft::run
+        let _ = (scope, id);
+        Err(CoreError::Disposed)
+    }
+}
+
+/// Wrapper holding `Rc<DraftOverlay>` so `read_computed` can pass `Rc<dyn DraftInterceptor>` into
+/// `eval_computed_for_draft` cleanly without `Rc::from_raw` or `unsafe`.
+struct RcDraftInterceptor(Rc<DraftOverlay>);
+
+impl DraftInterceptor for RcDraftInterceptor {
+    fn read_atom(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError> {
+        self.0.read_atom(scope, id)
+    }
+
+    fn write_atom(&self, scope: &Scope, id: NodeId, next: AnyVal) -> Result<(), CoreError> {
+        self.0.write_atom(scope, id, next)
+    }
+
+    fn update_atom(
+        &self,
+        scope: &Scope,
+        id: NodeId,
+        updater: &dyn Fn(&dyn Any) -> AnyVal,
+    ) -> Result<(), CoreError> {
+        self.0.update_atom(scope, id, updater)
+    }
+
+    fn read_computed(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError> {
+        if self.0.state.borrow().closed {
+            return Err(CoreError::Disposed);
+        }
+        let interceptor: Rc<dyn DraftInterceptor> = Rc::new(Self(Rc::clone(&self.0)));
+        eval_computed_for_draft(scope, id, interceptor)
+    }
+}
+
+/// Detached speculative transaction with copy-on-write staging and STM read-set conflict
+/// verification.
+///
+/// Automatically discards staged writes on `Drop` if not committed.
+pub struct Draft {
+    scope: Scope,
+    overlay: Rc<DraftOverlay>,
+}
+
+impl Draft {
+    /// Creates a new speculative draft reading committed base values (`DraftBase::Committed`).
+    pub fn new(scope: &Scope) -> Self {
+        Self::with_base(scope, DraftBase::Committed)
+    }
+
+    /// Creates a new speculative draft with the chosen [`DraftBase`] mode.
+    pub fn with_base(scope: &Scope, base: DraftBase) -> Self {
+        Self {
+            scope: scope.clone(),
+            overlay: Rc::new(DraftOverlay {
+                state: RefCell::new(DraftState {
+                    base,
+                    closed: false,
+                    writes: BTreeMap::new(),
+                    read_versions: BTreeMap::new(),
+                }),
+            }),
+        }
+    }
+
+    /// Returns the base view mode (`Committed` or `Effective`).
+    #[inline]
+    pub fn base(&self) -> DraftBase {
+        self.overlay.state.borrow().base
+    }
+
+    /// Returns `true` if this draft has already been committed or discarded.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.overlay.state.borrow().closed
+    }
+
+    /// Reads and clones the draft-visible value of an [`Atom<T>`], [`Computed<T>`], or
+    /// [`Signal<T>`], recording atoms in the STM read-set.
+    pub fn get<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, DraftError> {
+        let rc = self.get_rc(sig)?;
+        Ok((*rc).clone())
+    }
+
+    /// Zero-copy `Rc<T>` read inside this draft.
+    pub fn get_rc<T: 'static>(&self, sig: impl Into<Signal<T>>) -> Result<Rc<T>, DraftError> {
+        if self.is_closed() {
+            return Err(DraftError::Closed);
+        }
+        let id = sig.into().id();
+        self.read_any_via_draft(id)?
+            .downcast::<T>()
+            .map_err(|_| DraftError::Core(CoreError::TypeMismatch))
+    }
+
+    fn read_any_via_draft(&self, id: NodeId) -> Result<AnyVal, DraftError> {
+        if self.is_closed() {
+            return Err(DraftError::Closed);
+        }
+        if get_committed_val(&self.scope, id).is_ok() {
+            return self.overlay.read_atom_raw(&self.scope, id);
+        }
+        let interceptor: Rc<dyn DraftInterceptor> =
+            Rc::new(RcDraftInterceptor(Rc::clone(&self.overlay)));
+        eval_computed_for_draft(&self.scope, id, interceptor).map_err(DraftError::from)
+    }
+
+    /// Zero-copy borrow read inside this draft.
+    pub fn with<T: 'static, R>(
+        &self,
+        sig: impl Into<Signal<T>>,
+        f: impl FnOnce(&T) -> R,
+    ) -> Result<R, DraftError> {
+        let rc = self.get_rc(sig)?;
+        Ok(f(&rc))
+    }
+
+    /// Stages a direct write to `atom` inside this draft without affecting the live scope until
+    /// commit.
+    pub fn set<T: 'static>(&mut self, atom: Atom<T>, value: T) -> Result<(), DraftError> {
+        self.overlay.write_atom_raw(atom.id(), Rc::new(value))
+    }
+
+    /// Stages a functional update to `atom` based on its draft-visible value.
+    pub fn update<T: 'static>(
+        &mut self,
+        atom: Atom<T>,
+        updater: impl FnOnce(&T) -> T,
+    ) -> Result<(), DraftError> {
+        let prev = self.overlay.read_atom_raw(&self.scope, atom.id())?;
+        let typed = prev
+            .downcast_ref::<T>()
+            .ok_or(DraftError::Core(CoreError::TypeMismatch))?;
+        let next = updater(typed);
+        self.overlay.write_atom_raw(atom.id(), Rc::new(next))
+    }
+
+    /// Executes `f` while this draft intercepts all `scope.get` / `scope.set` calls transparently.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> Result<R, DraftError> {
+        if self.is_closed() {
+            return Err(DraftError::Closed);
+        }
+        let interceptor: Rc<dyn DraftInterceptor> =
+            Rc::new(RcDraftInterceptor(Rc::clone(&self.overlay)));
+        Ok(with_draft(&self.scope, Some(interceptor), f))
+    }
+
+    /// Commits all staged writes atomically into the scope's committed base without read-set
+    /// verification.
+    pub fn commit(&mut self) -> Result<(), DraftError> {
+        self.commit_impl(false)
+    }
+
+    /// Verifies that every atom (and external source) read during this draft still has the exact
+    /// same version, then atomically commits all staged writes in a single batch.
+    ///
+    /// Returns [`DraftError::StmConflict`] (and discards all staged writes) if any read atom
+    /// changed concurrently.
+    pub fn commit_verified(&mut self) -> Result<(), DraftError> {
+        self.commit_impl(true)
+    }
+
+    fn commit_impl(&mut self, verify_reads: bool) -> Result<(), DraftError> {
+        if self.is_closed() {
+            return Err(DraftError::Closed);
+        }
+
+        if verify_reads {
+            let (base, reads): (DraftBase, Vec<(NodeId, u64)>) = {
+                let st = self.overlay.state.borrow();
+                (
+                    st.base,
+                    st.read_versions.iter().map(|(&k, &v)| (k, v)).collect(),
+                )
+            };
+
+            for (id, expected_ver) in reads {
+                if is_external_node(&self.scope, id) {
+                    poll_external_if_needed(&self.scope, id);
+                }
+                let cur_ver = match base {
+                    DraftBase::Effective => get_effective_val_and_ver(&self.scope, id)?.1,
+                    DraftBase::Committed => get_committed_ver(&self.scope, id)?,
+                };
+                if cur_ver != expected_ver {
+                    self.discard();
+                    return Err(DraftError::StmConflict { node: id });
+                }
+            }
+        }
+
+        let writes = {
+            let mut st = self.overlay.state.borrow_mut();
+            st.closed = true;
+            st.read_versions.clear();
+            core::mem::take(&mut st.writes)
+        };
+
+        if writes.is_empty() {
+            return Ok(());
+        }
+
+        let sc = self.scope.clone();
+        with_draft(&sc, None, || {
+            sc.batch(|| {
+                for (id, val) in writes {
+                    write_atom_base_raw(&sc, id, val);
+                }
+            });
+        });
+
+        Ok(())
+    }
+
+    /// Discards all staged writes and closes this draft (idempotent).
+    pub fn discard(&mut self) {
+        let mut st = self.overlay.state.borrow_mut();
+        if st.closed {
+            return;
+        }
+        st.closed = true;
+        st.writes.clear();
+        st.read_versions.clear();
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(doctest, feature = "std"))]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}

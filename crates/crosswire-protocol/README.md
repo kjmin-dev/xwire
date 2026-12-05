@@ -1,0 +1,11 @@
+# `crosswire-protocol`
+
+Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **open state wire protocols** for [`crosswire-core`](../crosswire-core/README.md) with 100% JSON schema compatibility with [`@xwire/core/protocol`](../../README.md) and [`@xwire/core/ssr`](../../README.md).
+
+## Primitives
+
+- **`WireValue` + `WireCodec`:** Zero-dependency RFC-8259 JSON serializer/parser for cross-language state transfer (`Tauri`, `Axum`, `WebSocket`, `Cloudflare Workers`).
+- **Out-of-order Hydration (`hydratable`, `dehydrate`, `hydrate`, `dehydrate_json`, `hydrate_json`):** Serialize committed base state from a Rust scope and hydrate directly into `@xwire/core/ssr` (or vice versa), with delete-on-consume buffering for lazily registered atoms.
+- **`ExternalSource<T>` & `from_external_source()`:** First-class `F_EXTERNAL` reactive signals with unwatched snapshot polling, lazy subscription attachment, stale post-unsubscribe callback protection, and STM read-verify support.
+- **`SyncAdapter` & `SyncBridge`:** Batched local `StatePatch` emission per scope flush, key filtering, remote echo suppression, and remote patch application that automatically rebases active `crosswire-tx` optimistic layers.
+- **`InspectorHook` & `attach_inspector()`:** Zero-cost multiplexed tracing (`WriteTraceEvent`, `ComputeTraceEvent`, `FlushTraceEvent`, `ErrorSource`).

@@ -1,0 +1,25 @@
+[package]
+name = "crosswire-protocol"
+description = "Open wire protocols, zero-dependency JSON hydration, ExternalSource, SyncBridge, and Inspector hooks compatible with @xwire/core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["reactive", "hydration", "sync", "protocol", "json"]
+categories = ["data-structures", "encoding", "no-std"]
+
+[features]
+default = ["std"]
+std = ["crosswire-core/std"]
+
+[dependencies]
+crosswire-core = { path = "../crosswire-core", version = "0.1.0", default-features = false }
+
+[dev-dependencies]
+crosswire-tx = { path = "../crosswire-tx", version = "0.1.0" }
+
+[lints]
+workspace = true
