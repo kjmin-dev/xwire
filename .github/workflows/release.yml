@@ -137,36 +137,25 @@ jobs:
           name: release-artifacts
           path: release-artifacts
 
-      - name: Check npm registry and publish (or dry-run)
+      - name: Publish @xwire/core via OIDC Trusted Publishing (or dry-run)
         env:
           VERSION: ${{ needs.verify-release.outputs.version }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           tarball="./release-artifacts/xwire-core-${VERSION}.tgz"
-          test -f "$tarball"
-          if npm view "@xwire/core@${VERSION}" version >/dev/null 2>&1; then
-            echo "@xwire/core@${VERSION} is already published on npm; skipping."
-            exit 0
-          fi
-          tag_args=()
-          if [[ "$VERSION" == *-* ]]; then
-            tag_args+=(--tag next)
-          fi
-          if [ -n "$NODE_AUTH_TOKEN" ]; then
-            npmrc="$RUNNER_TEMP/publish.npmrc"
-            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$npmrc"
-            export NPM_CONFIG_USERCONFIG="$npmrc"
-          fi
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            npm publish "$tarball" --provenance --access public "${tag_args[@]}"
+            node ./scripts/publish-npm.ts "$tarball"
           else
-            npm publish "$tarball" --dry-run --access public "${tag_args[@]}"
+            node ./scripts/publish-npm.ts "$tarball" --dry-run
           fi
 
   publish-crates:
     name: Publish crosswire* crates to crates.io
     needs: verify-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -178,8 +167,14 @@ jobs:
         with:
           toolchain: 1.100.0
 
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        id: crates_oidc
+        uses: rust-lang/crates-io-auth-action@v1
+        continue-on-error: true
+
       - name: Publish workspace crates in dependency order (or dry-run)
         env:
+          CRATES_OIDC_TOKEN: ${{ steps.crates_oidc.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then

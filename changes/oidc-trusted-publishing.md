@@ -1,0 +1,1 @@
+- **Release** — Add OIDC Trusted Publishing for both npm (`scripts/publish-npm.ts` direct OIDC token exchange + `--provenance`) and crates.io (`rust-lang/crates-io-auth-action@v1` with automatic post-job token revocation), with dry-run OIDC verification and temporary fallback to static secrets until Trusted Publishers are linked (`docs/RELEASING.md`).
