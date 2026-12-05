@@ -3,10 +3,19 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::fmt;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+// Only identity allocation is shared. All graph state belongs to its scope.
+pub(crate) fn next_scope_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("crosswire: scope identifiers exhausted")
+}
 
 /// Generational arena identifier for a reactive node inside a [`crate::Scope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId {
+    pub(crate) scope_id: usize,
     pub(crate) index: u32,
     pub(crate) generation: u32,
 }
@@ -69,7 +78,7 @@ impl fmt::Display for CoreError {
 
 impl core::error::Error for CoreError {}
 
-/// Lightweight 8-byte `Copy` handle to a writable reactive atom.
+/// Lightweight scope-bound `Copy` handle to a writable reactive atom.
 pub struct Atom<T: 'static> {
     pub(crate) id: NodeId,
     _marker: PhantomData<fn() -> T>,
@@ -123,7 +132,7 @@ impl<T: 'static> fmt::Debug for Atom<T> {
     }
 }
 
-/// Lightweight 8-byte `Copy` handle to a lazy derived reactive computation.
+/// Lightweight scope-bound `Copy` handle to a lazy derived reactive computation.
 pub struct Computed<T: 'static> {
     pub(crate) id: NodeId,
     _marker: PhantomData<fn() -> T>,
@@ -177,7 +186,7 @@ impl<T: 'static> fmt::Debug for Computed<T> {
     }
 }
 
-/// Unified read-only 8-byte `Copy` handle accepted by `get`, `with`, and `subscribe`.
+/// Unified read-only scope-bound `Copy` handle accepted by `get`, `with`, and `subscribe`.
 ///
 /// Both [`Atom<T>`] and [`Computed<T>`] convert into `Signal<T>` via `From`.
 pub struct Signal<T: 'static> {

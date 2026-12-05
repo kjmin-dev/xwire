@@ -129,21 +129,30 @@ impl WireCodec for i32 {
 }
 
 impl WireCodec for u64 {
-    #[inline]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "JSON numbers above i64::MAX must degrade to IEEE-754 f64 per RFC 8259"
-    )]
     fn to_wire(&self) -> WireValue {
-        match i64::try_from(*self) {
-            Ok(i) => WireValue::Int(i),
-            Err(_) => WireValue::Float(*self as f64),
+        // Preserve all bits across JavaScript JSON.parse / JSON.stringify.
+        if *self < 1 << 53 {
+            WireValue::Int(i64::try_from(*self).expect("safe JSON integer"))
+        } else {
+            let mut buf = fmt::NumBuffer::new();
+            WireValue::String(self.format_into(&mut buf).to_owned())
         }
     }
-    #[inline]
+
     fn from_wire(value: &WireValue) -> Result<Self, WireError> {
         match value {
             WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
+            WireValue::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse().map_err(|_| WireError::OutOfRange)
+            }
+            // Older senders encoded the upper half of the range as a float.
+            // Widen before range checking to reject a rounded u64::MAX (2^64).
+            WireValue::Float(f) if *f >= 0.0 && f % 1.0 == 0.0 => {
+                #[expect(clippy::cast_sign_loss, reason = "range checked above")]
+                let integer = *f as u128;
+                Self::try_from(integer).map_err(|_| WireError::OutOfRange)
+            }
+            WireValue::Float(_) => Err(WireError::OutOfRange),
             _ => Err(WireError::TypeMismatch { expected: "u64" }),
         }
     }

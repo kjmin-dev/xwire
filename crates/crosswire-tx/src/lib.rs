@@ -216,102 +216,116 @@ impl OptimisticLayer {
         }
         self.active = false;
         let touched = core::mem::take(&mut self.touched);
-        let seq = self.seq;
-        let sc = self.scope.clone();
+        atomic_writes(&self.scope, &touched, Some(self.seq), server_update)
+    }
+}
 
-        sc.batch(|| {
-            let undo: Rc<RefCell<BTreeMap<NodeId, UndoEntry>>> =
-                Rc::new(RefCell::new(BTreeMap::new()));
-            for &id in &touched {
-                if let (Ok(pb), Ok(pbv), Ok((pe, pev))) = (
-                    get_committed_val(&sc, id),
-                    get_committed_ver(&sc, id),
-                    get_effective_val_and_ver(&sc, id),
-                ) {
-                    undo.borrow_mut().insert(
-                        id,
+// Snapshot all known targets before applying writes. The capture also records writes
+// made re-entrantly and delays publication to inspectors and bridges until success.
+fn atomic_writes<R, E>(
+    sc: &Scope,
+    touched: &[NodeId],
+    remove_layer: Option<u64>,
+    write: impl FnOnce() -> Result<R, E>,
+) -> Result<R, E> {
+    sc.batch(|| {
+        let undo: Rc<RefCell<BTreeMap<NodeId, UndoEntry>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        for &id in touched {
+            if let (Ok(pb), Ok(pbv), Ok((pe, pev))) = (
+                get_committed_val(sc, id),
+                get_committed_ver(sc, id),
+                get_effective_val_and_ver(sc, id),
+            ) {
+                undo.borrow_mut().insert(
+                    id,
+                    UndoEntry {
+                        base_val: pb,
+                        base_ver: pbv,
+                        eff_val: pe,
+                        eff_ver: pev,
+                    },
+                );
+            }
+            if let Some(seq) = remove_layer {
+                strip_layer_intents(sc, id, seq);
+            }
+        }
+
+        let buffered: Rc<RefCell<Vec<WriteRecord>>> = Rc::new(RefCell::new(Vec::new()));
+        let cap_token = alloc_token(sc);
+        let undo_cap = Rc::clone(&undo);
+        let buf_cap = Rc::clone(&buffered);
+        let sc_cap = sc.downgrade();
+        push_write_capture(
+            sc,
+            cap_token,
+            Rc::new(move |id, prev_base, next_base, prev_base_ver| {
+                let Some(sc_cap) = sc_cap.upgrade() else {
+                    return;
+                };
+                {
+                    let mut map = undo_cap.borrow_mut();
+                    map.entry(id).or_insert_with(|| {
+                        let (pe, pev) = get_effective_val_and_ver(&sc_cap, id)
+                            .unwrap_or_else(|_| (Rc::clone(prev_base), prev_base_ver));
                         UndoEntry {
-                            base_val: pb,
-                            base_ver: pbv,
+                            base_val: Rc::clone(prev_base),
+                            base_ver: prev_base_ver,
                             eff_val: pe,
                             eff_ver: pev,
-                        },
-                    );
+                        }
+                    });
                 }
-                strip_layer_intents(&sc, id, seq);
-            }
-
-            let buffered: Rc<RefCell<Vec<WriteRecord>>> = Rc::new(RefCell::new(Vec::new()));
-            let cap_token = alloc_token(&sc);
-            let undo_cap = Rc::clone(&undo);
-            let buf_cap = Rc::clone(&buffered);
-            let sc_cap = sc.clone();
-            push_write_capture(
-                &sc,
-                cap_token,
-                Rc::new(move |id, prev_base, next_base, prev_base_ver| {
-                    {
-                        let mut map = undo_cap.borrow_mut();
-                        map.entry(id).or_insert_with(|| {
-                            let (pe, pev) = get_effective_val_and_ver(&sc_cap, id)
-                                .unwrap_or_else(|_| (Rc::clone(prev_base), prev_base_ver));
-                            UndoEntry {
-                                base_val: Rc::clone(prev_base),
-                                base_ver: prev_base_ver,
-                                eff_val: pe,
-                                eff_ver: pev,
-                            }
-                        });
-                    }
-                    if should_forward_captured_write(&sc_cap) {
-                        buf_cap.borrow_mut().push(WriteRecord {
-                            id,
-                            prev_base: Rc::clone(prev_base),
-                            next_base: Rc::clone(next_base),
-                            prev_base_ver,
-                        });
-                    }
-                }),
-            );
-
-            // RAII rollback guard guarantees atomic restoration on BOTH Err and panic!
-            let guard = DropGuard::new((sc.clone(), cap_token, Rc::clone(&undo)), |(s, tok, u)| {
-                pop_write_capture(&s, tok);
-                let entries = core::mem::take(&mut *u.borrow_mut());
-                for (id, entry) in entries {
-                    restore_atom_snapshot(
-                        &s,
+                if should_forward_captured_write(&sc_cap) {
+                    buf_cap.borrow_mut().push(WriteRecord {
                         id,
-                        entry.base_val,
-                        entry.base_ver,
-                        &entry.eff_val,
-                        entry.eff_ver,
-                    );
+                        prev_base: Rc::clone(prev_base),
+                        next_base: Rc::clone(next_base),
+                        prev_base_ver,
+                    });
                 }
-            });
+            }),
+        );
 
-            let result = server_update();
-            match result {
-                Ok(val) => {
-                    let (s, tok, _u) = DropGuard::dismiss(guard);
-                    pop_write_capture(&s, tok);
-
-                    let writes = core::mem::take(&mut *buffered.borrow_mut());
-                    for w in writes {
-                        emit_captured_write(&sc, w.id, &w.prev_base, &w.next_base, w.prev_base_ver);
-                    }
-                    for id in touched {
-                        let _ = recompute_atom_effective_value(&sc, id);
-                    }
-                    Ok(val)
-                }
-                Err(err) => {
-                    drop(guard);
-                    Err(err)
-                }
+        // RAII rollback guard guarantees atomic restoration on BOTH Err and panic!
+        let guard = DropGuard::new((sc.clone(), cap_token, Rc::clone(&undo)), |(s, tok, u)| {
+            pop_write_capture(&s, tok);
+            let entries = core::mem::take(&mut *u.borrow_mut());
+            for (id, entry) in entries {
+                restore_atom_snapshot(
+                    &s,
+                    id,
+                    entry.base_val,
+                    entry.base_ver,
+                    &entry.eff_val,
+                    entry.eff_ver,
+                );
             }
-        })
-    }
+        });
+
+        let result = write();
+        match result {
+            Ok(val) => {
+                let (s, tok, _u) = DropGuard::dismiss(guard);
+                pop_write_capture(&s, tok);
+
+                let writes = core::mem::take(&mut *buffered.borrow_mut());
+                for w in writes {
+                    emit_captured_write(sc, w.id, &w.prev_base, &w.next_base, w.prev_base_ver);
+                }
+                if remove_layer.is_some() {
+                    for &id in touched {
+                        let _ = recompute_atom_effective_value(sc, id);
+                    }
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                drop(guard);
+                Err(err)
+            }
+        }
+    })
 }
 
 /// RAII wrapper around [`OptimisticLayer`] that automatically calls [`OptimisticLayer::revert`]
@@ -595,6 +609,10 @@ impl Draft {
     /// Stages a direct write to `atom` inside this draft without affecting the live scope until
     /// commit.
     pub fn set<T: 'static>(&mut self, atom: Atom<T>, value: T) -> Result<(), DraftError> {
+        if self.is_closed() {
+            return Err(DraftError::Closed);
+        }
+        get_committed_ver(&self.scope, atom.id())?;
         self.overlay.write_atom_raw(atom.id(), Rc::new(value))
     }
 
@@ -655,10 +673,13 @@ impl Draft {
                 if is_external_node(&self.scope, id) {
                     poll_external_if_needed(&self.scope, id);
                 }
-                let cur_ver = match base {
-                    DraftBase::Effective => get_effective_val_and_ver(&self.scope, id)?.1,
-                    DraftBase::Committed => get_committed_ver(&self.scope, id)?,
+                let version = match base {
+                    DraftBase::Effective => {
+                        get_effective_val_and_ver(&self.scope, id).map(|(_, version)| version)
+                    }
+                    DraftBase::Committed => get_committed_ver(&self.scope, id),
                 };
+                let cur_ver = version.inspect_err(|_| self.discard())?;
                 if cur_ver != expected_ver {
                     self.discard();
                     return Err(DraftError::StmConflict { node: id });
@@ -677,16 +698,23 @@ impl Draft {
             return Ok(());
         }
 
-        let sc = self.scope.clone();
-        with_draft(&sc, None, || {
-            sc.batch(|| {
+        let sc = &self.scope;
+        let targets: Vec<_> = writes.keys().copied().collect();
+        for &id in &targets {
+            get_committed_ver(sc, id)?;
+        }
+        with_draft(sc, None, || {
+            atomic_writes(sc, &targets, None, || {
                 for (id, val) in writes {
-                    write_atom_base_raw(&sc, id, val);
+                    write_atom_base_raw(sc, id, val);
                 }
-            });
-        });
-
-        Ok(())
+                // An equality or intent callback can dispose any target during a write.
+                for &id in &targets {
+                    get_committed_ver(sc, id)?;
+                }
+                Ok(())
+            })
+        })
     }
 
     /// Discards all staged writes and closes this draft (idempotent).

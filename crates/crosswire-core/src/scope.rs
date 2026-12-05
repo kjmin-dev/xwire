@@ -91,6 +91,7 @@ struct InstEntry {
 }
 
 pub(crate) struct ScopeInner {
+    scope_id: usize,
     mode: ScopeMode,
     batch_depth: i32,
     cycle: u64,
@@ -117,6 +118,7 @@ pub(crate) struct ScopeInner {
 impl ScopeInner {
     fn new(mode: ScopeMode) -> Self {
         Self {
+            scope_id: crate::types::next_scope_id(),
             mode,
             batch_depth: if mode == ScopeMode::Ssr {
                 -(1 << 29)
@@ -154,7 +156,7 @@ impl ScopeInner {
     #[inline]
     fn node(&self, id: NodeId) -> Option<&Node> {
         let slot = self.nodes.get(id.index as usize)?;
-        if slot.generation == id.generation {
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
             slot.node.as_ref()
         } else {
             None
@@ -164,7 +166,7 @@ impl ScopeInner {
     #[inline]
     fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         let slot = self.nodes.get_mut(id.index as usize)?;
-        if slot.generation == id.generation {
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
             slot.node.as_mut()
         } else {
             None
@@ -176,6 +178,7 @@ impl ScopeInner {
             let slot = &mut self.nodes[index as usize];
             slot.node = Some(node);
             NodeId {
+                scope_id: self.scope_id,
                 index,
                 generation: slot.generation,
             }
@@ -186,6 +189,7 @@ impl ScopeInner {
                 node: Some(node),
             });
             NodeId {
+                scope_id: self.scope_id,
                 index,
                 generation: 1,
             }
@@ -230,6 +234,9 @@ impl ScopeInner {
         watched: Option<WatchedCallback>,
         unwatched: Option<UnwatchedCallback>,
     ) {
+        if self.node(dep).is_none() {
+            return;
+        }
         let entry = self.hooks.entry(dep).or_insert_with(|| HookEntry {
             watched: Vec::new(),
             unwatched: Vec::new(),
@@ -1497,8 +1504,8 @@ impl Scope {
             };
             if (flags & F_IS_COMPUTED) != 0 {
                 let watched = (flags & F_UNWATCHED) == 0;
-                let mut cur = match &inner.node(id).expect("alive").kind {
-                    NodeKind::Computed(c) => c.deps,
+                let mut cur = match &mut inner.node_mut(id).expect("alive").kind {
+                    NodeKind::Computed(c) => c.deps.take(),
                     _ => None,
                 };
                 while let Some(l_idx) = cur {
@@ -1517,19 +1524,24 @@ impl Scope {
                 inner.unlink_sub_collect(l_idx, &mut pending_hooks);
                 sub_cur = nx;
             }
-            inner.hooks.remove(&id);
             inner.keyed.retain(|_, v| *v != id);
 
             let slot = &mut inner.nodes[id.index as usize];
-            slot.node = None;
+            let disposed = slot.node.take();
             slot.generation = slot.generation.wrapping_add(1).max(1);
             inner.free_nodes.push(id.index);
-            true
+            disposed
         };
+        // Keep the old generation's hooks until its last unwatch event is delivered.
+        let _remove = DropGuard::new(id, |id| {
+            let entry = self.inner.borrow_mut().hooks.remove(&id);
+            drop(entry);
+        });
         if !pending_hooks.is_empty() {
             self.fire_pending_hooks(pending_hooks);
         }
-        disposed
+        drop(disposed);
+        true
     }
 
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the
@@ -1566,8 +1578,15 @@ impl Scope {
                     }
                     if !new_cleanups.is_empty() {
                         let mut inner = self.inner.borrow_mut();
-                        if let Some(e) = inner.hooks.get_mut(&dep) {
-                            e.cleanups.extend(new_cleanups);
+                        if inner.node(dep).is_some_and(|n| n.subs_head.is_some())
+                            && let Some(e) = inner.hooks.get_mut(&dep)
+                        {
+                            e.cleanups.append(&mut new_cleanups);
+                        }
+                        drop(inner);
+                        // A watch callback may have disposed its own signal.
+                        for cleanup in new_cleanups {
+                            cleanup();
                         }
                     }
                 } else {
@@ -2111,6 +2130,7 @@ impl Scope {
                 let next_id = next_idx.and_then(|idx| {
                     let slot = inner.nodes.get(idx as usize)?;
                     Some(NodeId {
+                        scope_id: inner.scope_id,
                         index: idx,
                         generation: slot.generation,
                     })
@@ -2714,11 +2734,14 @@ impl Scope {
     pub(crate) fn register_keyed_atom_impl(&self, key: &str, id: NodeId) {
         let buffered = {
             let mut inner = self.inner.borrow_mut();
-            inner.keyed.insert(String::from(key), id);
             let expected_tid = inner.node(id).and_then(|n| match &n.kind {
                 NodeKind::Atom(a) => Some((*a.val).type_id()),
                 _ => None,
             });
+            if expected_tid.is_none() {
+                return;
+            }
+            inner.keyed.insert(String::from(key), id);
             if let Some(n) = inner.node_mut(id)
                 && let NodeKind::Atom(a) = &mut n.kind
                 && let Some(ext) = a.ext.as_mut()

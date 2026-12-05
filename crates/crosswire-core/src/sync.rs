@@ -21,7 +21,7 @@ type SyncEqFn = Arc<dyn Fn(&dyn Any, &dyn Any) -> bool + Send + Sync>;
 type SyncComputeFn = Arc<dyn Fn(&SyncEvalContext<'_>, Option<&dyn Any>) -> SyncVal + Send + Sync>;
 type SyncEffectFn = Arc<dyn Fn(&dyn Any) + Send + Sync>;
 
-/// Lightweight 8-byte `Copy + Send + Sync` handle to a writable atom in a [`SyncScope`].
+/// Lightweight scope-bound `Copy + Send + Sync` handle to a writable atom in a [`SyncScope`].
 pub struct SyncAtom<T: Send + Sync + 'static> {
     pub(crate) id: NodeId,
     _marker: PhantomData<fn() -> T>,
@@ -75,7 +75,7 @@ impl<T: Send + Sync + 'static> fmt::Debug for SyncAtom<T> {
     }
 }
 
-/// Lightweight 8-byte `Copy + Send + Sync` handle to a derived computation in a [`SyncScope`].
+/// Lightweight scope-bound `Copy + Send + Sync` handle to a derived computation in a [`SyncScope`].
 pub struct SyncComputed<T: Send + Sync + 'static> {
     pub(crate) id: NodeId,
     _marker: PhantomData<fn() -> T>,
@@ -284,6 +284,7 @@ struct SyncNodeSlot {
 }
 
 struct SyncScopeInner {
+    scope_id: usize,
     mode: ScopeMode,
     batch_depth: i32,
     nodes: Vec<SyncNodeSlot>,
@@ -298,6 +299,7 @@ struct SyncScopeInner {
 impl SyncScopeInner {
     fn new(mode: ScopeMode) -> Self {
         Self {
+            scope_id: crate::types::next_scope_id(),
             mode,
             batch_depth: if mode == ScopeMode::Ssr {
                 -(1 << 29)
@@ -317,7 +319,7 @@ impl SyncScopeInner {
     #[inline]
     fn node(&self, id: NodeId) -> Option<&SyncNode> {
         let slot = self.nodes.get(id.index as usize)?;
-        if slot.generation == id.generation {
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
             slot.node.as_ref()
         } else {
             None
@@ -327,7 +329,7 @@ impl SyncScopeInner {
     #[inline]
     fn node_mut(&mut self, id: NodeId) -> Option<&mut SyncNode> {
         let slot = self.nodes.get_mut(id.index as usize)?;
-        if slot.generation == id.generation {
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
             slot.node.as_mut()
         } else {
             None
@@ -339,6 +341,7 @@ impl SyncScopeInner {
             let slot = &mut self.nodes[index as usize];
             slot.node = Some(node);
             NodeId {
+                scope_id: self.scope_id,
                 index,
                 generation: slot.generation,
             }
@@ -349,6 +352,7 @@ impl SyncScopeInner {
                 node: Some(node),
             });
             NodeId {
+                scope_id: self.scope_id,
                 index,
                 generation: 1,
             }
@@ -903,62 +907,73 @@ impl SyncScope {
 
     /// Writes a new value to a [`SyncAtom<T>`].
     pub fn set<T: Send + Sync + 'static>(&self, atom: SyncAtom<T>, value: T) {
-        let id = atom.id;
-        let next_val: SyncVal = Arc::new(value);
-        loop {
-            let (prev_val, prev_ver, eq) = {
-                let inner = self.lock();
-                let Some(n) = inner.node(id) else {
-                    return;
-                };
-                match &n.kind {
-                    SyncNodeKind::Atom(a) => (Arc::clone(&a.val), n.version, Arc::clone(&a.eq)),
-                    _ => return,
-                }
-            };
-
-            if sync_values_equal(&eq, &prev_val, &next_val) {
-                return;
-            }
-
-            let committed = {
-                let mut inner = self.lock();
-                let Some(n) = inner.node_mut(id) else {
-                    return;
-                };
-                if n.version == prev_ver {
-                    if let SyncNodeKind::Atom(a) = &mut n.kind {
-                        a.val = Arc::clone(&next_val);
-                    }
-                    n.version += 1;
-                    let subs_head = n.subs_head;
-                    if let Some(head) = subs_head {
-                        inner.propagate(id, head);
-                    }
-                    Some(inner.batch_depth == 0 && inner.qh.is_some())
-                } else {
-                    None
-                }
-            };
-
-            if let Some(should_flush) = committed {
-                if should_flush {
-                    self.flush_scope();
-                }
-                return;
-            }
-        }
+        let value: SyncVal = Arc::new(value);
+        while self.modify_once(atom.id, |_| Arc::clone(&value)) == Ok(false) {}
     }
 
-    /// Functionally updates a [`SyncAtom<T>`] outside the internal lock.
+    /// Atomically updates an atom. The callback runs unlocked and may run again if
+    /// another writer changes the atom before the result is committed.
     pub fn update<T: Send + Sync + 'static>(
         &self,
         atom: SyncAtom<T>,
-        updater: impl FnOnce(&T) -> T,
+        mut updater: impl FnMut(&T) -> T,
     ) {
-        let prev = self.get_arc(atom);
+        while !self
+            .try_update_once(atom, &mut updater)
+            .expect("crosswire: invalid sync atom")
+        {}
+    }
+
+    /// Runs an updater once, outside the mutex. Returns `Ok(false)` if a competing
+    /// write won and the proposed value was discarded.
+    pub fn try_update_once<T: Send + Sync + 'static>(
+        &self,
+        atom: SyncAtom<T>,
+        updater: impl FnOnce(&T) -> T,
+    ) -> Result<bool, CoreError> {
+        self.modify_once(atom.id, |prev| {
+            Arc::new(updater(prev.downcast_ref::<T>().expect("typed atom")))
+        })
+    }
+
+    fn modify_once(
+        &self,
+        id: NodeId,
+        updater: impl FnOnce(&SyncVal) -> SyncVal,
+    ) -> Result<bool, CoreError> {
+        let (prev, version, eq) = {
+            let inner = self.lock();
+            let node = inner.node(id).ok_or(CoreError::Disposed)?;
+            let SyncNodeKind::Atom(a) = &node.kind else {
+                return Err(CoreError::Disposed);
+            };
+            (Arc::clone(&a.val), node.version, Arc::clone(&a.eq))
+        };
         let next = updater(&prev);
-        self.set(atom, next);
+        let equal = sync_values_equal(&eq, &prev, &next);
+        let should_flush = {
+            let mut inner = self.lock();
+            let node = inner.node_mut(id).ok_or(CoreError::Disposed)?;
+            if node.version != version {
+                return Ok(false);
+            }
+            if equal {
+                return Ok(true);
+            }
+            let SyncNodeKind::Atom(a) = &mut node.kind else {
+                return Err(CoreError::Disposed);
+            };
+            a.val = next;
+            node.version += 1;
+            if let Some(head) = node.subs_head {
+                inner.propagate(id, head);
+            }
+            inner.batch_depth == 0 && inner.qh.is_some()
+        };
+        if should_flush {
+            self.flush_scope();
+        }
+        Ok(true)
     }
 
     /// Coalesces multiple writes into a single glitch-free flush upon return.
@@ -1331,6 +1346,7 @@ impl SyncScope {
                 let next_id = next_idx.and_then(|idx| {
                     let slot = inner.nodes.get(idx as usize)?;
                     Some(NodeId {
+                        scope_id: inner.scope_id,
                         index: idx,
                         generation: slot.generation,
                     })

@@ -551,3 +551,80 @@ fn sync_scope_concurrent_sets_never_strand_queued_effects() {
         );
     }
 }
+
+#[test]
+fn handles_reject_foreign_and_retired_arenas() {
+    let other = Scope::new();
+    let foreign = other.atom(3);
+    let s = Scope::new();
+    let own = s.atom(7);
+    assert_ne!(foreign, own);
+    assert_eq!(s.try_get(foreign), Err(CoreError::Disposed));
+    s.set(foreign, 42);
+    assert!(!s.dispose(foreign));
+    assert_eq!(s.get(own), 7);
+    drop(other);
+    assert_eq!(Scope::new().try_get(foreign), Err(CoreError::Disposed));
+    assert!(s.dispose(own));
+    let replacement = s.atom(9);
+    assert_eq!(replacement.id().index(), own.id().index());
+    assert_eq!(s.try_get(own), Err(CoreError::Disposed));
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_updates_retry_both_writers_without_losing_increments() {
+    use crate::SyncScope;
+    use std::sync::Barrier;
+    let s = SyncScope::new();
+    let a = s.atom(0);
+    let other = SyncScope::new();
+    let foreign = other.atom(9);
+    s.set(foreign, 7);
+    assert_eq!(s.try_get(foreign), Err(CoreError::Disposed));
+    assert_eq!(s.get(a), 0);
+    let barrier = Barrier::new(2);
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| {
+                let mut first = true;
+                s.update(a, |value| {
+                    if first {
+                        first = false;
+                        barrier.wait();
+                    }
+                    value + 1
+                });
+            });
+        }
+    });
+    assert_eq!(s.get(a), 2);
+    assert_eq!(
+        s.try_update_once(a, |value| {
+            s.set(a, 4);
+            value + 1
+        }),
+        Ok(false)
+    );
+    assert_eq!(s.get(a), 4);
+}
+
+#[test]
+fn disposing_a_watched_computed_unlinks_and_runs_reentrant_cleanup_once() {
+    let s = Scope::new();
+    let a = s.atom(0);
+    let c = s.computed(move |cx| cx.get(a) + 1);
+    let weak = s.downgrade();
+    let _hook = s.on_watched(c, move || {
+        let scope = weak.clone();
+        Some(Box::new(move || {
+            scope.upgrade().unwrap().update(a, |n| n + 1);
+        }))
+    });
+    let sub = s.subscribe(c, |_| {});
+    assert!(s.dispose(c));
+    assert!(!s.dispose(c));
+    drop(sub);
+    assert_eq!(s.get(a), 1);
+    assert_eq!(sub_link_count(&s, a.id()), 0);
+}

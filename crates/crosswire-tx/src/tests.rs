@@ -189,3 +189,53 @@ fn draft_committed_vs_effective_base_mode_with_active_optimistic_layer() {
     layer.revert();
     assert_eq!(scope.get(counter), 100);
 }
+
+#[test]
+fn disposed_write_target_aborts_entire_draft() {
+    for verified in [false, true] {
+        let s = Scope::new();
+        let a = s.atom(0);
+        let b = s.atom(0);
+        let mut draft = Draft::new(&s);
+        draft.set(a, 1).unwrap();
+        draft.set(b, 2).unwrap();
+        assert!(s.dispose(b));
+        let replacement = s.atom(10);
+        let result = if verified {
+            draft.commit_verified()
+        } else {
+            draft.commit()
+        };
+        assert_eq!(
+            result,
+            Err(DraftError::Core(crosswire_core::CoreError::Disposed))
+        );
+        assert!(draft.is_closed());
+        assert_eq!((s.get(a), s.get(replacement)), (0, 10));
+    }
+}
+
+#[test]
+fn disposal_during_draft_commit_rolls_back_without_notification() {
+    let scope = Scope::new();
+    let b = scope.atom(0);
+    let weak = scope.downgrade();
+    let a = scope.atom_with_eq(
+        0,
+        crosswire_core::AtomOptions::new().equals(move |old, new| {
+            if *new == 1 {
+                weak.upgrade().unwrap().dispose(b);
+            }
+            old == new
+        }),
+    );
+    let _sub = scope.subscribe(a, |_| panic!("subscriber saw a rolled back write"));
+    let mut draft = Draft::new(&scope);
+    draft.set(b, 2).unwrap();
+    draft.set(a, 1).unwrap();
+    assert_eq!(
+        draft.commit(),
+        Err(DraftError::Core(crosswire_core::CoreError::Disposed))
+    );
+    assert_eq!(scope.get(a), 0);
+}

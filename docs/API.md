@@ -191,15 +191,17 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 
 - **Single-threaded arena (`Scope`, `no_std + alloc`):**
   - `Scope::new()`, `Scope::ssr()`, `Scope::with_mode(ScopeMode)`
-  - `scope.atom(val)` / `scope.atom_with_options(val, AtomOptions)` -> `Atom<T>` (8-byte `Copy` generational handle)
-  - `scope.computed(|cx| ...)` / `scope.computed_with_options(...)` -> `Computed<T>` (8-byte `Copy`)
+  - `scope.atom(val)` / `scope.atom_with_options(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle)
+  - `scope.computed(|cx| ...)` / `scope.computed_with_options(...)` -> `Computed<T>` (scope-bound `Copy`)
   - Zero-`Clone` reads: `scope.with(sig, |v| ...)`, `scope.get_rc(sig)`, plus `scope.get(sig)` (`T: Clone`), `scope.try_get(sig) -> Result<T, CoreError>`
   - Writes & batching: `scope.set(atom, val)`, `scope.update(atom, |v| ...)`, `scope.batch(|| ...)`, `scope.untracked(|| ...)`
   - Lifecycle & RAII guards (`#[must_use]`): `scope.subscribe(sig, |v| ...) -> Subscription`, `scope.on_watched(sig, ...) -> HookGuard`, `scope.on_unwatched(sig, ...) -> HookGuard`
   - Weak back-references: `scope.downgrade() -> WeakScope` (mandatory inside scope-owned closures to prevent `Rc` cycles)
+- Handles identify their owning arena. A foreign or disposed handle returns `CoreError::Disposed` on fallible reads. Scope identity allocation requires pointer-width atomic compare-and-swap.
 - **Thread-safe arena (`SyncScope`, `feature = "sync"`, `Send + Sync`):**
   - `SyncScope::new()`, `SyncScope::ssr()`, `sync.atom(val) -> SyncAtom<T>`, `sync.computed(|cx| ...) -> SyncComputed<T>`
   - `sync.get`, `sync.try_get`, `sync.get_arc`, `sync.with`, `sync.set`, `sync.update`, `sync.batch`, `sync.subscribe -> SyncSubscription`
+  - `sync.update(atom, updater)` retries its `FnMut` callback on a version conflict. Use `sync.try_update_once(atom, updater)` for a consuming or side-effecting callback and handle `Ok(false)` when another writer wins.
   - Every user callback executes strictly outside the internal mutex with optimistic concurrency validation on `pull()` and `update_computed()`.
 - **Errors:** `CoreError::{Cycle, Disposed, TypeMismatch}` (unconditional `core::error::Error`).
 
@@ -219,6 +221,7 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 
 ## 13. `crosswire-protocol`
 
+- The `u64` codec emits JSON numbers through `2^53 − 1` and decimal strings above it. JavaScript consumers can pass either representation to `BigInt`. Rust also accepts earlier integer encodings and integral floats within range.
 - **Zero-dep RFC-8259 JSON Codec:** `WireValue::{Null, Bool, Int(i64), Float(f64), String(String), Array(Vec<WireValue>), Object(BTreeMap<String, WireValue>)}` with deterministic sorted-key `to_json()` and strict `from_json()` (`JsonError`), plus `WireCodec` trait (`bool`, `i64`, `u64`, `f64`, `String`, `Option<T>`, `Vec<T>`, `WireValue`).
 - **SSR Hydration:** `hydratable(&scope, key, initial)`, `register_hydratable`, `dehydrate(&scope)`, `dehydrate_json(&scope)`, `hydrate(&scope, state)`, `hydrate_json(&scope, json)`.
 - **External Sources:** `from_external_source(&scope, source)` / `from_external_source_with_eq` implementing `ExternalSource<T>`.

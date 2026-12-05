@@ -67,6 +67,7 @@ interface ConformanceSpec {
   stmDraftCases: StmDraftCase[];
   collectionTopKCases: CollectionCase[];
   wireFixtures: {
+    unsignedJson: string;
     hydratedJson: string;
     statePatchesJson: string;
     nestedEscapedJson: string;
@@ -210,6 +211,18 @@ export function test20CrossLanguageConformanceSpec(): void {
   const normalized: Record<string, unknown> = {};
   for (const k of sortedKeys) normalized[k] = dehydrated[k];
   assert.strictEqual(JSON.stringify(normalized), spec.wireFixtures.hydratedJson);
+
+  const unsignedScope = createScope();
+  hydrate(unsignedScope, JSON.parse(spec.wireFixtures.unsignedJson) as Record<string, unknown>);
+  const firstString = hydratable('firstString', '', { scope: unsignedScope });
+  const max = hydratable('max', '', { scope: unsignedScope });
+  const safe = hydratable('safe', 0, { scope: unsignedScope });
+  const upper = hydratable('upper', '', { scope: unsignedScope });
+  assert.strictEqual(BigInt(firstString.get()), 2n ** 53n);
+  assert.strictEqual(BigInt(max.get()), 2n ** 64n - 1n);
+  assert.strictEqual(safe.get(), Number.MAX_SAFE_INTEGER);
+  assert.strictEqual(BigInt(upper.get()), 2n ** 63n);
+  assert.strictEqual(JSON.stringify(dehydrate(unsignedScope)), spec.wireFixtures.unsignedJson);
 
   const patches = JSON.parse(spec.wireFixtures.statePatchesJson) as StatePatch[];
   assert.strictEqual(patches.length, 2);

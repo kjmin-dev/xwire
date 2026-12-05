@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crosswire::prelude::*;
 
-const SPEC_JSON: &str = include_str!("../../../spec/conformance.json");
+const SPEC_JSON: &str = include_str!("conformance.json");
 
 #[test]
 fn conformance_optimistic_rebase_vectors() {
@@ -306,4 +306,26 @@ fn conformance_wire_json_fixtures() {
     assert!(nested_scope.get(meta).as_object().is_some());
     assert_eq!(nested_scope.get(unicode), "한글/Ω");
     assert_eq!(dehydrate_json(&nested_scope), nested_json);
+}
+
+#[test]
+fn conformance_unsigned_hydration_is_lossless() {
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    let fixtures = root.as_object().unwrap()["wireFixtures"]
+        .as_object()
+        .unwrap();
+    let json = fixtures["unsignedJson"].as_str().unwrap();
+    let scope = Scope::new();
+    let upper = hydratable(&scope, "upper", 0u64);
+    hydrate_json(&scope, json).unwrap();
+    assert_eq!(scope.get(upper), 1 << 63);
+    for (key, expected) in [
+        ("safe", (1 << 53) - 1),
+        ("firstString", 1 << 53),
+        ("max", u64::MAX),
+    ] {
+        let atom = hydratable(&scope, key, 0u64);
+        assert_eq!(scope.get(atom), expected);
+    }
+    assert_eq!(dehydrate_json(&scope), json);
 }

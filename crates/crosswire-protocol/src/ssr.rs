@@ -104,6 +104,9 @@ pub fn register_hydratable<T: WireCodec + 'static>(
     atom: Atom<T>,
     key: impl Into<String>,
 ) {
+    if get_committed_val(scope, atom.id()).is_err() {
+        return;
+    }
     let key = key.into();
     let reg = WireRegistry::for_scope(scope);
     reg.register_codec::<T>(atom.id());
