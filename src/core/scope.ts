@@ -477,7 +477,9 @@ function _drain(scope: ScopeImpl): number {
     if (hooks !== undefined && hooks.size > 0) {
       for (const fn of hooks) {
         hooks.delete(fn);
+        scope._dp = 1;
         fn();
+        scope._dp = 2;
       }
       continue;
     }
@@ -490,7 +492,11 @@ function _drain(scope: ScopeImpl): number {
       const link = eff._d;
       const tgt = link.d;
       const tf = tgt.flags;
-      if ((tf & (F_DIRTY | F_PENDING)) !== 0) pull(tgt as ComputedNode<any>, tf, scope);
+      if ((tf & (F_DIRTY | F_PENDING)) !== 0) {
+        scope._dp = 0;
+        pull(tgt as ComputedNode<any>, tf, scope);
+        scope._dp = 2;
+      }
       if ((eff.flags & F_DISPOSED) === 0 && link.v !== tgt._version) {
         link.v = tgt._version;
         count++;
@@ -500,9 +506,16 @@ function _drain(scope: ScopeImpl): number {
   }
 }
 
-function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
+function reportDrainErr(scope: ScopeImpl, err: unknown): void {
+  const dp = scope._dp;
+  scope._dp = 2;
+  if (dp === 0) return;
   const onErr = scope._inst?.onError;
-  if (onErr !== undefined) onErr(firstErr, 'effect');
+  if (onErr !== undefined) onErr(err, dp === 1 ? 'flushHook' : 'effect');
+}
+
+function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
+  reportDrainErr(scope, firstErr);
   let count = 0;
   while (
     scope._qh !== undefined ||
@@ -511,7 +524,7 @@ function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
     try {
       count += _drain(scope);
     } catch (e) {
-      if (onErr !== undefined) onErr(e, 'effect');
+      reportDrainErr(scope, e);
     }
   }
   return count;
@@ -520,7 +533,9 @@ function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
 export function flushScope(scope: ScopeImpl): void {
   scope._batchDepth++;
   const prevSub = scope._sub;
+  const prevDp = scope._dp;
   scope._sub = undefined;
+  scope._dp = 2;
   let count = 0;
   try {
     count = _drain(scope);
@@ -529,6 +544,7 @@ export function flushScope(scope: ScopeImpl): void {
     throw err;
   } finally {
     scope._sub = prevSub;
+    scope._dp = prevDp;
     scope._batchDepth--;
     const inst = scope._inst;
     if (inst !== undefined && inst.onFlush !== undefined) inst.onFlush(count);
@@ -740,6 +756,7 @@ export class ScopeImpl implements ReactiveScope {
   declare _keyed: Map<string, AtomNode<any>> | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
   declare _inst: ScopeInstrumentation | undefined;
+  declare _dp: number;
 
   constructor(options?: ScopeOptions) {
     const isSsr = options?.mode === 'ssr';
@@ -756,6 +773,7 @@ export class ScopeImpl implements ReactiveScope {
     this._keyed = undefined;
     this._hydrated = undefined;
     this._inst = undefined;
+    this._dp = 2;
   }
 
   atom<T>(initial: T, options?: AtomOptions<T>): AtomNode<T> {

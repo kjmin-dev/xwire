@@ -184,7 +184,8 @@ function getSelectorProxy<T extends Record<string, any>>(s: ObjectStoreImpl<T>):
 }
 
 function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next: T): void {
-  if (Object.is(s._d, next)) return;
+  const prev = s._d;
+  if (Object.is(prev, next)) return;
   s._d = next;
   s._sh = true;
 
@@ -209,7 +210,11 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
           continue;
         }
         const nextVal = (next as any)[k];
+        const prevVer = a._version;
         a.setValue(nextVal);
+        if (a._version === prevVer && Object.hasOwn(prev, k) !== Object.hasOwn(next, k)) {
+          emitAtom(a, a._val);
+        }
         if (a._ext !== undefined && !Object.is((s._d as any)[k], a._val)) {
           if (s._sh) {
             s._d = { ...s._d };
@@ -292,13 +297,17 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
           this._sh = false;
         }
         writeProp(this._d, k, undefined);
-        bumpRoot(this);
+        this._sc.batch(() => {
+          emitAtom(atom, atom._val);
+          bumpRoot(this);
+        });
       }
       return;
     }
 
     const prev = (this._d as any)[k];
-    if (Object.is(prev, value) && Object.hasOwn(this._d, k)) return;
+    const hadKey = Object.hasOwn(this._d, k);
+    if (Object.is(prev, value) && hadKey) return;
     if (this._sh) {
       this._d = { ...this._d };
       this._sh = false;
@@ -307,15 +316,18 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
 
     if (atom !== undefined) {
       const rv = this._rv;
+      const notifyPresence = !hadKey && Object.is(atom._val, value);
       if (rv._subs !== undefined) {
         this._sc.batch(() => {
-          atom.setValue(value);
+          if (notifyPresence) emitAtom(atom, value);
+          else atom.setValue(value);
           emitAtom(rv, rv._val + 1);
         });
       } else {
         rv._val++;
         rv._version++;
-        atom.setValue(value);
+        if (notifyPresence) emitAtom(atom, value);
+        else atom.setValue(value);
       }
       return;
     }

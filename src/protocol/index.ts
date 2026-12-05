@@ -9,6 +9,7 @@ import {
   resolveScope,
   runUntracked,
   scheduleFlushHook,
+  setBaseInstrumentation,
   writeAtomBase,
   type ScopeInstrumentation,
 } from '../core/internal.ts';
@@ -138,6 +139,7 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
 
   override get(): TView {
     const sc = this._scope;
+    if (sc._draft) return sc._draft.readAtom(this);
     if (!this._lv) {
       const snap = runUntracked(sc, () => this._src.getSnapshot());
       const eq = this._eq;
@@ -228,9 +230,9 @@ function syncHub(sc: ScopeImpl, hub: InstHub): void {
 
   if (!hub.w.length && !hub.c.length && !hub.f.length && !hub.e.length) {
     _hubs.delete(sc);
-    if (sc._inst === inst) sc._inst = undefined;
+    setBaseInstrumentation(sc, undefined);
   } else {
-    sc._inst = inst;
+    setBaseInstrumentation(sc, inst);
   }
 }
 
