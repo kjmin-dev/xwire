@@ -184,33 +184,19 @@ function getSelectorProxy<T extends Record<string, any>>(s: ObjectStoreImpl<T>):
   return px;
 }
 
-function hasActiveIntents<T extends Record<string, any>>(s: ObjectStoreImpl<T>): boolean {
+function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl<T>): T {
   const as = s._as;
+  let copy: Record<PropertyKey, unknown> | undefined;
   for (let i = 0; i < as.length; i++) {
     const ext = as[i]!._ext;
     if (ext !== undefined && ext.intents !== undefined && ext.intents.length > 0) {
-      return true;
+      copy ??= { ...s._d };
+      writeProp(copy, s._ks[i]!, ext.baseVal);
     }
   }
-  return false;
-}
-
-function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl<T>): T {
-  if (!hasActiveIntents(s)) {
-    s._sh = true;
-    return s._d;
-  }
-  const copy = { ...s._d } as Record<PropertyKey, unknown>;
-  const ks = s._ks;
-  const as = s._as;
-  for (let i = 0; i < as.length; i++) {
-    const a = as[i]!;
-    const ext = a._ext;
-    if (ext !== undefined && ext.intents !== undefined && ext.intents.length > 0) {
-      writeProp(copy, ks[i]!, ext.baseVal);
-    }
-  }
-  return copy as T;
+  if (copy !== undefined) return copy as T;
+  s._sh = true;
+  return s._d;
 }
 
 function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next: T): void {
@@ -250,9 +236,16 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
           continue;
         }
         const nextVal = (next as any)[k];
+        if (nextVal !== undefined && a._ext === undefined && Object.is(a._val, nextVal)) {
+          continue;
+        }
         const prevVer = a._version;
         a.setValue(nextVal);
-        if (a._version === prevVer && Object.hasOwn(prev, k) !== Object.hasOwn(next, k)) {
+        if (
+          nextVal === undefined &&
+          a._version === prevVer &&
+          Object.hasOwn(prev, k) !== Object.hasOwn(next, k)
+        ) {
           emitAtom(a, a._val);
         }
         if (a._ext !== undefined && !Object.is((s._d as any)[k], a._val)) {
@@ -375,7 +368,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
     }
 
     if (atom !== undefined && atom._ext !== undefined && atom._ext.onValueChange !== undefined) {
-      const hadKey = Object.hasOwn(this._d, k);
+      const hadKey = value !== undefined || Object.hasOwn(this._d, k);
       atom.setValue(value);
       if (!hadKey && value === undefined && !Object.hasOwn(this._d, k)) {
         const onSW = this._sc._inst?.onStoreWrite;
@@ -397,7 +390,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
     }
 
     const prev = (this._d as any)[k];
-    const hadKey = Object.hasOwn(this._d, k);
+    const hadKey = prev !== undefined || Object.hasOwn(this._d, k);
     if (Object.is(prev, value) && hadKey) return;
     const onSW = this._sc._inst?.onStoreWrite;
     const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;

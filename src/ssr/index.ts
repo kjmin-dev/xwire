@@ -1,5 +1,7 @@
 import {
+  AtomNode,
   ScopeImpl,
+  flushScope,
   readSignalCommitted,
   registerKeyedSignal,
   resolveDepNode,
@@ -68,7 +70,12 @@ export function dehydrate(scope?: ReactiveScope): HydratedState {
   const keyed = sc._keyed;
   if (keyed !== undefined) {
     for (const [k, sig] of keyed) {
-      const val = readSignalCommitted(sc, sig);
+      const val =
+        sig instanceof AtomNode
+          ? sig._ext !== undefined
+            ? sig._ext.baseVal
+            : sig._val
+          : readSignalCommitted(sc, sig);
       if (k === '__proto__') {
         Object.defineProperty(out, k, {
           value: val,
@@ -94,23 +101,37 @@ export function hydrate(
   const sc = isScope ? scopeOrData : resolveScope();
   const data = isScope ? maybeData : (scopeOrData as HydratedState);
   if (data == null) return;
-  sc.batch(() => {
+  const prevD = sc._draft;
+  sc._draft = undefined;
+  sc._batchDepth++;
+  try {
     const keys = Object.keys(data);
     const keyed = sc._keyed;
+    let hyd = sc._hydrated;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i]!;
-      if (!Object.hasOwn(data, k)) continue;
       const val = data[k];
       const sig = keyed?.get(k);
       if (sig !== undefined) {
-        const hyd = sc._hydrated;
         if (hyd !== undefined && hyd.delete(k) && hyd.size === 0) {
-          sc._hydrated = undefined;
+          sc._hydrated = hyd = undefined;
         }
-        writeSignalBase(sc, sig, val);
+        if (sig instanceof AtomNode) {
+          AtomNode.prototype.setValue.call(sig, val);
+        } else {
+          writeSignalBase(sc, sig, val);
+        }
       } else {
-        (sc._hydrated ??= new Map()).set(k, val);
+        (hyd ??= sc._hydrated = new Map()).set(k, val);
       }
     }
-  });
+  } finally {
+    sc._draft = prevD;
+    if (
+      !--sc._batchDepth &&
+      (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
+    ) {
+      flushScope(sc);
+    }
+  }
 }

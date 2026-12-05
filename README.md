@@ -11,15 +11,15 @@ Pure erasable TypeScript with zero runtime dependencies — publishes ES2023 ESM
 Empirically designed and benchmarked head-to-head against `@tanstack/store@0.11.3` across **both V8 (`Node v26.14.0`) and JavaScriptCore (`Bun 1.3.11`)** ([full methodology & data](docs/BENCHMARKS.md)):
 
 - **15/15 Correctness & GC Gates PASS** on both V8 and JSC (fixes `@tanstack/store`'s `set(undefined)` no-op, uncaught `flush()` queue poisoning, SSR global `batchDepth` leakage, unwatched `computed` GC retention leak, and nested `C1 -> a -> C2(a) -> a` duplicate links).
-- **Zero-Global `ReactiveScope`:** Per-request SSR/Edge isolation + out-of-order `dehydrate()` / `hydrate()` (`~1.91–2.03 ms` for 500 isolated scopes).
-- **GC-Safe Unwatched Computeds Without `O(V+E)` Cliffs:** Forward-only unwatched links promote lazily to bidirectional watched links on `subscribe()` and cascade `unwatch` upstream on teardown — `64/64` `WeakRef` GC collection with `~19–30 ns` unwatched reads under 50k unrelated writes.
-- **Rebaseable Optimistic Layers + STM Drafts (`@xwire/core/transactions`):** Overlapping optimistic intents auto-rebase on concurrent server pushes (zero lost updates), support surgical single-layer `revert()`, zero-flicker atomic `settle()`, `AbortSignal` cleanup, and STM `commit({ verifyReads: true })` at `~0.54–0.58 µs/cycle` with zero hot-path overhead.
+- **Zero-Global `ReactiveScope`:** Per-request SSR/Edge isolation + out-of-order `dehydrate()` / `hydrate()` (`~1.96–2.25 ms` for 500 isolated scopes).
+- **GC-Safe Unwatched Computeds Without `O(V+E)` Cliffs:** Forward-only unwatched links promote lazily to bidirectional watched links on `subscribe()` and cascade `unwatch` upstream on teardown — `64/64` `WeakRef` GC collection with `~18–25 ns` unwatched reads under 50k unrelated writes.
+- **Rebaseable Optimistic Layers + STM Drafts (`@xwire/core/transactions`):** Overlapping optimistic intents auto-rebase on concurrent server pushes (zero lost updates), support surgical single-layer `revert()`, zero-flicker atomic `settle()`, `AbortSignal` cleanup, and STM `commit({ verifyReads: true })` at `~0.25–0.32 µs/cycle` (`3.15M–4.03M cycles/s`) with zero hot-path overhead.
 - **Fine-Grained State Decomposition (`@xwire/core/optics`, `@xwire/core/object`, `@xwire/core/compat`):**
-  - `createAtomMap`: `O(1)` keyed atoms (`23–58 ns` rotating 1,000 keys, `1.6x–3.7x` faster than decomposed `@tanstack/store`).
+  - `createAtomMap`: `O(1)` keyed atoms (`19–59 ns` rotating 1,000 keys, `1.5x–4.1x` faster than decomposed `@tanstack/store`).
   - `focus(root, ...path)`: Recursive `DeepPath<T>` / `DeepValue<T, P>` subscribable `ComputedNode` lens.
-  - `createObjectStore`: Lazy key allocation, `O(1)` swap-remove pruning, and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore` (`451x–961x` faster `setKey` than monolithic store).
-- **Incremental Collections (`@xwire/core/collections`):** Generalized 2-level Chunked Sorted Block Index + `O(1)` Top-K boundary pruning delivering reactive `col.topK(k)` signals (`0.21–0.51 µs/update` on 50,000 rows — `4,199x–8,848x` faster than full filter+sort).
-- **3.4x–4.3x Less Heap Memory:** `369 B` (V8) / `400 B` (JSC, 7 objects) per `atom + subscriber` pair vs `1,120–1,648 B` (23–30 objects) in `@tanstack/store`.
+  - `createObjectStore`: Lazy key allocation, `O(1)` swap-remove pruning, and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore` (`549x–1,367x` faster `setKey` and `1.7x–2.1x` faster wholesale `set()` than monolithic store).
+- **Incremental Collections (`@xwire/core/collections`):** Generalized 2-level Chunked Sorted Block Index + `O(1)` Top-K boundary pruning delivering reactive `col.topK(k)` signals (`0.21–0.45 µs/update` on 50,000 rows — `4,511x–8,891x` faster than full filter+sort).
+- **3.4x–4.3x Less Heap Memory:** `370 B` (V8) / `400 B` (JSC, 7 objects) per `atom + subscriber` pair vs `1,120–1,648 B` (23–30 objects) in `@tanstack/store`.
 
 ---
 
@@ -253,20 +253,20 @@ Measured on Apple M1 (`darwin/arm64`) against real `@tanstack/store@0.11.3` (`ta
 | Benchmark | `@xwire/core` (V8 / JSC) | `tanstack-atom` (V8 / JSC) | `tanstack-store` (V8 / JSC) | Speedup (`@xwire/core` vs TanStack) |
 | :--- | :---: | :---: | :---: | :--- |
 | **Correctness & GC Gates** | **15/15 PASS** | 7/12 (5 FAIL) | 7/12 (5 FAIL) | Fixes 5 correctness/GC bugs |
-| **B1** Single R/W (`ns/op`) | **45.98** / **33.15** | 48.38 / 51.61 | 48.24 / 69.70 | **1.05x** (V8) · **1.56x–2.10x** (JSC) |
-| **B2a** 1k-field `set()` rot (`µs`) | 271.36 / **101.74** | **166.51** / 120.31 | 187.78 / 121.25 | 0.61x–0.69x (V8) · **1.18x–1.19x** (JSC) |
-| **B2b** 1k-field `setKey()` rot (`ns`) | **387.2** / **126.7** | 189,214 / 118,233 | 174,603 / 121,730 | **451x–489x** (V8) · **933x–961x** (JSC) |
-| **B2c** 1k `AtomMap` / Array (`ns`) | **58.4 / 24.6** · **39.2 / 23.0** | 95.4 / 75.1 · 72.3 / 55.0 | 113.2 / 90.9 · 92.2 / 73.5 | **1.63x–3.70x** (V8) · **1.84x–3.20x** (JSC) |
-| **B3a** Diamond-50 Prop (`µs`) | 5.16 / **3.82** | **4.38** / 3.95 | 4.94 / 3.99 | 0.85x–0.96x (V8) · **1.03x–1.04x** (JSC) |
-| **B3b** Diamond-50 Cutoff (`ns`) | 1,735 / **1,374** | 1,713 / 1,523 | **1,655** / 1,511 | 0.95x–0.99x (V8) · **1.10x–1.11x** (JSC) |
-| **B3c** Unwatched + 50k Unrel (`ns`) | **30.46** / **18.72** *(0 leaks)* | 36.37 / 45.95 *(leaks 65)* | 45.24 / 64.47 *(leaks 65)* | **1.19x–1.49x** (V8) · **2.45x–3.44x** (JSC) |
-| **B4** Dynamic Dep Flip (`ns`) | **134.74** / **105.64** | 151.60 / 158.58 | 196.56 / 196.53 | **1.13x–1.46x** (V8) · **1.50x–1.86x** (JSC) |
-| **B5** 10k Sub Churn (`ns` [p95]) | **43.8** [59] / **31.7** [164] | 112.3 [270] / 75.4 [290] | 134.8 [443] / 270.4 [459] | **2.6x–3.1x** (V8) · **2.4x–8.5x** (JSC) |
-| **B6** Batch 1k Writes (`µs`) | **13.80** / **11.56** | 36.79 / 21.83 | 41.44 / 37.86 | **2.67x–3.00x** (V8) · **1.89x–3.28x** (JSC) |
-| **B7** Optimistic Rebase (`µs/cyc`) | **0.577** / **0.540** | N/A | N/A | 1.73M–1.85M cycles/s |
-| **B8** SSR 500 Scopes (`ms`) | **2.03** / **1.91** | N/A (FAIL) | N/A (FAIL) | 3.8–4.1 µs/scope |
-| **B9b** 50k Rand Row Update (`µs`) | **0.509** / **0.208** | 2,404 / 1,842 | 2,138 / 1,818 | **4,199x–4,722x** (V8) · **8,733x–8,848x** (JSC) |
-| **B10** 10k+10k Heap (`B/pair`) | **368.9** / **400** *(7 obj)* | 1,242 / 1,120 *(23 obj)* | 1,579 / 1,648 *(30 obj)* | **3.37x–4.28x** less RAM (V8) · **2.8x–4.1x** (JSC) |
+| **B1** Single R/W (`ns/op`) | **42.03** / **28.72** | 48.35 / 54.03 | 50.61 / 67.19 | **1.15x–1.20x** (V8) · **1.88x–2.34x** (JSC) |
+| **B2a** 1k-field `set()` rot (`µs`) | **82.39** / **69.98** | 171.04 / 118.48 | 168.99 / 123.00 | **2.05x–2.08x** (V8) · **1.69x–1.76x** (JSC) |
+| **B2b** 1k-field `setKey()` rot (`ns`) | **305.8** / **113.9** | 167,993 / 155,636 | 203,875 / 120,205 | **549x–667x** (V8) · **1,056x–1,367x** (JSC) |
+| **B2c** 1k `AtomMap` / Array (`ns`) | **58.8 / 28.4** · **36.6 / 18.9** | 88.8 / 66.9 · 72.9 / 58.5 | 102.7 / 89.3 · 96.5 / 77.2 | **1.51x–3.15x** (V8) · **1.99x–4.09x** (JSC) |
+| **B3a** Diamond-50 Prop (`µs`) | 5.16 / **3.65** | **4.36** / 3.78 | 4.50 / 4.08 | 0.84x–0.87x (V8) · **1.03x–1.12x** (JSC) |
+| **B3b** Diamond-50 Cutoff (`ns`) | 1,787 / **1,291** | 1,594 / 1,519 | **1,558** / 1,566 | 0.87x–0.89x (V8) · **1.18x–1.21x** (JSC) |
+| **B3c** Unwatched + 50k Unrel (`ns`) | **24.62** / **17.66** *(0 leaks)* | 28.99 / 43.97 *(leaks 65)* | 44.87 / 65.81 *(leaks 65)* | **1.18x–1.82x** (V8) · **2.49x–3.73x** (JSC) |
+| **B4** Dynamic Dep Flip (`ns`) | **137.52** / **95.27** | 139.03 / 156.25 | 186.02 / 219.90 | **1.01x–1.35x** (V8) · **1.64x–2.31x** (JSC) |
+| **B5** 10k Sub Churn (`ns` [p95]) | **43.1** [59] / **31.8** [114] | 102.3 [179] / 111.1 [316] | 123.9 [373] / 251.5 [623] | **2.4x–2.9x** (V8) · **3.5x–7.9x** (JSC) |
+| **B6** Batch 1k Writes (`µs`) | **14.06** / **10.86** | 31.69 / 21.63 | 41.38 / 40.57 | **2.25x–2.94x** (V8) · **1.99x–3.74x** (JSC) |
+| **B7** Optimistic Rebase (`µs/cyc`) | **0.317** / **0.248** | N/A | N/A | 3.15M–4.03M cycles/s |
+| **B8** SSR 500 Scopes (`ms`) | **1.96** / **2.25** | N/A (FAIL) | N/A (FAIL) | 3.9–4.5 µs/scope |
+| **B9b** 50k Rand Row Update (`µs`) | **0.448** / **0.214** | 2,124 / 1,832 | 2,023 / 1,899 | **4,511x–4,736x** (V8) · **8,576x–8,891x** (JSC) |
+| **B10** 10k+10k Heap (`B/pair`) | **369.5** / **400** *(7 obj)* | 1,243 / 1,120 *(23 obj)* | 1,579 / 1,648 *(30 obj)* | **3.36x–4.27x** less RAM (V8) · **2.8x–4.1x** (JSC) |
 
 ---
 
