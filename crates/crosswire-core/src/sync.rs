@@ -882,71 +882,71 @@ impl SyncScope {
         id: NodeId,
         frame: Option<&EvalFrame<'_>>,
     ) -> Result<(SyncVal, u64), CoreError> {
-        let (is_atom, flags) = {
+        {
             let inner = self.lock();
             let node = inner.node(id).ok_or(CoreError::Disposed)?;
             match &node.kind {
                 SyncNodeKind::Atom(a) => return Ok((Arc::clone(&a.val), node.version)),
-                SyncNodeKind::Computed(_) => (false, node.flags),
+                SyncNodeKind::Computed(c) => {
+                    if (node.flags & F_CHECK_MASK) == 0
+                        && let Some(val) = &c.val
+                    {
+                        return Ok((Arc::clone(val), node.version));
+                    }
+                }
                 SyncNodeKind::Effect(_) => return Err(CoreError::Disposed),
             }
-        };
-        let _ = is_atom;
-
-        if (flags & F_CHECK_MASK) != 0 {
-            self.pull(id, flags, frame)?;
         }
 
-        let inner = self.lock();
-        let node = inner.node(id).ok_or(CoreError::Disposed)?;
-        match &node.kind {
-            SyncNodeKind::Computed(c) => {
-                let val = c.val.clone().ok_or(CoreError::Disposed)?;
-                Ok((val, node.version))
-            }
-            _ => Err(CoreError::Disposed),
-        }
+        self.pull(id, frame)
     }
 
     /// Writes a new value to a [`SyncAtom<T>`].
     pub fn set<T: Send + Sync + 'static>(&self, atom: SyncAtom<T>, value: T) {
         let id = atom.id;
         let next_val: SyncVal = Arc::new(value);
-        let (prev_val, eq) = {
-            let inner = self.lock();
-            let Some(n) = inner.node(id) else {
-                return;
+        loop {
+            let (prev_val, prev_ver, eq) = {
+                let inner = self.lock();
+                let Some(n) = inner.node(id) else {
+                    return;
+                };
+                match &n.kind {
+                    SyncNodeKind::Atom(a) => (Arc::clone(&a.val), n.version, Arc::clone(&a.eq)),
+                    _ => return,
+                }
             };
-            match &n.kind {
-                SyncNodeKind::Atom(a) => (Arc::clone(&a.val), Arc::clone(&a.eq)),
-                _ => return,
+
+            if sync_values_equal(&eq, &prev_val, &next_val) {
+                return;
             }
-        };
 
-        if sync_values_equal(&eq, &prev_val, &next_val) {
-            return;
-        }
-
-        let should_flush = {
-            let mut inner = self.lock();
-            let subs_head = match inner.node_mut(id) {
-                Some(n) => {
+            let committed = {
+                let mut inner = self.lock();
+                let Some(n) = inner.node_mut(id) else {
+                    return;
+                };
+                if n.version == prev_ver {
                     if let SyncNodeKind::Atom(a) = &mut n.kind {
-                        a.val = next_val;
+                        a.val = Arc::clone(&next_val);
                     }
                     n.version += 1;
-                    n.subs_head
+                    let subs_head = n.subs_head;
+                    if let Some(head) = subs_head {
+                        inner.propagate(id, head);
+                    }
+                    Some(inner.batch_depth == 0 && inner.qh.is_some())
+                } else {
+                    None
                 }
-                None => return,
             };
-            if let Some(head) = subs_head {
-                inner.propagate(id, head);
-            }
-            inner.batch_depth == 0 && inner.qh.is_some()
-        };
 
-        if should_flush {
-            self.flush_scope();
+            if let Some(should_flush) = committed {
+                if should_flush {
+                    self.flush_scope();
+                }
+                return;
+            }
         }
     }
 
@@ -993,7 +993,7 @@ impl SyncScope {
             None => return SyncSubscription::noop(),
         };
         if (init_flags & F_CHECK_MASK) != 0 {
-            let _ = self.pull(target, init_flags, None);
+            drop(self.pull(target, None));
         }
 
         let erased: SyncEffectFn = Arc::new(move |val: &dyn Any| {
@@ -1036,15 +1036,15 @@ impl SyncScope {
         };
 
         let post_flags = self.lock().node(target).map_or(0, |n| n.flags);
-        if (post_flags & (F_DIRTY | F_PENDING)) != 0 {
-            let _ = self.pull(target, post_flags, None);
-        }
+        if (post_flags & (F_DIRTY | F_PENDING)) != 0
+            && let Ok((_, pulled_ver)) = self.pull(target, None)
         {
             let mut inner = self.lock();
-            if let Some(tv) = inner.node(target).map(|n| n.version)
-                && inner.links[link_idx as usize].is_some()
-            {
-                inner.link_mut(link_idx).ver = tv;
+            let not_queued = inner
+                .node(eff_id)
+                .is_some_and(|n| (n.flags & F_QUEUED) == 0);
+            if not_queued && inner.links[link_idx as usize].is_some() {
+                inner.link_mut(link_idx).ver = pulled_ver;
             }
         }
 
@@ -1077,7 +1077,7 @@ impl SyncScope {
         &self,
         id: NodeId,
         parent_frame: Option<&EvalFrame<'_>>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(SyncVal, u64), CoreError> {
         if let Some(pf) = parent_frame
             && pf.contains(id)
         {
@@ -1085,12 +1085,13 @@ impl SyncScope {
         }
 
         loop {
-            let (pf_flags, compute_fn, prev_val, eq) = {
+            let (pf_flags, start_ver, compute_fn, prev_val, eq) = {
                 let inner = self.lock();
                 let node = inner.node(id).ok_or(CoreError::Disposed)?;
                 match &node.kind {
                     SyncNodeKind::Computed(c) => (
                         node.flags,
+                        node.version,
                         Arc::clone(&c.compute_fn),
                         c.val.clone(),
                         Arc::clone(&c.eq),
@@ -1122,29 +1123,52 @@ impl SyncScope {
                 };
 
             let mut inner = self.lock();
-            // Optimistic concurrency check: if any dependency mutated while `compute_fn` ran
-            // outside the lock, retry so we never commit a stale value and clear `F_DIRTY`.
-            let stale = deps
-                .iter()
-                .any(|&(dep, ver)| inner.node(dep).is_some_and(|dn| dn.version != ver));
+            // Optimistic concurrency check: retry if another thread already updated this node
+            // OR if any recorded dependency mutated or became dirty/pending while `compute_fn`
+            // executed outside the mutex.
+            let current_ver = inner.node(id).ok_or(CoreError::Disposed)?.version;
+            let stale = current_ver != start_ver
+                || deps.iter().any(|&(dep, ver)| {
+                    inner.node(dep).is_none_or(|dn| {
+                        dn.version != ver || (dn.flags & (F_DIRTY | F_PENDING)) != 0
+                    })
+                });
             if stale {
                 continue;
             }
 
             inner.replace_computed_deps(id, &deps);
 
-            let subs_head = match inner.node_mut(id) {
+            // Promoting a previously-unwatched dynamic dependency via `link_sub` can discover
+            // that its upstream already changed and mark that dependency dirty/pending.
+            let invalidated_on_link = deps.iter().any(|&(dep, ver)| {
+                inner
+                    .node(dep)
+                    .is_none_or(|dn| dn.version != ver || (dn.flags & (F_DIRTY | F_PENDING)) != 0)
+            });
+            if invalidated_on_link {
+                if let Some(n) = inner.node_mut(id) {
+                    n.flags |= F_PENDING;
+                }
+                continue;
+            }
+
+            let (result_val, result_ver, subs_head) = match inner.node_mut(id) {
                 Some(n) => {
                     n.flags &= !(F_DIRTY | F_PENDING | F_ERROR);
                     if changed {
                         n.flags |= F_HAS_VALUE;
                         n.version += 1;
                         if let SyncNodeKind::Computed(c) = &mut n.kind {
-                            c.val = Some(next_val);
+                            c.val = Some(Arc::clone(&next_val));
                         }
-                        n.subs_head
+                        (next_val, n.version, n.subs_head)
                     } else {
-                        None
+                        let kept = match &n.kind {
+                            SyncNodeKind::Computed(c) => c.val.clone().unwrap_or(next_val),
+                            _ => next_val,
+                        };
+                        (kept, n.version, None)
                     }
                 }
                 None => return Err(CoreError::Disposed),
@@ -1158,78 +1182,132 @@ impl SyncScope {
                         (l.sub, l.next_sub)
                     };
                     if let Some(sn) = inner.node_mut(sub_id)
-                        && (sn.flags & (F_PENDING | F_DIRTY)) == F_PENDING
+                        && (sn.flags & F_IS_COMPUTED) != 0
+                        && (sn.flags & F_DIRTY) == 0
                     {
+                        let was_clean = (sn.flags & F_PENDING) == 0;
                         sn.flags = (sn.flags & !F_PENDING) | F_DIRTY;
+                        if was_clean && let Some(ch) = sn.subs_head {
+                            inner.propagate(sub_id, ch);
+                        }
                     }
                     cur = nx;
                 }
             }
-            return Ok(());
+            return Ok((result_val, result_ver));
         }
     }
 
     fn pull(
         &self,
         root: NodeId,
-        flags: u16,
         frame: Option<&EvalFrame<'_>>,
-    ) -> Result<(), CoreError> {
-        if (flags & F_DIRTY) != 0 {
-            return self.update_computed(root, frame);
-        }
-
-        // Collect dependency snapshot iteratively without holding lock across updates
-        let deps_snapshot: Vec<(NodeId, u64)> = {
-            let inner = self.lock();
-            let mut cur = match inner.node(root) {
-                Some(n) => match &n.kind {
-                    SyncNodeKind::Computed(c) => c.deps,
-                    _ => return Ok(()),
-                },
-                None => return Err(CoreError::Disposed),
-            };
-            let mut out = Vec::new();
-            while let Some(l_idx) = cur {
-                let l = inner.link(l_idx);
-                out.push((l.dep, l.ver));
-                cur = l.next_dep;
-            }
-            out
-        };
-
-        let mut any_changed = false;
-        for (dep, lv) in deps_snapshot {
-            let (dep_ver, dep_flags, is_computed) = {
+    ) -> Result<(SyncVal, u64), CoreError> {
+        loop {
+            let (is_dirty, deps_snapshot) = {
                 let inner = self.lock();
-                if let Some(dn) = inner.node(dep) {
-                    (dn.version, dn.flags, (dn.flags & F_IS_COMPUTED) != 0)
-                } else {
-                    any_changed = true;
-                    break;
+                let node = inner.node(root).ok_or(CoreError::Disposed)?;
+                match &node.kind {
+                    SyncNodeKind::Atom(a) => return Ok((Arc::clone(&a.val), node.version)),
+                    SyncNodeKind::Computed(c) => {
+                        if (node.flags & F_CHECK_MASK) == 0
+                            && let Some(val) = &c.val
+                        {
+                            return Ok((Arc::clone(val), node.version));
+                        }
+                        if (node.flags & F_DIRTY) != 0 {
+                            (true, Vec::new())
+                        } else {
+                            let mut out = Vec::new();
+                            let mut cur = c.deps;
+                            while let Some(l_idx) = cur {
+                                let l = inner.link(l_idx);
+                                out.push((l.dep, l.ver));
+                                cur = l.next_dep;
+                            }
+                            (false, out)
+                        }
+                    }
+                    SyncNodeKind::Effect(_) => return Err(CoreError::Disposed),
                 }
             };
-            if dep_ver != lv {
-                any_changed = true;
-                break;
+
+            if is_dirty {
+                return self.update_computed(root, frame);
             }
-            if is_computed && (dep_flags & F_CHECK_MASK) != 0 {
-                self.pull(dep, dep_flags, frame)?;
-                let new_ver = self.lock().node(dep).map_or(u64::MAX, |n| n.version);
-                if new_ver != lv {
+
+            let mut any_changed = false;
+            for (dep, lv) in deps_snapshot {
+                let (dep_ver, dep_flags, is_computed) = {
+                    let inner = self.lock();
+                    if let Some(dn) = inner.node(dep) {
+                        (dn.version, dn.flags, (dn.flags & F_IS_COMPUTED) != 0)
+                    } else {
+                        any_changed = true;
+                        break;
+                    }
+                };
+                if dep_ver != lv {
                     any_changed = true;
                     break;
                 }
+                if is_computed && (dep_flags & F_CHECK_MASK) != 0 {
+                    let (_, new_ver) = self.pull(dep, frame)?;
+                    if new_ver != lv {
+                        any_changed = true;
+                        break;
+                    }
+                }
             }
-        }
 
-        if any_changed {
-            self.update_computed(root, frame)
-        } else {
-            if let Some(n) = self.lock().node_mut(root) {
-                n.flags &= !F_PENDING;
+            if any_changed {
+                return self.update_computed(root, frame);
             }
-            Ok(())
+
+            // Re-validate atomically under the mutex before clearing `F_PENDING` so we never
+            // erase a concurrent writer's dirty/pending invalidation.
+            {
+                let mut inner = self.lock();
+                let (root_flags, cur_deps_head, cur_val, cur_ver) = {
+                    let node = inner.node(root).ok_or(CoreError::Disposed)?;
+                    match &node.kind {
+                        SyncNodeKind::Computed(c) => {
+                            (node.flags, c.deps, c.val.clone(), node.version)
+                        }
+                        _ => return Err(CoreError::Disposed),
+                    }
+                };
+
+                if (root_flags & F_DIRTY) != 0 {
+                    continue;
+                }
+
+                let mut all_valid = cur_val.is_some();
+                if all_valid {
+                    let mut cur = cur_deps_head;
+                    while let Some(l_idx) = cur {
+                        let l = inner.link(l_idx);
+                        let Some(dn) = inner.node(l.dep) else {
+                            all_valid = false;
+                            break;
+                        };
+                        if dn.version != l.ver || (dn.flags & (F_DIRTY | F_PENDING)) != 0 {
+                            all_valid = false;
+                            break;
+                        }
+                        cur = l.next_dep;
+                    }
+                }
+
+                if all_valid {
+                    if let Some(n) = inner.node_mut(root) {
+                        n.flags &= !F_PENDING;
+                    }
+                    if let Some(val) = cur_val {
+                        return Ok((val, cur_ver));
+                    }
+                }
+            }
         }
     }
 
@@ -1238,7 +1316,7 @@ impl SyncScope {
             enum Work {
                 Done,
                 Skip,
-                Run(NodeId, u32, NodeId, u16),
+                Run(NodeId, u32, NodeId),
             }
 
             let work = {
@@ -1288,8 +1366,7 @@ impl SyncScope {
                 } else if let Some(li) = link_idx {
                     if inner.links[li as usize].is_some() {
                         let target = inner.link(li).dep;
-                        let tf = inner.node(target).map_or(0, |n| n.flags);
-                        Work::Run(eff_id, li, target, tf)
+                        Work::Run(eff_id, li, target)
                     } else {
                         Work::Skip
                     }
@@ -1301,41 +1378,53 @@ impl SyncScope {
             match work {
                 Work::Done => return,
                 Work::Skip => {}
-                Work::Run(eff_id, link_idx, target, target_flags) => {
-                    if (target_flags & (F_DIRTY | F_PENDING)) != 0 {
-                        let _ = self.pull(target, target_flags, None);
-                    }
-                    let invoke = {
+                Work::Run(eff_id, link_idx, target) => {
+                    let invoke = loop {
+                        let needs_pull = self
+                            .lock()
+                            .node(target)
+                            .is_some_and(|n| (n.flags & (F_DIRTY | F_PENDING)) != 0);
+                        if needs_pull && self.pull(target, None).is_err() {
+                            break None;
+                        }
+
                         let mut inner = self.lock();
                         let disposed = inner
                             .node(eff_id)
                             .is_none_or(|n| (n.flags & F_DISPOSED) != 0);
                         if disposed || inner.links[link_idx as usize].is_none() {
-                            None
-                        } else {
-                            let lv = inner.link(link_idx).ver;
-                            let target_info = inner.node(target).and_then(|tn| {
-                                if tn.version == lv {
-                                    return None;
-                                }
-                                let val = match &tn.kind {
-                                    SyncNodeKind::Atom(a) => Arc::clone(&a.val),
-                                    SyncNodeKind::Computed(c) => c.val.clone()?,
-                                    SyncNodeKind::Effect(_) => return None,
-                                };
-                                Some((tn.version, val))
-                            });
-                            if let Some((tv, val)) = target_info {
-                                inner.link_mut(link_idx).ver = tv;
-                                let listener = match &inner.node(eff_id).expect("alive").kind {
-                                    SyncNodeKind::Effect(ef) => Arc::clone(&ef.listener),
-                                    _ => return,
-                                };
-                                Some((listener, val))
-                            } else {
-                                None
-                            }
+                            break None;
                         }
+
+                        let still_dirty = inner
+                            .node(target)
+                            .is_some_and(|n| (n.flags & (F_DIRTY | F_PENDING)) != 0);
+                        if still_dirty {
+                            drop(inner);
+                            continue;
+                        }
+
+                        let lv = inner.link(link_idx).ver;
+                        let target_info = inner.node(target).and_then(|tn| {
+                            if tn.version == lv {
+                                return None;
+                            }
+                            let val = match &tn.kind {
+                                SyncNodeKind::Atom(a) => Arc::clone(&a.val),
+                                SyncNodeKind::Computed(c) => c.val.clone()?,
+                                SyncNodeKind::Effect(_) => return None,
+                            };
+                            Some((tn.version, val))
+                        });
+                        if let Some((tv, val)) = target_info {
+                            inner.link_mut(link_idx).ver = tv;
+                            let listener = match &inner.node(eff_id).expect("alive").kind {
+                                SyncNodeKind::Effect(ef) => Arc::clone(&ef.listener),
+                                _ => return,
+                            };
+                            break Some((listener, val));
+                        }
+                        break None;
                     };
                     if let Some((listener, val)) = invoke {
                         listener(&*val);
@@ -1347,22 +1436,27 @@ impl SyncScope {
 
     fn flush_scope(&self) {
         self.lock().batch_depth += 1;
+        let guard = DropGuard::new(self, |scope| {
+            scope.lock().batch_depth -= 1;
+        });
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
         loop {
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| self.drain_once()));
-            match res {
-                Ok(()) => break,
-                Err(payload) => {
-                    if first_panic.is_none() {
-                        first_panic = Some(payload);
-                    }
-                    if self.lock().qh.is_none() {
-                        break;
-                    }
-                }
+            if let Err(payload) = res
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+            // Atomically observe an empty queue and release `batch_depth` under the same lock
+            // acquisition so concurrent `set()` calls can never strand queued effects.
+            let mut inner = self.lock();
+            if inner.qh.is_none() {
+                inner.batch_depth -= 1;
+                drop(inner);
+                let _ = DropGuard::dismiss(guard);
+                break;
             }
         }
-        self.lock().batch_depth -= 1;
         if let Some(payload) = first_panic {
             std::panic::resume_unwind(payload);
         }

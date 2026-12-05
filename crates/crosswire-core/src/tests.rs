@@ -403,3 +403,151 @@ fn sync_scope_multithreaded_concurrent_updates_and_reentrant_subscribers() {
     assert_eq!(scope.get(sum), final_sum);
     assert_eq!(scope.get(doubled), final_sum * 2);
 }
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_high_contention_diamond_and_dynamic_deps_never_stale() {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use crate::SyncScope;
+
+    for round in 0..25 {
+        let scope = SyncScope::new();
+        let a = scope.atom(0i64);
+        let b = scope.atom(0i64);
+        let cond = scope.atom(true);
+
+        let left = scope.computed(move |cx| cx.get(a) + cx.get(b));
+        let right = scope.computed(move |cx| cx.get(a) * 2 + cx.get(b));
+        let join = scope.computed(move |cx| cx.get(left) + cx.get(right));
+        let leaf = scope.computed(move |cx| cx.get(join) * 2);
+
+        // Dynamic branch switches between a watched node (`left`) and a previously unwatched
+        // computed (`alt`) while writers mutate `a` and `b` concurrently.
+        let alt = scope.computed(move |cx| cx.get(b) * 3 + 1);
+        let dyn_out = scope.computed(move |cx| {
+            if cx.get(cond) {
+                cx.get(left)
+            } else {
+                cx.get(alt)
+            }
+        });
+
+        let last_leaf = Arc::new(AtomicI64::new(-1));
+        let last_leaf_c = Arc::clone(&last_leaf);
+        let sc_sub = scope.clone();
+        let _sub_leaf = scope.subscribe(leaf, move |&v| {
+            let _ = sc_sub.get(join);
+            last_leaf_c.store(v, Ordering::SeqCst);
+        });
+
+        let last_dyn = Arc::new(AtomicI64::new(-1));
+        let last_dyn_c = Arc::clone(&last_dyn);
+        let _sub_dyn = scope.subscribe(dyn_out, move |&v| {
+            last_dyn_c.store(v, Ordering::SeqCst);
+        });
+
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for t in 0..6 {
+            let sc = scope.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                for i in 1..=80i64 {
+                    match t {
+                        0 | 1 => sc.set(a, round * 100 + i + t),
+                        2 | 3 => sc.set(b, round * 100 + i + t),
+                        4 => {
+                            sc.set(cond, (i & 1) == 0);
+                            let _ = sc.get(dyn_out);
+                        }
+                        _ => {
+                            let _ = sc.get(leaf);
+                            let _ = sc.get(join);
+                            let _ = sc.get(dyn_out);
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let fa = scope.get(a);
+        let fb = scope.get(b);
+        let fc = scope.get(cond);
+        let exp_left = fa + fb;
+        let exp_right = fa * 2 + fb;
+        let exp_join = exp_left + exp_right;
+        let exp_leaf = exp_join * 2;
+        let exp_dyn = if fc { exp_left } else { fb * 3 + 1 };
+
+        assert_eq!(scope.get(left), exp_left, "round {round}: stale left");
+        assert_eq!(scope.get(right), exp_right, "round {round}: stale right");
+        assert_eq!(scope.get(join), exp_join, "round {round}: stale join");
+        assert_eq!(scope.get(leaf), exp_leaf, "round {round}: stale leaf");
+        assert_eq!(scope.get(dyn_out), exp_dyn, "round {round}: stale dyn_out");
+        assert_eq!(
+            last_leaf.load(Ordering::SeqCst),
+            exp_leaf,
+            "round {round}: stranded leaf subscriber notification"
+        );
+        assert_eq!(
+            last_dyn.load(Ordering::SeqCst),
+            exp_dyn,
+            "round {round}: stranded dyn_out subscriber notification"
+        );
+    }
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_concurrent_sets_never_strand_queued_effects() {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use crate::SyncScope;
+
+    for round in 0..20 {
+        let scope = SyncScope::new();
+        let a = scope.atom(0i64);
+        let doubled = scope.computed(move |cx| cx.get(a) * 2);
+
+        let last_seen = Arc::new(AtomicI64::new(-1));
+        let last_seen_c = Arc::clone(&last_seen);
+        let _sub = scope.subscribe(doubled, move |&v| {
+            // Yield inside the subscriber to widen the flush_scope exit window.
+            thread::yield_now();
+            last_seen_c.store(v, Ordering::SeqCst);
+        });
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for t in 0..4i64 {
+            let sc = scope.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                for i in 1..=60i64 {
+                    sc.set(a, round * 1000 + i * 10 + t);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let expected = scope.get(a) * 2;
+        assert_eq!(scope.get(doubled), expected, "round {round}: stale doubled");
+        assert_eq!(
+            last_seen.load(Ordering::SeqCst),
+            expected,
+            "round {round}: subscriber missed final notification"
+        );
+    }
+}
