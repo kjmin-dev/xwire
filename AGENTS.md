@@ -9,4 +9,4 @@
 ## Toolchain & Verification
 
 - Runtime versions are pinned in `mise.toml` (`node`, `bun`).
-- Run `npm run check` (`oxfmt --check`, `oxlint` with `tsrs`, `tsrs` typecheck), `npm run build`, `npm test`, and `npm run test:bun` before committing or opening/updating a PR.
+- Run `npm run check` (`oxfmt --check`, `oxlint` with `tsrs`, `tsrs` typecheck), `npm run typecheck:bench`, `npm run build`, `npm run verify:dist`, `npm run verify:dist:bun`, `npm test`, and `npm run test:bun` before committing or opening/updating a PR.

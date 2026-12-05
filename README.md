@@ -11,15 +11,15 @@ Pure erasable TypeScript with zero runtime dependencies — publishes ES2023 ESM
 Empirically designed and benchmarked head-to-head against `@tanstack/store@0.11.3` across **both V8 (`Node v26.14.0`) and JavaScriptCore (`Bun 1.3.11`)** ([full methodology & data](docs/BENCHMARKS.md)):
 
 - **15/15 Correctness & GC Gates PASS** on both V8 and JSC (fixes `@tanstack/store`'s `set(undefined)` no-op, uncaught `flush()` queue poisoning, SSR global `batchDepth` leakage, unwatched `computed` GC retention leak, and nested `C1 -> a -> C2(a) -> a` duplicate links).
-- **Zero-Global `ReactiveScope`:** Per-request SSR/Edge isolation + out-of-order `dehydrate()` / `hydrate()` (`~1.85–2.07 ms` for 500 isolated scopes).
-- **GC-Safe Unwatched Computeds Without `O(V+E)` Cliffs:** Forward-only unwatched links promote lazily to bidirectional watched links on `subscribe()` and cascade `unwatch` upstream on teardown — `64/64` `WeakRef` GC collection with `~19–20 ns` unwatched reads under 50k unrelated writes.
-- **Rebaseable Optimistic Layers + STM Drafts (`@xwire/core/transactions`):** Overlapping optimistic intents auto-rebase on concurrent server pushes (zero lost updates), support surgical single-layer `revert()`, zero-flicker atomic `settle()`, `AbortSignal` cleanup, and STM `commit({ verifyReads: true })` at `~0.36–0.43 µs/cycle` with zero hot-path overhead.
+- **Zero-Global `ReactiveScope`:** Per-request SSR/Edge isolation + out-of-order `dehydrate()` / `hydrate()` (`~1.91–2.03 ms` for 500 isolated scopes).
+- **GC-Safe Unwatched Computeds Without `O(V+E)` Cliffs:** Forward-only unwatched links promote lazily to bidirectional watched links on `subscribe()` and cascade `unwatch` upstream on teardown — `64/64` `WeakRef` GC collection with `~19–30 ns` unwatched reads under 50k unrelated writes.
+- **Rebaseable Optimistic Layers + STM Drafts (`@xwire/core/transactions`):** Overlapping optimistic intents auto-rebase on concurrent server pushes (zero lost updates), support surgical single-layer `revert()`, zero-flicker atomic `settle()`, `AbortSignal` cleanup, and STM `commit({ verifyReads: true })` at `~0.54–0.58 µs/cycle` with zero hot-path overhead.
 - **Fine-Grained State Decomposition (`@xwire/core/optics`, `@xwire/core/object`, `@xwire/core/compat`):**
-  - `createAtomMap`: `O(1)` keyed atoms (`24–59 ns` rotating 1,000 keys, `1.6x–2.9x` faster than decomposed `@tanstack/store`).
+  - `createAtomMap`: `O(1)` keyed atoms (`23–58 ns` rotating 1,000 keys, `1.6x–3.7x` faster than decomposed `@tanstack/store`).
   - `focus(root, ...path)`: Recursive `DeepPath<T>` / `DeepValue<T, P>` subscribable `ComputedNode` lens.
-  - `createObjectStore`: Lazy key allocation, `O(1)` swap-remove pruning, and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore` (`570x–1,040x` faster `setKey` than monolithic store).
-- **Incremental Collections (`@xwire/core/collections`):** Generalized 2-level Chunked Sorted Block Index + `O(1)` Top-K boundary pruning delivering reactive `col.topK(k)` signals (`0.21–0.44 µs/update` on 50,000 rows — `4,580x–9,037x` faster than full filter+sort).
-- **3.4x–4.3x Less Heap Memory:** `370 B` (V8) / `400 B` (JSC, 7 objects) per `atom + subscriber` pair vs `1,241–1,648 B` (23–30 objects) in `@tanstack/store`.
+  - `createObjectStore`: Lazy key allocation, `O(1)` swap-remove pruning, and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore` (`451x–961x` faster `setKey` than monolithic store).
+- **Incremental Collections (`@xwire/core/collections`):** Generalized 2-level Chunked Sorted Block Index + `O(1)` Top-K boundary pruning delivering reactive `col.topK(k)` signals (`0.21–0.51 µs/update` on 50,000 rows — `4,199x–8,848x` faster than full filter+sort).
+- **3.4x–4.3x Less Heap Memory:** `369 B` (V8) / `400 B` (JSC, 7 objects) per `atom + subscriber` pair vs `1,120–1,648 B` (23–30 objects) in `@tanstack/store`.
 
 ---
 
@@ -88,7 +88,7 @@ clientUser.get(); // { name: 'Ada' }
 
 ```ts
 import { atom } from '@xwire/core';
-import { createOptimisticLayer, createDraft } from '@xwire/core/transactions';
+import { createOptimisticLayer, runOptimistic, createDraft } from '@xwire/core/transactions';
 
 const likes = atom(10);
 
@@ -107,11 +107,102 @@ l1.revert(); // UI: 16
 // Second request succeeds -> atomic zero-flicker settle
 l2.settle(() => likes.set(16)); // UI stays 16
 
+// Async helper with AbortSignal cleanup & automatic revert on rejection
+const controller = new AbortController();
+await runOptimistic(
+  async (tx) => {
+    tx.update(likes, (n) => n + 1);
+    const res = await fetch('/api/like', { method: 'POST', signal: tx.signal });
+    const { total } = (await res.json()) as { total: number };
+    return total;
+  },
+  {
+    signal: controller.signal,
+    settle: (total) => likes.set(total),
+  },
+);
+
 // Detached speculative draft with STM read-set conflict verification
 const draft = createDraft();
 const cur = draft.get(likes);
 draft.set(likes, cur + 5);
 draft.commit({ verifyReads: true }); // throws StmConflictError if `likes` changed since read
+```
+
+### Fine-Grained Object & Legacy Deep Stores (`@xwire/core/object`, `@xwire/core/compat`)
+
+```ts
+import { createObjectStore } from '@xwire/core/object';
+import { createDeepStore } from '@xwire/core/compat';
+import { createOptimisticLayer } from '@xwire/core/transactions';
+
+// Lazy key atoms + Copy-on-Write immutable snapshots (ideal for flat forms & React)
+const form = createObjectStore({ name: 'Ada', email: 'ada@example.com', count: 0 });
+const stopName = form.subscribeField(
+  (s) => s.name,
+  (name) => console.log('name:', name),
+);
+form.setKey('email', 'grace@example.com'); // does NOT re-run name selector
+form.setKey('name', 'Grace'); // logs: name: Grace
+
+// Pin an individual field as a first-class Atom (composable with OptimisticLayer / Draft)
+const countField = form.field('count');
+const layer = createOptimisticLayer();
+layer.update(countField, (n) => n + 1);
+stopName();
+
+// Opt-in PathTrie proxy store for migrating deeply nested legacy state trees
+const legacy = createDeepStore({ user: { profile: { theme: 'dark' } }, flags: { beta: false } });
+const theme = legacy.select((s) => s.user.profile.theme);
+const stopTheme = legacy.subscribeField(
+  (s) => s.user.profile.theme,
+  (t) => console.log('theme:', t),
+);
+legacy.setKey('flags', { beta: true }); // untouched path -> zero notifications
+stopTheme();
+```
+
+### External Sources, Sync Bridges & DevTools Inspector (`@xwire/core/protocol`)
+
+```ts
+import { computed, createScope } from '@xwire/core';
+import { hydratable } from '@xwire/core/ssr';
+import { attachInspector, createSyncBridge, fromExternalSource } from '@xwire/core/protocol';
+
+const scope = createScope();
+
+// Bridge any push/pull external store (e.g. WebSocket, Yjs, media query) into computed()
+const online = fromExternalSource(
+  {
+    getSnapshot: () => navigator.onLine,
+    subscribe: (notify) => {
+      const handler = () => notify(navigator.onLine);
+      window.addEventListener('online', handler);
+      window.addEventListener('offline', handler);
+      return () => {
+        window.removeEventListener('online', handler);
+        window.removeEventListener('offline', handler);
+      };
+    },
+  },
+  { scope },
+);
+const status = computed(() => (online.get() ? 'connected' : 'offline'), { scope });
+
+// Coalesced batch sync bridge (suppresses remote echo loops & rebases active optimistic layers)
+const user = hydratable('user', 'Ada', { scope });
+const bridge = createSyncBridge(scope, mySyncAdapter, {
+  filter: (key) => !key.startsWith('local.'),
+});
+
+// Zero-cost instrumentation when detached (no performance.now() overhead in production)
+const stopInspector = attachInspector(scope, {
+  onWrite: (ev) => console.debug('write', ev.key, ev.prevValue, '->', ev.nextValue),
+  onError: (err, source) => console.error(`reactive error in ${source}:`, err),
+});
+user.set('Grace');
+bridge.dispose();
+stopInspector();
 ```
 
 ### Type-Safe Optics & Incremental Collections (`@xwire/core/optics`, `@xwire/core/collections`)
@@ -162,20 +253,20 @@ Measured on Apple M1 (`darwin/arm64`) against real `@tanstack/store@0.11.3` (`ta
 | Benchmark | `@xwire/core` (V8 / JSC) | `tanstack-atom` (V8 / JSC) | `tanstack-store` (V8 / JSC) | Speedup (`@xwire/core` vs TanStack) |
 | :--- | :---: | :---: | :---: | :--- |
 | **Correctness & GC Gates** | **15/15 PASS** | 7/12 (5 FAIL) | 7/12 (5 FAIL) | Fixes 5 correctness/GC bugs |
-| **B1** Single R/W (`ns/op`) | **42.98** / **32.99** | 47.29 / 47.62 | 47.22 / 63.24 | **1.10x** (V8) · **1.44x–1.92x** (JSC) |
-| **B2a** 1k-field `set()` rot (`µs`) | **80.92** / **73.43** | 166.19 / 117.30 | 183.40 / 122.86 | **2.05x–2.27x** (V8) · **1.60x–1.67x** (JSC) |
-| **B2b** 1k-field `setKey()` rot (`ns`) | **303.1** / **114.4** | 173,114 / 119,253 | 175,355 / 116,125 | **571x–579x** (V8) · **1,015x–1,042x** (JSC) |
-| **B2c** 1k `AtomMap` / Array (`ns`) | **58.9 / 27.3** · **39.6 / 23.8** | 91.9 / 76.7 · 69.9 / 53.2 | 106.3 / 78.3 · 92.2 / 74.1 | **1.56x–2.87x** (V8) · **1.77x–3.12x** (JSC) |
-| **B3a** Diamond-50 Prop (`µs`) | 5.27 / **3.64** | **4.34** / 3.82 | 4.48 / 3.99 | -18% (V8) · **1.05x–1.10x** (JSC) |
-| **B3b** Diamond-50 Cutoff (`ns`) | 1,838 / **1,357** | 1,880 / 1,499 | **1,565** / 1,521 | +2% vs atom (V8) · **1.10x–1.12x** (JSC) |
-| **B3c** Unwatched + 50k Unrel (`ns`) | **19.77** / **18.91** *(0 leaks)* | 29.05 / 43.66 *(leaks 65)* | 48.20 / 64.58 *(leaks 65)* | **1.47x–2.44x** (V8) · **2.31x–3.42x** (JSC) |
-| **B4** Dynamic Dep Flip (`ns`) | **138.98** / **102.40** | 142.01 / 156.99 | 185.00 / 200.27 | **1.02x–1.33x** (V8) · **1.53x–1.96x** (JSC) |
-| **B5** 10k Sub Churn (`ns` [p95]) | **42.1** [62] / **31.8** [101] | 101.9 [280] / 102.2 [279] | 166.3 [564] / 310.1 [458] | **2.4x–4.0x** (V8) · **3.2x–9.7x** (JSC) |
-| **B6** Batch 1k Writes (`µs`) | **14.64** / **10.81** | 35.02 / 21.74 | 42.96 / 36.96 | **2.39x–2.93x** (V8) · **2.01x–3.42x** (JSC) |
-| **B7** Optimistic Rebase (`µs/cyc`) | **0.433** / **0.361** | N/A | N/A | 2.31M–2.77M cycles/s |
-| **B8** SSR 500 Scopes (`ms`) | **2.07** / **1.85** | N/A (FAIL) | N/A (FAIL) | 3.7–4.1 µs/scope |
-| **B9b** 50k Rand Row Update (`µs`) | **0.439** / **0.209** | 2,019 / 1,889 | 2,011 / 1,855 | **4,581x–4,600x** (V8) · **8,874x–9,037x** (JSC) |
-| **B10** 10k+10k Heap (`B/pair`) | **369.8** / **400** *(7 obj)* | 1,241 / 1,120 *(23 obj)* | 1,579 / 1,648 *(30 obj)* | **3.36x–4.27x** less RAM (V8) · **2.8x–4.1x** (JSC) |
+| **B1** Single R/W (`ns/op`) | **45.98** / **33.15** | 48.38 / 51.61 | 48.24 / 69.70 | **1.05x** (V8) · **1.56x–2.10x** (JSC) |
+| **B2a** 1k-field `set()` rot (`µs`) | 271.36 / **101.74** | **166.51** / 120.31 | 187.78 / 121.25 | 0.61x–0.69x (V8) · **1.18x–1.19x** (JSC) |
+| **B2b** 1k-field `setKey()` rot (`ns`) | **387.2** / **126.7** | 189,214 / 118,233 | 174,603 / 121,730 | **451x–489x** (V8) · **933x–961x** (JSC) |
+| **B2c** 1k `AtomMap` / Array (`ns`) | **58.4 / 24.6** · **39.2 / 23.0** | 95.4 / 75.1 · 72.3 / 55.0 | 113.2 / 90.9 · 92.2 / 73.5 | **1.63x–3.70x** (V8) · **1.84x–3.20x** (JSC) |
+| **B3a** Diamond-50 Prop (`µs`) | 5.16 / **3.82** | **4.38** / 3.95 | 4.94 / 3.99 | 0.85x–0.96x (V8) · **1.03x–1.04x** (JSC) |
+| **B3b** Diamond-50 Cutoff (`ns`) | 1,735 / **1,374** | 1,713 / 1,523 | **1,655** / 1,511 | 0.95x–0.99x (V8) · **1.10x–1.11x** (JSC) |
+| **B3c** Unwatched + 50k Unrel (`ns`) | **30.46** / **18.72** *(0 leaks)* | 36.37 / 45.95 *(leaks 65)* | 45.24 / 64.47 *(leaks 65)* | **1.19x–1.49x** (V8) · **2.45x–3.44x** (JSC) |
+| **B4** Dynamic Dep Flip (`ns`) | **134.74** / **105.64** | 151.60 / 158.58 | 196.56 / 196.53 | **1.13x–1.46x** (V8) · **1.50x–1.86x** (JSC) |
+| **B5** 10k Sub Churn (`ns` [p95]) | **43.8** [59] / **31.7** [164] | 112.3 [270] / 75.4 [290] | 134.8 [443] / 270.4 [459] | **2.6x–3.1x** (V8) · **2.4x–8.5x** (JSC) |
+| **B6** Batch 1k Writes (`µs`) | **13.80** / **11.56** | 36.79 / 21.83 | 41.44 / 37.86 | **2.67x–3.00x** (V8) · **1.89x–3.28x** (JSC) |
+| **B7** Optimistic Rebase (`µs/cyc`) | **0.577** / **0.540** | N/A | N/A | 1.73M–1.85M cycles/s |
+| **B8** SSR 500 Scopes (`ms`) | **2.03** / **1.91** | N/A (FAIL) | N/A (FAIL) | 3.8–4.1 µs/scope |
+| **B9b** 50k Rand Row Update (`µs`) | **0.509** / **0.208** | 2,404 / 1,842 | 2,138 / 1,818 | **4,199x–4,722x** (V8) · **8,733x–8,848x** (JSC) |
+| **B10** 10k+10k Heap (`B/pair`) | **368.9** / **400** *(7 obj)* | 1,242 / 1,120 *(23 obj)* | 1,579 / 1,648 *(30 obj)* | **3.37x–4.28x** less RAM (V8) · **2.8x–4.1x** (JSC) |
 
 ---
 
@@ -199,7 +290,7 @@ npm run build
 npm run verify:dist
 npm run verify:dist:bun
 
-# Run 16-gate test & WeakRef GC suite on Node.js v26 (V8) and Bun 1.3 (JSC)
+# Run 19-suite test & WeakRef GC suite on Node.js v26 (V8) and Bun 1.3 (JSC)
 npm test
 npm run test:bun
 
