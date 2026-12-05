@@ -1,0 +1,209 @@
+name: Release
+
+# Releases `@xwire/core` (npm) and the five `crosswire*` crates (crates.io) from a single tag
+# matching both `package.json` and `crates/Cargo.toml`:
+#
+#   npm run release:changelog
+#   git commit -am "chore(release): prepare v0.1.0 changelog"
+#   git tag v0.1.0 && git push origin main v0.1.0
+#
+# Manual runs (`workflow_dispatch`) execute a full dry-run rehearsal against the target ref:
+# every verification, tarball pack, and offline crates.io package test runs, while publishing
+# steps run with `--dry-run` and no GitHub Release is created.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-release:
+    name: Verify Release Artifacts (TS + Rust)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v5
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Verify package.json, Cargo.toml, and tag versions match
+        id: version
+        run: |
+          pkg_ver="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          cargo_ver="$(node -e "const s=require('node:fs').readFileSync('crates/Cargo.toml','utf8'); const m=/\\[workspace\\.package\\][\\s\\S]*?^version\\s*=\\s*\"([^\"]+)\"/m.exec(s); if(!m) process.exit(1); console.log(m[1]);")"
+          if [ "$pkg_ver" != "$cargo_ver" ]; then
+            echo "::error::Version mismatch: package.json=$pkg_ver vs crates/Cargo.toml=$cargo_ver"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "v$pkg_ver" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match workspace version v$pkg_ver"
+            exit 1
+          fi
+          echo "version=$pkg_ver" >> "$GITHUB_OUTPUT"
+
+      - name: Extract and validate release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p release-artifacts
+          notes="release-artifacts/release-notes.md"
+          if awk -v heading="## $VERSION" '
+            /^## / { selected = ($0 == heading); if (selected) matches++; next }
+            selected { print; if (NF) lines++ }
+            END { if (matches != 1 || !lines) exit 1 }
+          ' CHANGELOG.md > "$notes"; then
+            echo "Found CHANGELOG.md section for $VERSION."
+          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "::error::CHANGELOG.md has no nonempty section '## $VERSION'. Run 'npm run release:changelog' and commit before tagging."
+            exit 1
+          else
+            echo "::warning::CHANGELOG.md has no section '## $VERSION' yet; previewing notes from changes/."
+            node ./scripts/changelog.ts notes > "$notes"
+          fi
+          cat "$notes"
+
+      - name: Install TypeScript dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm --prefix bench ci
+
+      - name: Verify TypeScript quality, changelog, bundles, dist, and tests
+        run: |
+          npm run check
+          npm run typecheck:bench
+          node ./bench/run_precision_bench.ts --check-bundles
+          bun ./bench/run_precision_bench.ts --check-bundles
+          npm run build
+          npm run verify:dist
+          npm run verify:dist:bun
+          npm run verify:dist:runtime
+          npm test
+          npm run test:bun
+
+      - name: Pack npm tarball
+        run: |
+          npm pack --pack-destination release-artifacts
+          ls -la release-artifacts
+
+      - name: Verify Rust 1.100 workspace, no_std/wasm32, docs, and offline packaging
+        working-directory: crates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --no-default-features -- -D warnings
+          cargo clippy -p crosswire --no-default-features --features "core tx collections protocol" -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+          cargo test --workspace --all-targets --all-features
+          cargo test --workspace --doc
+          cargo check --workspace --target wasm32-unknown-unknown --no-default-features
+          cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-artifacts
+          path: release-artifacts/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-npm:
+    name: Publish @xwire/core to npm
+    needs: verify-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v5
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-artifacts
+          path: release-artifacts
+
+      - name: Check npm registry and publish (or dry-run)
+        env:
+          VERSION: ${{ needs.verify-release.outputs.version }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          tarball="release-artifacts/xwire-core-${VERSION}.tgz"
+          test -f "$tarball"
+          if npm view "@xwire/core@${VERSION}" version >/dev/null 2>&1; then
+            echo "@xwire/core@${VERSION} is already published on npm; skipping."
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            npm publish "$tarball" --provenance --access public
+          else
+            npm publish "$tarball" --dry-run --access public
+          fi
+
+  publish-crates:
+    name: Publish crosswire* crates to crates.io
+    needs: verify-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v5
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Publish workspace crates in dependency order (or dry-run)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            node ./scripts/publish-crates.ts
+          else
+            node ./scripts/publish-crates.ts --dry-run
+          fi
+
+  github-release:
+    name: Create GitHub Release
+    needs: [verify-release, publish-npm, publish-crates]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-artifacts
+          path: release-artifacts
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify-release.outputs.version }}
+        run: |
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "release-artifacts/xwire-core-${VERSION}.tgz" \
+            "${flags[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "v${VERSION}" \
+            --notes-file release-artifacts/release-notes.md

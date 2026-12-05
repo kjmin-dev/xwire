@@ -115,7 +115,7 @@
 
 ## 5. 프로덕션 출시 전 필수 CI 검증 게이트 (감사에서 도출된 6대 누락 테스트)
 
-[bench/run_precision_bench.ts](../bench/run_precision_bench.ts) 및 [tests/run_tests.ts](../tests/run_tests.ts)에 아래 6개 회귀 테스트와 `esbuild` 번들 검증을 모두 반영 완료했다.
+[bench/run_precision_bench.ts](../bench/run_precision_bench.ts) 및 [tests/run_tests.ts](../tests/run_tests.ts)에 아래 6개 회귀 테스트와 Rolldown 번들 검증을 모두 반영 완료했다.
 1. `computed` 체인 구독 해제 시 상위 `computed` 연쇄 `unwatched` GC 정리 검증 *(Cand E 누수 방지)*
 2. 미구독 `computed` 반복 읽기 GC 보존 & 무관한 Atom 쓰기 시 지연 회귀 검증 *(Cand A 누수 / Cand B writeEpoch 절벽 방지)*
 3. 중첩 `computed` 재접근(`C1 -> a -> C2(a) -> a`) 중복 간선 방지 검증 *(Cand B `_lastLink` 버그 방지)*

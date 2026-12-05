@@ -1,6 +1,6 @@
 # `crosswire-protocol`
 
-Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **open state wire protocols** for [`crosswire-core`](../crosswire-core/README.md) with 100% JSON schema compatibility with [`@xwire/core/protocol`](../../README.md) and [`@xwire/core/ssr`](../../README.md).
+Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **open state wire protocols** for [`crosswire-core`](https://github.com/kjmin-dev/xwire/blob/main/crates/crosswire-core/README.md) with 100% JSON schema compatibility with [`@xwire/core/protocol`](https://github.com/kjmin-dev/xwire#readme) and [`@xwire/core/ssr`](https://github.com/kjmin-dev/xwire#readme).
 
 ## Primitives
 
