@@ -21,6 +21,16 @@ pub struct WriteTraceEvent {
     pub version: u64,
 }
 
+impl core::fmt::Debug for WriteTraceEvent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriteTraceEvent")
+            .field("target", &self.target)
+            .field("key", &self.key)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Trace event emitted after a computed recalculates.
 #[derive(Clone)]
 pub struct ComputeTraceEvent {
@@ -32,6 +42,16 @@ pub struct ComputeTraceEvent {
     pub changed: bool,
     /// Current version of the computed node.
     pub version: u64,
+}
+
+impl core::fmt::Debug for ComputeTraceEvent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ComputeTraceEvent")
+            .field("target", &self.target)
+            .field("changed", &self.changed)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Trace event emitted when a scope flush completes.
@@ -54,13 +74,24 @@ pub struct InspectorHook {
     pub on_error: Option<Rc<dyn Fn(&str, ErrorSource)>>,
 }
 
+impl core::fmt::Debug for InspectorHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InspectorHook")
+            .field("on_write", &self.on_write.is_some())
+            .field("on_compute", &self.on_compute.is_some())
+            .field("on_flush", &self.on_flush.is_some())
+            .field("on_error", &self.on_error.is_some())
+            .finish()
+    }
+}
+
 /// Attaches an [`InspectorHook`] to `scope`, returning an RAII [`HookGuard`] that detaches on
 /// `Drop`.
 pub fn attach_inspector(scope: &Scope, inspector: InspectorHook) -> HookGuard {
     let sc = scope.downgrade();
     let hooks = ScopeInstrumentation {
         on_write: inspector.on_write.map(|cb| {
-            Rc::new(
+            let f: crosswire_core::internal::WriteCaptureFn = Rc::new(
                 move |target: NodeId, prev_base: &AnyVal, next_base: &AnyVal, prev_ver: u64| {
                     let key = sc.upgrade().and_then(|s| find_atom_key(&s, target));
                     let ev = WriteTraceEvent {
@@ -72,10 +103,11 @@ pub fn attach_inspector(scope: &Scope, inspector: InspectorHook) -> HookGuard {
                     };
                     cb(&ev);
                 },
-            ) as crosswire_core::internal::WriteCaptureFn
+            );
+            f
         }),
         on_compute: inspector.on_compute.map(|cb| {
-            Rc::new(
+            let f: Rc<dyn Fn(NodeId, &AnyVal, bool, u64)> = Rc::new(
                 move |target: NodeId, val: &AnyVal, changed: bool, version: u64| {
                     let ev = ComputeTraceEvent {
                         target,
@@ -85,13 +117,15 @@ pub fn attach_inspector(scope: &Scope, inspector: InspectorHook) -> HookGuard {
                     };
                     cb(&ev);
                 },
-            ) as Rc<dyn Fn(NodeId, &AnyVal, bool, u64)>
+            );
+            f
         }),
         on_flush: inspector.on_flush.map(|cb| {
-            Rc::new(move |effect_count: usize| {
+            let f: Rc<dyn Fn(usize)> = Rc::new(move |effect_count: usize| {
                 let ev = FlushTraceEvent { effect_count };
                 cb(&ev);
-            }) as Rc<dyn Fn(usize)>
+            });
+            f
         }),
         on_error: inspector.on_error,
     };

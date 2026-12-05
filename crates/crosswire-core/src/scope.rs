@@ -21,7 +21,7 @@ use crate::types::{
 };
 
 type ErasedEqFn = Rc<dyn Fn(&dyn Any, &dyn Any) -> bool>;
-type ErasedComputeFn = Rc<dyn Fn(&EvalContext, Option<&dyn Any>) -> AnyVal>;
+type ErasedComputeFn = Rc<dyn Fn(&EvalContext<'_>, Option<&dyn Any>) -> AnyVal>;
 type ErasedEffectFn = Rc<dyn Fn(&dyn Any)>;
 type ExternalPollFn = Rc<dyn Fn(&Scope)>;
 
@@ -146,7 +146,7 @@ impl ScopeInner {
     }
 
     #[inline]
-    fn alloc_token(&mut self) -> u64 {
+    const fn alloc_token(&mut self) -> u64 {
         self.next_token += 1;
         self.next_token
     }
@@ -593,6 +593,14 @@ pub struct EvalContext<'a> {
     tracking: bool,
 }
 
+impl core::fmt::Debug for EvalContext<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EvalContext")
+            .field("tracking", &self.tracking)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EvalContext<'_> {
     /// Reads and clones the current value of `sig`, tracking it as a dependency.
     #[inline]
@@ -657,7 +665,7 @@ impl EvalContext<'_> {
 
     /// Returns a reference to the owning [`Scope`].
     #[inline]
-    pub fn scope(&self) -> &Scope {
+    pub const fn scope(&self) -> &Scope {
         self.scope
     }
 }
@@ -671,11 +679,33 @@ pub struct Scope {
     inner: Rc<RefCell<ScopeInner>>,
 }
 
+impl core::fmt::Debug for Scope {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut s = f.debug_struct("Scope");
+        if let Ok(inner) = self.inner.try_borrow() {
+            s.field("mode", &inner.mode)
+                .field("nodes", &inner.nodes.len())
+                .field("batch_depth", &inner.batch_depth)
+                .finish_non_exhaustive()
+        } else {
+            s.field("state", &"<borrowed>").finish()
+        }
+    }
+}
+
 /// Non-owning weak handle to a [`Scope`], preventing `Rc` reference cycles inside lifecycle,
 /// instrumentation, and bridge callbacks.
 #[derive(Clone, Default)]
 pub struct WeakScope {
     inner: Weak<RefCell<ScopeInner>>,
+}
+
+impl core::fmt::Debug for WeakScope {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WeakScope")
+            .field("alive", &(self.inner.strong_count() > 0))
+            .finish()
+    }
 }
 
 impl WeakScope {
@@ -2216,7 +2246,7 @@ impl Scope {
 
                 loop {
                     let res =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_once()));
+                        std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| self.drain_once()));
                     match res {
                         Ok(c) => {
                             total_count += c;
@@ -2938,7 +2968,7 @@ impl Scope {
             }
         }
         let created = Rc::new(init());
-        let any_val: AnyVal = created.clone();
+        let any_val: AnyVal = created;
         let mut inner = self.inner.borrow_mut();
         let map = inner.extensions.get_or_insert_with(BTreeMap::new);
         let entry = map.entry(tid).or_insert(any_val);

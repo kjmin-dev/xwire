@@ -26,5 +26,9 @@ pub use sync_bridge::{
 };
 pub use wire::{JsonError, WireCodec, WireError, WireValue};
 
+#[cfg(all(doctest, feature = "std"))]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+
 #[cfg(test)]
 mod tests;

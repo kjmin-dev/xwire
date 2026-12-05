@@ -1,8 +1,9 @@
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::mem::DropGuard;
@@ -54,13 +55,13 @@ impl StatePatch {
     /// Encodes this patch as a [`WireValue::Object`] matching `@xwire/core/protocol`.
     pub fn to_wire(&self) -> WireValue {
         let mut map = BTreeMap::new();
-        map.insert("key".to_string(), WireValue::String(self.key.clone()));
-        map.insert("value".to_string(), self.value.clone());
+        map.insert("key".to_owned(), WireValue::String(self.key.clone()));
+        map.insert("value".to_owned(), self.value.clone());
         map.insert(
-            "origin".to_string(),
-            WireValue::String(self.origin.as_str().to_string()),
+            "origin".to_owned(),
+            WireValue::String(self.origin.as_str().to_owned()),
         );
-        map.insert("txId".to_string(), WireValue::String(self.tx_id.clone()));
+        map.insert("txId".to_owned(), WireValue::String(self.tx_id.clone()));
         WireValue::Object(map)
     }
 
@@ -73,7 +74,7 @@ impl StatePatch {
             .get("key")
             .and_then(WireValue::as_str)
             .ok_or(WireError::MissingField("key"))?
-            .to_string();
+            .to_owned();
         let value = obj
             .get("value")
             .ok_or(WireError::MissingField("value"))?
@@ -95,7 +96,7 @@ impl StatePatch {
             .get("txId")
             .and_then(WireValue::as_str)
             .ok_or(WireError::MissingField("txId"))?
-            .to_string();
+            .to_owned();
         Ok(Self {
             key,
             value,
@@ -114,7 +115,7 @@ impl StatePatch {
         let val = WireValue::from_json(json)?;
         let arr = val.as_array().ok_or_else(|| JsonError {
             offset: 0,
-            message: "expected JSON array of StatePatch".to_string(),
+            message: "expected JSON array of StatePatch".to_owned(),
         })?;
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
@@ -146,6 +147,16 @@ pub struct SyncBridgeOptions {
     explicit_codecs: Vec<(NodeId, Box<dyn Fn(&WireRegistry)>)>,
     filter: Option<Rc<dyn Fn(&str) -> bool>>,
     create_tx_id: Option<Rc<dyn Fn() -> String>>,
+}
+
+impl core::fmt::Debug for SyncBridgeOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncBridgeOptions")
+            .field("explicit_keys", &self.explicit_by_key.len())
+            .field("has_filter", &self.filter.is_some())
+            .field("has_tx_id_fn", &self.create_tx_id.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyncBridgeOptions {
@@ -183,6 +194,7 @@ impl SyncBridgeOptions {
 }
 
 /// Handle to an active [`SyncBridge`] (automatically disposes on `Drop`).
+#[must_use = "dropping a SyncBridge immediately disposes it; keep the handle alive"]
 pub struct SyncBridge {
     scope: Scope,
     flush_token: u64,
@@ -191,6 +203,18 @@ pub struct SyncBridge {
     disposed: Rc<Cell<bool>>,
     inst_guard: HookGuard,
     remote_cleanup: Option<CleanupFn>,
+}
+
+impl core::fmt::Debug for SyncBridge {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncBridge")
+            .field("disposed", &self.disposed.get())
+            .field(
+                "pending_count",
+                &self.pending.try_borrow().map_or(0, |p| p.len()),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyncBridge {

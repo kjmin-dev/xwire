@@ -2,7 +2,7 @@
 //! overlapping optimistic user balance/position intents auto-rebasing against concurrent exchange
 //! fills, surgical cancellation (`revert`), and atomic zero-flicker settlement (`settle`).
 
-use std::cell::Cell;
+use core::cell::Cell;
 use std::rc::Rc;
 
 use crosswire::prelude::*;

@@ -287,10 +287,14 @@ crates/
 cd crates
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --no-default-features -- -D warnings
 cargo test --workspace --all-targets --all-features
 cargo test --workspace --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 cargo run -p crosswire --example orderbook_optimistic
 ```
+
+See [docs/RUST-1.100-GUIDELINES.md](docs/RUST-1.100-GUIDELINES.md) for the Rust 1.100 pattern reference, Clippy/rustc lint baseline, and architectural rules not enforceable by static lints.
 
 ---
 
@@ -314,7 +318,7 @@ npm run build
 npm run verify:dist
 npm run verify:dist:bun
 
-# Run 19-suite test & WeakRef GC suite on Node.js v26 (V8) and Bun 1.3 (JSC)
+# Run 20-suite test, WeakRef GC & cross-language conformance suite on Node.js v26 (V8) and Bun 1.3 (JSC)
 npm test
 npm run test:bun
 

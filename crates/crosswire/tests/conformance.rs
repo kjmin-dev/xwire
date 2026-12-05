@@ -32,7 +32,7 @@ fn conformance_optimistic_rebase_vectors() {
             let op = op_val.as_object().unwrap();
             match op.get("op").unwrap().as_str().unwrap() {
                 "layer_add" => {
-                    let lname = op.get("layer").unwrap().as_str().unwrap().to_string();
+                    let lname = op.get("layer").unwrap().as_str().unwrap().to_owned();
                     let layer = layers
                         .entry(lname)
                         .or_insert_with(|| OptimisticLayer::new(&scope));

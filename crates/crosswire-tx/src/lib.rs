@@ -69,8 +69,14 @@ impl fmt::Display for DraftError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DraftError {}
+impl core::error::Error for DraftError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Core(e) => Some(e),
+            Self::Closed | Self::StmConflict { .. } => None,
+        }
+    }
+}
 
 struct UndoEntry {
     base_val: AnyVal,
@@ -98,6 +104,16 @@ pub struct OptimisticLayer {
     touched: Vec<NodeId>,
 }
 
+impl fmt::Debug for OptimisticLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OptimisticLayer")
+            .field("seq", &self.seq)
+            .field("active", &self.active)
+            .field("touched_count", &self.touched.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl OptimisticLayer {
     /// Creates a new active optimistic layer scoped to `scope`.
     pub fn new(scope: &Scope) -> Self {
@@ -112,14 +128,14 @@ impl OptimisticLayer {
 
     /// Returns `true` if this layer is still active (neither reverted nor settled).
     #[inline]
-    pub fn is_active(&self) -> bool {
+    pub const fn is_active(&self) -> bool {
         self.active
     }
 
     /// Converts this layer into an RAII [`OptimisticGuard`] that automatically reverts on `Drop`
     /// unless settled.
     #[inline]
-    pub fn into_guard(self) -> OptimisticGuard {
+    pub const fn into_guard(self) -> OptimisticGuard {
         OptimisticGuard { layer: self }
     }
 
@@ -303,6 +319,8 @@ impl OptimisticLayer {
 ///
 /// Ideal for fallible workflows using `?`: any early error return cleanly rolls back optimistic
 /// UI state without manual cleanup.
+#[must_use = "dropping an OptimisticGuard immediately reverts its optimistic intents; bind it or settle/revert explicitly"]
+#[derive(Debug)]
 pub struct OptimisticGuard {
     layer: OptimisticLayer,
 }
@@ -486,6 +504,21 @@ pub struct Draft {
     overlay: Rc<DraftOverlay>,
 }
 
+impl fmt::Debug for Draft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Draft");
+        if let Ok(st) = self.overlay.state.try_borrow() {
+            s.field("base", &st.base)
+                .field("closed", &st.closed)
+                .field("staged_writes", &st.writes.len())
+                .field("tracked_reads", &st.read_versions.len())
+                .finish_non_exhaustive()
+        } else {
+            s.field("state", &"<borrowed>").finish()
+        }
+    }
+}
+
 impl Draft {
     /// Creates a new speculative draft reading committed base values (`DraftBase::Committed`).
     pub fn new(scope: &Scope) -> Self {
@@ -519,8 +552,8 @@ impl Draft {
         self.overlay.state.borrow().closed
     }
 
-    /// Reads and clones the draft-visible value of an [`Atom<T>`], [`Computed<T>`], or
-    /// [`Signal<T>`], recording atoms in the STM read-set.
+    /// Reads and clones the draft-visible value of an [`Atom<T>`], [`crosswire_core::Computed<T>`],
+    /// or [`Signal<T>`], recording atoms in the STM read-set.
     pub fn get<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, DraftError> {
         let rc = self.get_rc(sig)?;
         Ok((*rc).clone())

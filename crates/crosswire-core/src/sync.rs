@@ -194,8 +194,17 @@ impl<T: Send + Sync + 'static> From<SyncComputed<T>> for SyncSignal<T> {
 }
 
 /// Thread-safe RAII subscription handle for [`SyncScope`].
+#[must_use = "dropping a SyncSubscription immediately unsubscribes; bind it or call `.detach()`"]
 pub struct SyncSubscription {
     cancel: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl fmt::Debug for SyncSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncSubscription")
+            .field("active", &self.cancel.is_some())
+            .finish()
+    }
 }
 
 impl SyncSubscription {
@@ -595,7 +604,7 @@ impl SyncScopeInner {
 
 struct EvalFrame<'a> {
     node: NodeId,
-    parent: Option<&'a EvalFrame<'a>>,
+    parent: Option<&'a Self>,
 }
 
 impl EvalFrame<'_> {
@@ -618,7 +627,15 @@ impl EvalFrame<'_> {
 pub struct SyncEvalContext<'a> {
     scope: &'a SyncScope,
     frame: Option<&'a EvalFrame<'a>>,
-    recorded: Option<&'a std::cell::RefCell<Vec<(NodeId, u64)>>>,
+    recorded: Option<&'a core::cell::RefCell<Vec<(NodeId, u64)>>>,
+}
+
+impl fmt::Debug for SyncEvalContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncEvalContext")
+            .field("tracking", &self.recorded.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyncEvalContext<'_> {
@@ -697,7 +714,7 @@ impl SyncEvalContext<'_> {
 
     /// Returns a reference to the owning [`SyncScope`].
     #[inline]
-    pub fn scope(&self) -> &SyncScope {
+    pub const fn scope(&self) -> &SyncScope {
         self.scope
     }
 }
@@ -710,6 +727,19 @@ impl SyncEvalContext<'_> {
 #[derive(Clone)]
 pub struct SyncScope {
     inner: Arc<Mutex<SyncScopeInner>>,
+}
+
+impl fmt::Debug for SyncScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("SyncScope");
+        if let Ok(inner) = self.inner.try_lock() {
+            s.field("nodes", &inner.nodes.len())
+                .field("batch_depth", &inner.batch_depth)
+                .finish_non_exhaustive()
+        } else {
+            s.field("state", &"<locked>").finish()
+        }
+    }
 }
 
 impl Default for SyncScope {
@@ -1073,7 +1103,7 @@ impl SyncScope {
                 node: id,
                 parent: parent_frame,
             };
-            let recorded = std::cell::RefCell::new(Vec::new());
+            let recorded = core::cell::RefCell::new(Vec::new());
             let cx = SyncEvalContext {
                 scope: self,
                 frame: Some(&this_frame),
@@ -1081,7 +1111,7 @@ impl SyncScope {
             };
 
             // Run compute closure strictly with ZERO mutex lock held
-            let prev_any = prev_val.as_deref().map(|v| v as &dyn Any);
+            let prev_any: Option<&dyn Any> = prev_val.as_deref().map(|v| -> &dyn Any { v });
             let next_val = compute_fn(&cx, prev_any);
             let deps = recorded.into_inner();
 
@@ -1319,7 +1349,7 @@ impl SyncScope {
         self.lock().batch_depth += 1;
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
         loop {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_once()));
+            let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| self.drain_once()));
             match res {
                 Ok(()) => break,
                 Err(payload) => {

@@ -61,7 +61,10 @@ assert_eq!(scope.get(balance), 1_300);
 
 ```bash
 cd crates
-cargo test --all-targets --all-features
-cargo test --no-default-features --features "core tx collections protocol"
+cargo test --workspace --all-targets --all-features
+cargo test --workspace --doc
+cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
 cargo run -p crosswire --example orderbook_optimistic
 ```
+
+See [`docs/RUST-1.100-GUIDELINES.md`](../../docs/RUST-1.100-GUIDELINES.md) for Rust 1.100 patterns, Clippy configuration, and invariants.

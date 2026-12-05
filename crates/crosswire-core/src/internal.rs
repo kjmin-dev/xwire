@@ -27,6 +27,14 @@ pub struct LayerIntentRecord {
     pub updater: Rc<dyn Fn(&dyn Any) -> AnyVal>,
 }
 
+impl core::fmt::Debug for LayerIntentRecord {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LayerIntentRecord")
+            .field("layer_seq", &self.layer_seq)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Extension slot lazily allocated on an atom when optimistic layers or sync keys attach.
 pub struct AtomExt {
     /// Committed base value before active optimistic intents are folded.
@@ -37,6 +45,16 @@ pub struct AtomExt {
     pub key: Option<String>,
     /// Active optimistic intents sorted ascending by `layer_seq`.
     pub intents: Vec<LayerIntentRecord>,
+}
+
+impl core::fmt::Debug for AtomExt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AtomExt")
+            .field("base_ver", &self.base_ver)
+            .field("key", &self.key)
+            .field("intent_count", &self.intents.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Interceptor slot installed on a [`Scope`] while a detached `Draft` executes.
@@ -70,6 +88,17 @@ pub struct ScopeInstrumentation {
     pub on_flush: Option<Rc<dyn Fn(usize)>>,
     /// Called when an error/panic occurs in compute, effect, or flush hook.
     pub on_error: Option<Rc<dyn Fn(&str, ErrorSource)>>,
+}
+
+impl core::fmt::Debug for ScopeInstrumentation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ScopeInstrumentation")
+            .field("on_write", &self.on_write.is_some())
+            .field("on_compute", &self.on_compute.is_some())
+            .field("on_flush", &self.on_flush.is_some())
+            .field("on_error", &self.on_error.is_some())
+            .finish()
+    }
 }
 
 /// Ensures an atom has a lazily allocated [`AtomExt`] slot initialized from its current value.
@@ -307,4 +336,4 @@ pub fn get_or_init_scope_ext<E: 'static>(scope: &Scope, init: impl FnOnce() -> E
     scope.get_or_init_ext_impl(init)
 }
 
-pub(crate) fn _keep_inner_visible(_: &ScopeInner) {}
+pub(crate) const fn _keep_inner_visible(_: &ScopeInner) {}

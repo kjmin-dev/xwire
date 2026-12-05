@@ -1,6 +1,7 @@
+use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -117,7 +118,7 @@ fn top_k_boundary_pruning_skips_irrelevant_updates() {
     assert_eq!(ids2, vec![10, 499, 498, 497, 496]);
 
     // In-place payload update inside Top-5 (same score, different tag) -> marks dirty & changes!
-    col.mutate(&10, |r| r.tag = "updated-leader".to_string());
+    col.mutate(&10, |r| r.tag = "updated-leader".to_owned());
     assert!(col.is_view_dirty(top5));
     assert!(col.sync_view(top5));
     assert_eq!(col.view_items(top5)[0].tag, "updated-leader");

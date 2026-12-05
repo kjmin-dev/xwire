@@ -67,8 +67,7 @@ impl fmt::Display for CoreError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for CoreError {}
+impl core::error::Error for CoreError {}
 
 /// Lightweight 8-byte `Copy` handle to a writable reactive atom.
 pub struct Atom<T: 'static> {
@@ -257,6 +256,17 @@ pub struct AtomOptions<T: 'static> {
     pub(crate) on_unwatched: Option<UnwatchedCallback>,
 }
 
+impl<T: 'static> fmt::Debug for AtomOptions<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AtomOptions")
+            .field("has_equals", &self.equals.is_some())
+            .field("key", &self.key)
+            .field("has_on_watched", &self.on_watched.is_some())
+            .field("has_on_unwatched", &self.on_unwatched.is_some())
+            .finish()
+    }
+}
+
 impl<T: 'static> Default for AtomOptions<T> {
     fn default() -> Self {
         Self::new()
@@ -315,6 +325,16 @@ pub struct ComputedOptions<T: 'static> {
     pub(crate) on_unwatched: Option<UnwatchedCallback>,
 }
 
+impl<T: 'static> fmt::Debug for ComputedOptions<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComputedOptions")
+            .field("has_equals", &self.equals.is_some())
+            .field("has_on_watched", &self.on_watched.is_some())
+            .field("has_on_unwatched", &self.on_unwatched.is_some())
+            .finish()
+    }
+}
+
 impl<T: 'static> Default for ComputedOptions<T> {
     fn default() -> Self {
         Self::new()
@@ -363,8 +383,17 @@ impl<T: 'static> ComputedOptions<T> {
 ///
 /// Call [`Self::unsubscribe`] to tear down early, or [`Self::detach`] to leave the
 /// subscription active for the lifetime of the scope.
+#[must_use = "dropping a Subscription immediately unsubscribes; bind it or call `.detach()`"]
 pub struct Subscription {
     cancel: Option<Box<dyn FnOnce()>>,
+}
+
+impl fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subscription")
+            .field("active", &self.cancel.is_some())
+            .finish()
+    }
 }
 
 impl Subscription {
@@ -399,8 +428,17 @@ impl Drop for Subscription {
 }
 
 /// RAII guard returned when registering lifecycle or instrumentation hooks.
+#[must_use = "dropping a HookGuard immediately unregisters the hook; bind it or call `.detach()`"]
 pub struct HookGuard {
     cancel: Option<Box<dyn FnOnce()>>,
+}
+
+impl fmt::Debug for HookGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookGuard")
+            .field("active", &self.cancel.is_some())
+            .finish()
+    }
 }
 
 impl HookGuard {

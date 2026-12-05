@@ -293,7 +293,7 @@ fn watched_and_unwatched_lifecycle_hooks_with_cleanup() {
     let _g1 = scope.on_watched(a, move || {
         e1.borrow_mut().push("watched");
         let e1_clean = Rc::clone(&e1);
-        Some(alloc::boxed::Box::new(move || {
+        Some(Box::new(move || {
             e1_clean.borrow_mut().push("cleanup");
         }))
     });
@@ -341,7 +341,7 @@ fn panicking_subscriber_does_not_poison_queue_or_skip_siblings() {
         s_c.borrow_mut().push(*v);
     });
 
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         scope.set(a, 1);
     }));
     assert!(res.is_err());
@@ -356,8 +356,8 @@ fn panicking_subscriber_does_not_poison_queue_or_skip_siblings() {
 #[cfg(feature = "sync")]
 #[test]
 fn sync_scope_multithreaded_concurrent_updates_and_reentrant_subscribers() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
     use crate::SyncScope;

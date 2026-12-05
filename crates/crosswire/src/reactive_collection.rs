@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -35,6 +36,28 @@ where
     views: Rc<RefCell<Vec<WatchedTopK>>>,
     flush_token: u64,
     flush_scheduled: Rc<Cell<bool>>,
+}
+
+impl<T, K, IdFn, Cmp, Flt> core::fmt::Debug for ReactiveCollection<T, K, IdFn, Cmp, Flt>
+where
+    T: Clone + PartialEq + 'static,
+    K: Ord + Clone + 'static,
+    IdFn: Fn(&T) -> K + 'static,
+    Cmp: Fn(&T, &T) -> Ordering + 'static,
+    Flt: ItemFilter<T> + 'static,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut s = f.debug_struct("ReactiveCollection");
+        if let Ok(inner) = self.inner.try_borrow() {
+            s.field("len", &inner.len())
+                .field("indexed_len", &inner.indexed_len())
+                .field("version", &inner.version());
+        } else {
+            s.field("state", &"<borrowed>");
+        }
+        s.field("flush_scheduled", &self.flush_scheduled.get())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T, K, IdFn, Cmp> ReactiveCollection<T, K, IdFn, Cmp, AcceptAll>
@@ -184,7 +207,7 @@ where
                 }
             }
             let unw = Rc::clone(&watch_flag);
-            Some(alloc::boxed::Box::new(move || {
+            Some(Box::new(move || {
                 unw.set(false);
             }))
         });
