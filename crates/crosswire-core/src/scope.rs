@@ -124,6 +124,7 @@ pub(crate) struct ScopeInner {
     draft: Option<Rc<dyn DraftInterceptor>>,
     flush_hooks: Vec<(u64, Rc<dyn Fn()>)>,
     keyed: BTreeMap<String, NodeId>,
+    keyed_rev: BTreeMap<NodeId, String>,
     hydrated: BTreeMap<String, AnyVal>,
     write_captures: Vec<(u64, WriteCaptureFn)>,
     inst_entries: Vec<InstEntry>,
@@ -156,6 +157,7 @@ impl ScopeInner {
             draft: None,
             flush_hooks: Vec::new(),
             keyed: BTreeMap::new(),
+            keyed_rev: BTreeMap::new(),
             hydrated: BTreeMap::new(),
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
@@ -360,6 +362,10 @@ impl ScopeInner {
             if (df & F_IS_COMPUTED) != 0 {
                 if let Some(dn) = self.node_mut(dep) {
                     dn.flags = (df & !(F_WATCHING | F_PENDING)) | F_UNWATCHED;
+                    if let NodeKind::Computed(c) = &mut dn.kind {
+                        c.root_dep = None;
+                        c.root_ver = 0;
+                    }
                 }
                 let mut cur_link = match &self.node(dep).expect("dep alive").kind {
                     NodeKind::Computed(c) => c.deps,
@@ -531,7 +537,7 @@ impl ScopeInner {
     fn propagate(&mut self, source: NodeId, first_edge: u32) {
         let base = self.stk.len();
         let mut e_idx = first_edge;
-        let mut force = false;
+        let mut force_stamp = 0u64;
 
         loop {
             let (e_dep, sub, e_next_sub) = {
@@ -541,6 +547,7 @@ impl ScopeInner {
 
             if let Some(sub_node) = self.node(sub) {
                 let f = sub_node.flags;
+                let sub_mark = sub_node.mark;
                 if (f & F_IS_EFFECT) != 0 {
                     if (f & (F_QUEUED | F_DISPOSED)) == 0 {
                         if let Some(sn) = self.node_mut(sub) {
@@ -558,15 +565,21 @@ impl ScopeInner {
                         self.qt = Some(sub);
                     }
                 } else {
-                    if (f & F_ERROR) != 0 {
-                        force = true;
+                    if (f & F_ERROR) != 0 && force_stamp == 0 {
+                        self.cycle += 1;
+                        force_stamp = self.cycle;
                     }
                     let flag = if e_dep == source { F_DIRTY } else { F_PENDING };
-                    let clean = (f & (F_DIRTY | F_PENDING)) == 0 || force;
+                    let forced = force_stamp != 0 && sub_mark != force_stamp;
+                    let clean = (f & (F_DIRTY | F_PENDING)) == 0 || forced;
+                    if forced && let Some(sn) = self.node_mut(sub) {
+                        sn.mark = force_stamp;
+                    }
                     if (clean || flag < (f & F_PENDING))
                         && let Some(sn) = self.node_mut(sub)
                     {
-                        sn.flags = (f & !(F_PENDING | F_ERROR)) | flag;
+                        let next_flag = if (f & F_DIRTY) != 0 { F_DIRTY } else { flag };
+                        sn.flags = (f & !(F_PENDING | F_ERROR)) | next_flag;
                     }
                     if clean {
                         let child = self.node(sub).and_then(|n| n.subs_head);
@@ -892,7 +905,10 @@ impl Scope {
             inner.add_hook_entry(id, tok, on_watched, on_unwatched);
         }
         if let Some(k) = key {
-            inner.keyed.insert(k, id);
+            if let Some(prev_id) = inner.keyed.insert(k.clone(), id) {
+                inner.keyed_rev.remove(&prev_id);
+            }
+            inner.keyed_rev.insert(id, k);
         }
 
         Atom::from_id(id)
@@ -1566,6 +1582,11 @@ impl Scope {
                 inner.unlink_sub_collect(l_idx, &mut pending_hooks);
                 sub_cur = nx;
             }
+            if let Some(old_key) = inner.keyed_rev.remove(&id)
+                && inner.keyed.get(&old_key) == Some(&id)
+            {
+                inner.keyed.remove(&old_key);
+            }
             inner.keyed.retain(|_, v| *v != id);
 
             let slot = &mut inner.nodes[id.index as usize];
@@ -1676,10 +1697,8 @@ impl Scope {
                 NodeKind::Computed(c) => {
                     c.cycle = cyc;
                     c.cursor = None;
-                    if (pf & F_UNWATCHED) != 0 {
-                        c.root_dep = None;
-                        c.root_ver = 0;
-                    }
+                    c.root_dep = None;
+                    c.root_ver = 0;
                     (pf, prev_sub, Rc::clone(&c.compute_fn), c.val.clone())
                 }
                 _ => return Err(CoreError::Disposed),
@@ -2530,7 +2549,8 @@ impl Scope {
     ) -> Result<(), CoreError> {
         self.ensure_atom_ext_impl(id)?;
         let seq = record.layer_seq;
-        let insert_idx = {
+        let target_updater = Rc::clone(&record.updater);
+        {
             let mut inner = self.inner.borrow_mut();
             let n = inner.node_mut(id).ok_or(CoreError::Disposed)?;
             match &mut n.kind {
@@ -2541,25 +2561,50 @@ impl Scope {
                         idx -= 1;
                     }
                     ext.intents.insert(idx, record);
-                    idx
                 }
                 _ => return Err(CoreError::Disposed),
             }
-        };
+        }
 
-        let guard = DropGuard::new(insert_idx, |idx| {
+        // Only roll back the newly inserted intent if folding intents itself panics before
+        // `atom.val` is updated. Once folding succeeds, keep the intent installed so a panic in
+        // a downstream subscriber still reverts cleanly via `OptimisticLayer::revert`.
+        let guard = DropGuard::new(target_updater, |target| {
             let mut inner = self.inner.borrow_mut();
             if let Some(n) = inner.node_mut(id)
                 && let NodeKind::Atom(a) = &mut n.kind
                 && let Some(ext) = a.ext.as_mut()
-                && idx < ext.intents.len()
+                && let Some(pos) = ext
+                    .intents
+                    .iter()
+                    .rposition(|rec| Rc::ptr_eq(&rec.updater, &target))
             {
-                ext.intents.remove(idx);
+                ext.intents.remove(pos);
             }
         });
-        self.recompute_atom_effective_value_impl(id)?;
+        let next_eff = self.fold_atom_intents_impl(id)?;
         DropGuard::dismiss(guard);
+        self.apply_atom_effective_value(id, next_eff);
         Ok(())
+    }
+
+    fn fold_atom_intents_impl(&self, id: NodeId) -> Result<AnyVal, CoreError> {
+        let (mut val, intents) = {
+            let inner = self.inner.borrow();
+            let n = inner.node(id).ok_or(CoreError::Disposed)?;
+            match &n.kind {
+                NodeKind::Atom(a) => match &a.ext {
+                    Some(ext) => (Rc::clone(&ext.base_val), ext.intents.clone()),
+                    None => return Ok(Rc::clone(&a.val)),
+                },
+                _ => return Err(CoreError::Disposed),
+            }
+        };
+
+        for rec in &intents {
+            val = (rec.updater)(&*val);
+        }
+        Ok(val)
     }
 
     pub(crate) fn strip_layer_intents_impl(&self, id: NodeId, layer_seq: u64) {
@@ -2573,21 +2618,18 @@ impl Scope {
     }
 
     pub(crate) fn recompute_atom_effective_value_impl(&self, id: NodeId) -> Result<(), CoreError> {
-        let (mut val, intents) = {
+        let has_ext = {
             let inner = self.inner.borrow();
             let n = inner.node(id).ok_or(CoreError::Disposed)?;
             match &n.kind {
-                NodeKind::Atom(a) => match &a.ext {
-                    Some(ext) => (Rc::clone(&ext.base_val), ext.intents.clone()),
-                    None => return Ok(()),
-                },
+                NodeKind::Atom(a) => a.ext.is_some(),
                 _ => return Err(CoreError::Disposed),
             }
         };
-
-        for rec in &intents {
-            val = (rec.updater)(&*val);
+        if !has_ext {
+            return Ok(());
         }
+        let val = self.fold_atom_intents_impl(id)?;
         self.apply_atom_effective_value(id, val);
         Ok(())
     }
@@ -2802,7 +2844,17 @@ impl Scope {
             if expected_tid.is_none() {
                 return;
             }
-            inner.keyed.insert(String::from(key), id);
+            if let Some(prev_key) = inner.keyed_rev.insert(id, String::from(key))
+                && prev_key != key
+                && inner.keyed.get(&prev_key) == Some(&id)
+            {
+                inner.keyed.remove(&prev_key);
+            }
+            if let Some(prev_id) = inner.keyed.insert(String::from(key), id)
+                && prev_id != id
+            {
+                inner.keyed_rev.remove(&prev_id);
+            }
             if let Some(n) = inner.node_mut(id)
                 && let NodeKind::Atom(a) = &mut n.kind
                 && let Some(ext) = a.ext.as_mut()
@@ -2833,18 +2885,20 @@ impl Scope {
 
     pub(crate) fn find_atom_key_impl(&self, id: NodeId) -> Option<String> {
         let inner = self.inner.borrow();
+        if let Some(k) = inner.keyed_rev.get(&id) {
+            return Some(k.clone());
+        }
         if let Some(NodeKind::Atom(a)) = inner.node(id).map(|n| &n.kind)
             && let Some(ext) = &a.ext
             && let Some(k) = &ext.key
         {
             return Some(k.clone());
         }
-        for (k, &nid) in &inner.keyed {
-            if nid == id {
-                return Some(k.clone());
-            }
-        }
         None
+    }
+
+    pub(crate) fn is_node_alive_impl(&self, id: NodeId) -> bool {
+        self.inner.borrow().node(id).is_some()
     }
 
     pub(crate) fn keyed_atoms_impl(&self) -> Vec<(String, NodeId)> {

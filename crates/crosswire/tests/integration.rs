@@ -179,3 +179,23 @@ fn collection_edits_can_read_reenter_and_migrate_keys() {
     }));
     assert_eq!(col.get_top_k(2), [(2, 4), (3, 3)]);
 }
+
+#[test]
+fn reactive_collection_disposes_and_prunes_top_k_signals() {
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |e: &Entry| e.id, |a, b| b.score.cmp(&a.score));
+    col.upsert(Entry { id: 1, score: 10 });
+
+    let top1 = col.top_k_signal(1);
+    let top2 = col.top_k_signal(2);
+    assert_eq!(scope.get(top1).len(), 1);
+
+    assert!(col.dispose_top_k_signal(top1));
+    assert!(!col.dispose_top_k_signal(top1));
+    assert!(scope.try_get(top1).is_err());
+
+    // Disposing top2 directly via Scope::dispose must also prune cleanly on next collection write
+    assert!(scope.dispose(top2));
+    col.upsert(Entry { id: 2, score: 20 });
+    assert!(scope.try_get(top2).is_err());
+}

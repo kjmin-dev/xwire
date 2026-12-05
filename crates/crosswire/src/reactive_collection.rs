@@ -6,8 +6,8 @@ use core::cmp::Ordering;
 
 use crosswire_collections::{AcceptAll, Collection, ItemFilter, TopKViewId};
 use crosswire_core::internal::{
-    alloc_token, batch_depth, create_external_signal, emit_external, propagate_external,
-    schedule_flush_hook, update_external_silent,
+    alloc_token, batch_depth, create_external_signal, emit_external, is_node_alive,
+    propagate_external, schedule_flush_hook, update_external_silent,
 };
 use crosswire_core::{CleanupFn, Computed, NodeId, Scope};
 
@@ -164,6 +164,24 @@ where
         self.build_top_k_signal(view_id, initial)
     }
 
+    /// Unregisters a previously created Top-K signal view and disposes its reactive node in the
+    /// owning [`Scope`].
+    pub fn dispose_top_k_signal(&self, sig: Computed<Vec<T>>) -> bool {
+        let target = sig.id();
+        let removed_view = {
+            let mut views = self.views.borrow_mut();
+            views
+                .iter()
+                .position(|v| v.signal_id == target)
+                .map(|idx| views.swap_remove(idx).view_id)
+        };
+        if let Some(view_id) = removed_view {
+            self.inner.borrow_mut().unwatch_top_k(view_id);
+        }
+        let disposed = self.scope.dispose(sig);
+        removed_view.is_some() || disposed
+    }
+
     fn build_top_k_signal(&self, view_id: TopKViewId, initial: Vec<T>) -> Computed<Vec<T>> {
         let watched = Rc::new(Cell::new(false));
         let signal_id_cell: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
@@ -296,6 +314,20 @@ where
     }
 
     fn notify_views(&self) {
+        let stale_views: Vec<TopKViewId> = {
+            let mut views = self.views.borrow_mut();
+            views
+                .extract_if(.., |v| !is_node_alive(&self.scope, v.signal_id))
+                .map(|v| v.view_id)
+                .collect()
+        };
+        if !stale_views.is_empty() {
+            let mut col = self.inner.borrow_mut();
+            for vid in stale_views {
+                col.unwatch_top_k(vid);
+            }
+        }
+
         let dirty_watched: Vec<(TopKViewId, NodeId)> = {
             let col = self.inner.borrow();
             let views = self.views.borrow();

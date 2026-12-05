@@ -2,9 +2,11 @@
 //! execution and zero-allocation stack-frame cycle detection.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
+use core::cell::RefCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
@@ -273,6 +275,7 @@ enum SyncNodeKind {
 struct SyncNode {
     flags: u16,
     version: u64,
+    mark: u64,
     subs_head: Option<u32>,
     subs_tail: Option<u32>,
     kind: SyncNodeKind,
@@ -287,6 +290,7 @@ struct SyncScopeInner {
     scope_id: usize,
     mode: ScopeMode,
     batch_depth: i32,
+    cycle: u64,
     nodes: Vec<SyncNodeSlot>,
     free_nodes: Vec<u32>,
     links: Vec<Option<SyncLink>>,
@@ -306,6 +310,7 @@ impl SyncScopeInner {
             } else {
                 0
             },
+            cycle: 0,
             nodes: Vec::new(),
             free_nodes: Vec::new(),
             links: Vec::new(),
@@ -545,7 +550,7 @@ impl SyncScopeInner {
     fn propagate(&mut self, source: NodeId, first_edge: u32) {
         let base = self.stk.len();
         let mut e_idx = first_edge;
-        let mut force = false;
+        let mut force_stamp = 0u64;
 
         loop {
             let (e_dep, sub, e_next_sub) = {
@@ -555,6 +560,7 @@ impl SyncScopeInner {
 
             if let Some(sub_node) = self.node(sub) {
                 let f = sub_node.flags;
+                let sub_mark = sub_node.mark;
                 if (f & F_IS_EFFECT) != 0 {
                     if (f & (F_QUEUED | F_DISPOSED)) == 0 {
                         if let Some(sn) = self.node_mut(sub) {
@@ -572,15 +578,21 @@ impl SyncScopeInner {
                         self.qt = Some(sub);
                     }
                 } else {
-                    if (f & F_ERROR) != 0 {
-                        force = true;
+                    if (f & F_ERROR) != 0 && force_stamp == 0 {
+                        self.cycle += 1;
+                        force_stamp = self.cycle;
                     }
                     let flag = if e_dep == source { F_DIRTY } else { F_PENDING };
-                    let clean = (f & (F_DIRTY | F_PENDING)) == 0 || force;
+                    let forced = force_stamp != 0 && sub_mark != force_stamp;
+                    let clean = (f & (F_DIRTY | F_PENDING)) == 0 || forced;
+                    if forced && let Some(sn) = self.node_mut(sub) {
+                        sn.mark = force_stamp;
+                    }
                     if (clean || flag < (f & F_PENDING))
                         && let Some(sn) = self.node_mut(sub)
                     {
-                        sn.flags = (f & !(F_PENDING | F_ERROR)) | flag;
+                        let next_flag = if (f & F_DIRTY) != 0 { F_DIRTY } else { flag };
+                        sn.flags = (f & !(F_PENDING | F_ERROR)) | next_flag;
                     }
                     if clean {
                         let child = self.node(sub).and_then(|n| n.subs_head);
@@ -609,6 +621,7 @@ impl SyncScopeInner {
 struct EvalFrame<'a> {
     node: NodeId,
     parent: Option<&'a Self>,
+    checked: &'a RefCell<BTreeMap<NodeId, u64>>,
 }
 
 impl EvalFrame<'_> {
@@ -631,7 +644,7 @@ impl EvalFrame<'_> {
 pub struct SyncEvalContext<'a> {
     scope: &'a SyncScope,
     frame: Option<&'a EvalFrame<'a>>,
-    recorded: Option<&'a core::cell::RefCell<Vec<(NodeId, u64)>>>,
+    recorded: Option<&'a RefCell<Vec<(NodeId, u64)>>>,
 }
 
 impl fmt::Debug for SyncEvalContext<'_> {
@@ -673,7 +686,12 @@ impl SyncEvalContext<'_> {
         sig: impl Into<SyncSignal<T>>,
     ) -> Result<Arc<T>, CoreError> {
         let id = sig.into().id;
-        let (val, ver) = self.scope.read_raw_with_frame(id, self.frame)?;
+        let checked = RefCell::new(BTreeMap::new());
+        let (val, ver) = self.scope.read_raw_with_frame(
+            id,
+            self.frame,
+            self.frame.map_or(&checked, |f| f.checked),
+        )?;
         if let Some(rec) = self.recorded {
             let mut deps = rec.borrow_mut();
             if !deps.iter().any(|(d, _)| *d == id) {
@@ -805,6 +823,7 @@ impl SyncScope {
         let id = inner.alloc_node(SyncNode {
             flags: F_ATOM_INIT,
             version: 0,
+            mark: 0,
             subs_head: None,
             subs_tail: None,
             kind: SyncNodeKind::Atom(SyncAtomData {
@@ -824,6 +843,7 @@ impl SyncScope {
         let id = inner.alloc_node(SyncNode {
             flags: F_COMP_INIT,
             version: 0,
+            mark: 0,
             subs_head: None,
             subs_tail: None,
             kind: SyncNodeKind::Computed(SyncComputedData {
@@ -866,7 +886,8 @@ impl SyncScope {
         sig: impl Into<SyncSignal<T>>,
     ) -> Result<Arc<T>, CoreError> {
         let id = sig.into().id;
-        let (val, _ver) = self.read_raw_with_frame(id, None)?;
+        let checked = RefCell::new(BTreeMap::new());
+        let (val, _ver) = self.read_raw_with_frame(id, None, &checked)?;
         val.downcast::<T>().map_err(|_| CoreError::TypeMismatch)
     }
 
@@ -885,6 +906,7 @@ impl SyncScope {
         &self,
         id: NodeId,
         frame: Option<&EvalFrame<'_>>,
+        checked: &RefCell<BTreeMap<NodeId, u64>>,
     ) -> Result<(SyncVal, u64), CoreError> {
         {
             let inner = self.lock();
@@ -892,8 +914,10 @@ impl SyncScope {
             match &node.kind {
                 SyncNodeKind::Atom(a) => return Ok((Arc::clone(&a.val), node.version)),
                 SyncNodeKind::Computed(c) => {
-                    if (node.flags & F_CHECK_MASK) == 0
-                        && let Some(val) = &c.val
+                    if let Some(val) = &c.val
+                        && ((node.flags & F_CHECK_MASK) == 0
+                            || ((node.flags & (F_DIRTY | F_PENDING)) == 0
+                                && checked.borrow().get(&id) == Some(&node.version)))
                     {
                         return Ok((Arc::clone(val), node.version));
                     }
@@ -902,7 +926,7 @@ impl SyncScope {
             }
         }
 
-        self.pull(id, frame)
+        self.pull(id, frame, checked)
     }
 
     /// Writes a new value to a [`SyncAtom<T>`].
@@ -1007,8 +1031,11 @@ impl SyncScope {
             Some(n) => n.flags,
             None => return SyncSubscription::noop(),
         };
-        if (init_flags & F_CHECK_MASK) != 0 && self.pull(target, None).is_err() {
-            return SyncSubscription::noop();
+        if (init_flags & F_CHECK_MASK) != 0 {
+            let checked = RefCell::new(BTreeMap::new());
+            if self.pull(target, None, &checked).is_err() {
+                return SyncSubscription::noop();
+            }
         }
 
         let erased: SyncEffectFn = Arc::new(move |val: &dyn Any| {
@@ -1025,6 +1052,7 @@ impl SyncScope {
             let eff_id = inner.alloc_node(SyncNode {
                 flags: F_IS_EFFECT,
                 version: 0,
+                mark: 0,
                 subs_head: None,
                 subs_tail: None,
                 kind: SyncNodeKind::Effect(SyncEffectData {
@@ -1054,8 +1082,11 @@ impl SyncScope {
         let subscription = self.subscription_guard(eff_id, link_idx);
 
         let post_flags = self.lock().node(target).map_or(0, |n| n.flags);
-        if (post_flags & (F_DIRTY | F_PENDING)) != 0 && self.pull(target, None).is_err() {
-            return SyncSubscription::noop();
+        if (post_flags & (F_DIRTY | F_PENDING)) != 0 {
+            let checked = RefCell::new(BTreeMap::new());
+            if self.pull(target, None, &checked).is_err() {
+                return SyncSubscription::noop();
+            }
         }
 
         {
@@ -1137,6 +1168,7 @@ impl SyncScope {
         &self,
         id: NodeId,
         parent_frame: Option<&EvalFrame<'_>>,
+        checked: &RefCell<BTreeMap<NodeId, u64>>,
     ) -> Result<(SyncVal, u64), CoreError> {
         if let Some(pf) = parent_frame
             && pf.contains(id)
@@ -1163,8 +1195,9 @@ impl SyncScope {
             let this_frame = EvalFrame {
                 node: id,
                 parent: parent_frame,
+                checked,
             };
-            let recorded = core::cell::RefCell::new(Vec::new());
+            let recorded = RefCell::new(Vec::new());
             let cx = SyncEvalContext {
                 scope: self,
                 frame: Some(&this_frame),
@@ -1263,6 +1296,7 @@ impl SyncScope {
                     cur = nx;
                 }
             }
+            checked.borrow_mut().insert(id, result_ver);
             return Ok((result_val, result_ver));
         }
     }
@@ -1271,6 +1305,7 @@ impl SyncScope {
         &self,
         root: NodeId,
         frame: Option<&EvalFrame<'_>>,
+        checked: &RefCell<BTreeMap<NodeId, u64>>,
     ) -> Result<(SyncVal, u64), CoreError> {
         loop {
             let (is_dirty, deps_snapshot) = {
@@ -1279,8 +1314,10 @@ impl SyncScope {
                 match &node.kind {
                     SyncNodeKind::Atom(a) => return Ok((Arc::clone(&a.val), node.version)),
                     SyncNodeKind::Computed(c) => {
-                        if (node.flags & F_CHECK_MASK) == 0
-                            && let Some(val) = &c.val
+                        if let Some(val) = &c.val
+                            && ((node.flags & F_CHECK_MASK) == 0
+                                || ((node.flags & (F_DIRTY | F_PENDING)) == 0
+                                    && checked.borrow().get(&root) == Some(&node.version)))
                         {
                             return Ok((Arc::clone(val), node.version));
                         }
@@ -1302,7 +1339,7 @@ impl SyncScope {
             };
 
             if is_dirty {
-                return self.update_computed(root, frame);
+                return self.update_computed(root, frame, checked);
             }
 
             let mut any_changed = false;
@@ -1320,8 +1357,12 @@ impl SyncScope {
                     any_changed = true;
                     break;
                 }
-                if is_computed && (dep_flags & F_CHECK_MASK) != 0 {
-                    let (_, new_ver) = self.pull(dep, frame)?;
+                if is_computed
+                    && (dep_flags & F_CHECK_MASK) != 0
+                    && !((dep_flags & (F_DIRTY | F_PENDING)) == 0
+                        && checked.borrow().get(&dep) == Some(&dep_ver))
+                {
+                    let (_, new_ver) = self.pull(dep, frame, checked)?;
                     if new_ver != lv {
                         any_changed = true;
                         break;
@@ -1330,7 +1371,7 @@ impl SyncScope {
             }
 
             if any_changed {
-                return self.update_computed(root, frame);
+                return self.update_computed(root, frame, checked);
             }
 
             // Re-validate atomically under the mutex before clearing `F_PENDING` so we never
@@ -1373,6 +1414,7 @@ impl SyncScope {
                         n.flags &= !F_PENDING;
                     }
                     if let Some(val) = cur_val {
+                        checked.borrow_mut().insert(root, cur_ver);
                         return Ok((val, cur_ver));
                     }
                 }
@@ -1456,8 +1498,11 @@ impl SyncScope {
                             .lock()
                             .node(target)
                             .is_some_and(|n| (n.flags & (F_DIRTY | F_PENDING)) != 0);
-                        if needs_pull && self.pull(target, None).is_err() {
-                            break None;
+                        if needs_pull {
+                            let checked = RefCell::new(BTreeMap::new());
+                            if self.pull(target, None, &checked).is_err() {
+                                break None;
+                            }
                         }
 
                         let mut inner = self.lock();

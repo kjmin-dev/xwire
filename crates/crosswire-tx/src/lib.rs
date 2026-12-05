@@ -159,8 +159,12 @@ impl OptimisticLayer {
             layer_seq: self.seq,
             updater: erased,
         };
-        if push_layer_intent(&self.scope, id, rec).is_ok() && !self.touched.contains(&id) {
+        let was_touched = self.touched.contains(&id);
+        if !was_touched {
             self.touched.push(id);
+        }
+        if push_layer_intent(&self.scope, id, rec).is_err() && !was_touched {
+            self.touched.pop();
         }
     }
 

@@ -55,7 +55,6 @@ interface ReactiveScope {
   subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>): Unsubscribe;
   batch<R>(fn: () => R): R;
   untracked<R>(fn: () => R): R;
-  dispose(): void;
 }
 ```
 
@@ -122,7 +121,7 @@ Fine-grained keyed atom maps and type-safe subscribable lenses.
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `delete`, `clear`, `keys`, `size`). Supports automatic unwatched-key eviction (`evict: 'unchanged' \| 'unwatched' \| 'none'`, `ttlMs`, `maxEntries`). |
+| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`). Supports automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `equals`, `ttl`). |
 | `focus` | `focus<T extends object, const P extends DeepPath<T>>(root: WritableSignal<T>, ...path: P): Atom<DeepValue<T, P>>` | Recursive type-safe subscribable lens (`ComputedNode` + `WritableSignal` + `_lift` for `OptimisticLayer` and `SyncBridge` interop). Handles arrays via immutable `Array.prototype.with`, null-prototype objects, and `__proto__` keys safely. |
 
 ---
@@ -236,8 +235,8 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 
 - **Single-threaded arena (`Scope`, `no_std + alloc`):**
   - `Scope::new()`, `Scope::ssr()`, `Scope::with_mode(ScopeMode)`
-  - `scope.atom(val)` / `scope.atom_with_options(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle)
-  - `scope.computed(|cx| ...)` / `scope.computed_with_options(...)` -> `Computed<T>` (scope-bound `Copy`)
+  - `scope.atom(val)` / `scope.atom_with(val, AtomOptions)` / `scope.atom_with_eq(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle)
+  - `scope.computed(|cx| ...)` / `scope.computed_with_prev(|cx, prev| ...)` / `scope.computed_with(|cx, prev| ..., ComputedOptions)` -> `Computed<T>` (scope-bound `Copy`)
   - Zero-`Clone` reads: `scope.with(sig, |v| ...)`, `scope.get_rc(sig)`, plus `scope.get(sig)` (`T: Clone`), `scope.try_get(sig) -> Result<T, CoreError>`
   - Writes & batching: `scope.set(atom, val)`, `scope.update(atom, |v| ...)`, `scope.batch(|| ...)`, `scope.untracked(|| ...)`
   - Lifecycle & RAII guards (`#[must_use]`): `scope.subscribe(sig, |v| ...) -> Subscription`, `scope.on_watched(sig, ...) -> HookGuard`, `scope.on_unwatched(sig, ...) -> HookGuard`
@@ -261,8 +260,8 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 
 - **`Collection<T, K, Cmp, Flt>`:** Standalone 2-level Chunked B-Tree (`BLOCK_TARGET = 128`, single-copy generational slot arena — no `T: Clone` required!).
   - Constructors: `Collection::new(get_id, compare)`, `Collection::with_filter(get_id, compare, filter)`
-  - Mutations: `insert`, `upsert`, `upsert_many`, `update_in_place`, `delete`, `clear`
-  - Queries & incremental views: `get`, `contains_key`, `len`, `indexed_len`, `top_k(k)`, `register_top_k_view(k) -> TopKViewId`, `unregister_top_k_view(id)`, `drain_dirty_views()`
+  - Mutations: `insert`, `upsert`, `upsert_many`, `update`, `mutate`, `delete`, `clear`
+  - Queries & incremental views: `get`, `get_with_revision`, `contains_key`, `iter_sorted`, `len`, `indexed_len`, `top_k(k)`, `top_k_refs(k)`, `top_k_filtered_refs(k, pred)`, `watch_top_k(k) -> TopKViewId`, `watch_top_k_filtered(k, pred) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `sync_dirty_views()`
 
 ## 13. `crosswire-protocol`
 
@@ -277,7 +276,7 @@ All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`a
 
 - **Cargo features:** `default = ["std", "sync", "core", "tx", "collections", "protocol"]`.
   - Pure `no_std + alloc` / `wasm32-unknown-unknown`: `default-features = false, features = ["core", "tx", "collections", "protocol"]`.
-- **`ReactiveCollection<T, K>`:** Bridges `crosswire-collections` + `crosswire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k) -> Signal<Vec<T>>` with 1x/batch coalesced materialization and STM `Draft` compatibility.
+- **`ReactiveCollection<T, K>`:** Bridges `crosswire-collections` + `crosswire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k) -> Computed<Vec<T>>`, `col.top_k_filtered_signal(k, pred)`, and `col.dispose_top_k_signal(sig)` with 1x/batch coalesced materialization and STM `Draft` compatibility.
 - **`crosswire::prelude::*`:** Ergonomic re-export of all enabled crates' primary types and functions.
 
 ---

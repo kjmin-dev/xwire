@@ -330,6 +330,11 @@ pub fn node_version(scope: &Scope, id: NodeId) -> u64 {
     scope.node_version_impl(id)
 }
 
+/// Returns `true` if `id` refers to a live node in `scope`.
+pub fn is_node_alive(scope: &Scope, id: NodeId) -> bool {
+    scope.is_node_alive_impl(id)
+}
+
 /// Gets or lazily initializes a typed per-scope extension object (the zero-global, leak-free
 /// Rust equivalent of `WeakMap<Scope, E>`).
 pub fn get_or_init_scope_ext<E: 'static>(scope: &Scope, init: impl FnOnce() -> E) -> Rc<E> {

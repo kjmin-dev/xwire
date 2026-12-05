@@ -128,12 +128,12 @@ function addHook(dep: DepNode, fn: WatchedHook | UnwatchedHook, idx: 0 | 1): Uns
   };
 }
 
-function fireHooks(dep: DepNode, idx: 0 | 1, rollingBack = false): void {
+function fireHooks(dep: DepNode, idx: 0 | 1): unknown {
   const e = dep._scope._hk?.get(dep);
-  if (!e) return;
+  if (!e) return NO_ERR;
+  let firstError: unknown = NO_ERR;
   runUntracked(dep._scope, () => {
     if (idx) {
-      let firstError: unknown = NO_ERR;
       for (const stop of [...e[2].splice(0), ...e[1]]) {
         try {
           stop();
@@ -141,44 +141,44 @@ function fireHooks(dep: DepNode, idx: 0 | 1, rollingBack = false): void {
           if (firstError === NO_ERR) firstError = err;
         }
       }
-      if (!rollingBack && firstError !== NO_ERR) throw firstError;
     } else {
-      for (const w of e[0]) {
+      for (const w of e[0].slice()) {
         const r = w();
         if (typeof r === 'function') e[2].push(r);
       }
     }
   });
+  return firstError;
 }
 
 export function linkSub(link: Link): void {
   const dep = link.d;
-  if (!dep._subs) {
-    const df = dep.flags;
-    if (!(df & F_WATCHING)) {
-      dep.flags = (df & ~F_UNWATCHED) | F_WATCHING;
-      try {
-        if (df & F_HAS_HOOKS) fireHooks(dep, 0);
-        if (df & F_UNWATCHED) {
-          const comp = dep as ComputedNode<any>;
-          for (let l = comp._deps; l; l = l.n) {
-            linkSub(l);
-            if (l.d._version !== l.v) comp.flags |= F_DIRTY;
-            else if (l.d.flags & (F_DIRTY | F_PENDING)) comp.flags |= F_PENDING;
-          }
-        }
-      } catch (err) {
-        if (!dep._subs) unwatch(dep, true);
-        throw err;
-      }
-    }
-  }
   const prev = dep._st;
   link.a = prev;
   link.b = undefined;
   dep._st = link;
-  if (prev) prev.b = link;
-  else dep._subs = link;
+  if (prev) {
+    prev.b = link;
+    return;
+  }
+  dep._subs = link;
+  const df = dep.flags;
+  if (df & F_WATCHING) return;
+  dep.flags = (df & ~F_UNWATCHED) | F_WATCHING;
+  try {
+    if (df & F_HAS_HOOKS) fireHooks(dep, 0);
+    if (df & F_UNWATCHED && dep._subs) {
+      const comp = dep as ComputedNode<any>;
+      for (let l = comp._deps; l; l = l.n) {
+        if (!l.a && l.d._subs !== l) linkSub(l);
+        if (l.d._version !== l.v) comp.flags |= F_DIRTY;
+        else if (l.d.flags & (F_DIRTY | F_PENDING)) comp.flags |= F_PENDING;
+      }
+    }
+  } catch (err) {
+    unlinkSub(link, true);
+    throw err;
+  }
 }
 
 export function unlinkSub(link: Link, rollingBack = false): void {
@@ -198,13 +198,26 @@ export function unlinkSub(link: Link, rollingBack = false): void {
 
 function unwatch(dep: DepNode, rollingBack: boolean): void {
   const df = dep.flags;
+  let firstErr: unknown = NO_ERR;
   if (df & F_IS_COMPUTED) {
+    const comp = dep as ComputedNode<any>;
     dep.flags = (df & ~(F_WATCHING | F_PENDING)) | F_UNWATCHED;
-    for (let l = (dep as ComputedNode<any>)._deps; l; l = l.n) unlinkSub(l, rollingBack);
+    comp._r = undefined;
+    for (let l = comp._deps; l; l = l.n) {
+      try {
+        unlinkSub(l, rollingBack);
+      } catch (err) {
+        if (firstErr === NO_ERR) firstErr = err;
+      }
+    }
   } else {
     dep.flags = df & ~F_WATCHING;
   }
-  if (df & F_HAS_HOOKS) fireHooks(dep, 1, rollingBack);
+  if (df & F_HAS_HOOKS) {
+    const e = fireHooks(dep, 1);
+    if (firstErr === NO_ERR) firstErr = e;
+  }
+  if (!rollingBack && firstErr !== NO_ERR) throw firstErr;
 }
 
 function mergeRoot(dep: DepNode, sub: ComputedNode<any>): void {
@@ -268,7 +281,7 @@ export function propagate(source: DepNode, e: Link, scope: ScopeImpl): void {
   // Fast 1st-hop loop (avoids touching _stk on B1 1-hop & B6 already-dirty repeat writes)
   let stk: Link[] | undefined;
   let base = 0;
-  let force = 0;
+  let forceStamp = 0;
 
   for (;;) {
     const sub = e.s;
@@ -283,14 +296,17 @@ export function propagate(source: DepNode, e: Link, scope: ScopeImpl): void {
         scope._qt = eff;
       }
     } else {
-      if ((f & F_ERROR) !== 0) force = 1;
+      const comp = sub as ComputedNode<any>;
+      if ((f & F_ERROR) !== 0 && forceStamp === 0) forceStamp = ++scope._c;
       const flag = e.d === source ? F_DIRTY : F_PENDING;
-      const clean = (f & (F_DIRTY | F_PENDING)) === 0 || force !== 0;
+      const clean =
+        (f & (F_DIRTY | F_PENDING)) === 0 || (forceStamp !== 0 && comp._m !== forceStamp);
+      if (forceStamp !== 0) comp._m = forceStamp;
       if (clean || flag < (f & F_PENDING)) {
-        sub.flags = (f & ~(F_PENDING | F_ERROR)) | flag;
+        sub.flags = (f & ~(F_PENDING | F_ERROR)) | (f & F_DIRTY || flag);
       }
       if (clean) {
-        const child = (sub as ComputedNode<any>)._subs;
+        const child = comp._subs;
         if (child !== undefined) {
           if (e.b !== undefined) {
             if (stk === undefined) {
@@ -324,10 +340,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   _syncEvalScope = scope;
   node._c = ++scope._c;
   node._u = undefined;
-  if ((pf & F_UNWATCHED) !== 0) {
-    node._r = undefined;
-    node._rv = 0;
-  }
+  if (node._r) node._r = undefined;
   node.flags = (pf & ~(F_PENDING | F_EXTERNAL)) | F_DIRTY | F_ERROR | F_RECURSED_CHECK;
 
   let next: T;
@@ -344,7 +357,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   }
 
   node.flags &= ~(F_DIRTY | F_ERROR);
-  if (node._r === node) node._r = undefined;
+  if ((node._r as DepNode | undefined) === node) node._r = undefined;
 
   const tail = node._u as Link | undefined;
   let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
@@ -573,10 +586,7 @@ function reportDrainErr(scope: ScopeImpl, err: unknown): void {
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
   reportDrainErr(scope, firstErr);
   let count = 0;
-  while (
-    scope._qh !== undefined ||
-    (scope._flushHooks !== undefined && scope._flushHooks.size > 0)
-  ) {
+  while (scope._qh || scope._flushHooks?.size) {
     try {
       count += _drain(scope);
     } catch (e) {
@@ -593,26 +603,20 @@ export function flushScope(scope: ScopeImpl): void {
   let count = 0;
   try {
     const eff = scope._qh;
-    const hooks = scope._flushHooks;
-    if (eff !== undefined && eff._q === undefined && (hooks === undefined || hooks.size === 0)) {
+    if (eff && !eff._q && !scope._flushHooks?.size) {
       scope._qh = scope._qt = undefined;
       if (((eff.flags &= ~F_QUEUED) & F_DISPOSED) === 0) {
         const link = eff._d;
         const tgt = link.d;
         const tf = tgt.flags;
-        if ((tf & (F_DIRTY | F_PENDING)) !== 0) pull(tgt as ComputedNode<any>, tf, scope);
-        if ((eff.flags & F_DISPOSED) === 0 && link.v !== tgt._version) {
+        if (tf & (F_DIRTY | F_PENDING)) pull(tgt as ComputedNode<any>, tf, scope);
+        if (!(eff.flags & F_DISPOSED) && link.v !== tgt._version) {
           link.v = tgt._version;
           count = 1;
           eff._f(tgt._val);
         }
       }
-      if (
-        scope._qh !== undefined ||
-        (scope._flushHooks !== undefined && scope._flushHooks.size > 0)
-      ) {
-        count += _drain(scope);
-      }
+      if (scope._qh || scope._flushHooks?.size) count += _drain(scope);
     } else {
       count = _drain(scope);
     }
@@ -623,9 +627,9 @@ export function flushScope(scope: ScopeImpl): void {
     scope._sub = prevSub;
     scope._batchDepth--;
     const inst = scope._inst;
-    if (inst !== undefined) {
+    if (inst) {
       _lastComputeErr = NO_ERR;
-      if (inst.onFlush !== undefined) inst.onFlush(count);
+      inst.onFlush?.(count);
     }
   }
 }
@@ -643,11 +647,9 @@ export function emitAtom<T>(node: AtomNode<T>, val: T): void {
 
 function setAtomSlow<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
   const sc = node._scope;
-  if (sc._draft !== undefined) {
-    sc._draft.writeAtom(node, raw ? () => next as T : next);
-    return;
-  }
-  node._ext!.write(node, raw ? () => next as T : next);
+  const v = raw ? () => next as T : next;
+  if (sc._draft) sc._draft.writeAtom(node, v);
+  else node._ext!.write(node, v);
 }
 
 function setAtom<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {

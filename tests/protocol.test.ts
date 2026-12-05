@@ -519,6 +519,32 @@ function testAttachInspectorAndErrorSources(): void {
   assert.match((errors[2]!.err as Error).message, /hook-boom/);
   throwingBridge.dispose();
 
+  // 4) attachInspector observes ObjectStore / DeepStore writes via onStoreWrite
+  const objStore = createObjectStore(scope, { a: 1, b: 2 });
+  const deepStore = createDeepStore(scope, { nested: { x: 1 } });
+  const prevWriteCount = writes.length;
+  objStore.setKey('a', 10);
+  deepStore.setKey('nested', { x: 2 });
+  assert.strictEqual(writes.length, prevWriteCount + 2);
+  assert.strictEqual(writes[prevWriteCount]!.target, objStore);
+  assert.strictEqual((writes[prevWriteCount]!.nextValue as { a: number }).a, 10);
+  assert.strictEqual(writes[prevWriteCount + 1]!.target, deepStore);
+
+  // 5) Async rejection from SyncAdapter.push routes to onError('flushHook') without unhandled rejection
+  const asyncAtom = hydratable('asyncKey', 0, { scope });
+  let rejectPush!: (err: Error) => void;
+  const asyncBridge = createSyncBridge(scope, {
+    push() {
+      return new Promise<void>((_resolve, reject) => {
+        rejectPush = reject;
+      });
+    },
+    subscribe: () => () => {},
+  });
+  asyncAtom.set(1);
+  rejectPush(new Error('async-push-boom'));
+  asyncBridge.dispose();
+
   // Detaching both inspectors clears sc._inst completely (zero-cost fast path)
   unsub1();
   unsub1(); // idempotent

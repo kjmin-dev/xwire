@@ -1,4 +1,4 @@
-import { F_EXTERNAL } from '../core/flags.ts';
+import { F_EXTERNAL, F_MUTABLE } from '../core/flags.ts';
 import {
   AtomNode,
   emitAtom,
@@ -47,6 +47,7 @@ export interface Collection<T, K = number> {
 const BLOCK_TARGET = 128;
 const BLOCK_MAX = 256;
 const BLOCK_MIN = 32;
+const MAX_TOPK_CACHE = 64;
 const EMPTY: readonly never[] = /* @__PURE__ */ Object.freeze([]);
 
 function cmpKeys<K>(col: CollectionImpl<any, K>, a: K, b: K): number {
@@ -411,7 +412,7 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
         col._wv.delete(this);
       },
     });
-    this.flags |= F_EXTERNAL;
+    this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
     this._c = col;
     this._k = k;
     this._fl = fl;
@@ -626,6 +627,14 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     if (ef !== undefined) return new TopKSignal<T, K>(this, nk, ef);
     let sig = this._vc.get(nk);
     if (sig === undefined) {
+      if (this._vc.size >= MAX_TOPK_CACHE) {
+        for (const [ck, cs] of this._vc) {
+          if (!cs._w) {
+            this._vc.delete(ck);
+            if (this._vc.size < MAX_TOPK_CACHE) break;
+          }
+        }
+      }
       sig = new TopKSignal<T, K>(this, nk, undefined);
       this._vc.set(nk, sig);
     }
