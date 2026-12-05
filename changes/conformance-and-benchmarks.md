@@ -1,2 +1,0 @@
-- **Conformance** — Shared cross-language test vectors (`spec/conformance.json` v2) validating exact parity across TypeScript (`tests/conformance.test.ts`) and Rust (`crates/crosswire/tests/conformance.rs`) for optimistic rebasing, STM drafts, Top-K collections, and JSON/u64 wire hydration.
-- **Benchmarks** — Cross-engine 15-run isolated V8 (`Node v26`) and JavaScriptCore (`Bun 1.3`) precision benchmark harness using Rolldown 1.4 virtual tree-shaken bundle budgeting (`--check-bundles`) enforced in CI.

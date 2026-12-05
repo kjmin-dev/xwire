@@ -1,1 +1,0 @@
-- **Core** — Zero-global scoped push-pull reactive engine (`@xwire/core`) with `ReactiveScope` (`client` / `ssr` modes), forward-only GC-safe unwatched computeds (`WeakRef`-verified), diamond glitch-freedom, early cutoff, cycle detection, exception-safe flush recovery, TC39 `onWatched`/`onUnwatched` hooks with rollback, and 5 lazy extension slots in a strict 2-tier star topology.

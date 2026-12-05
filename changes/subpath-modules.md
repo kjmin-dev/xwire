@@ -1,6 +1,0 @@
-- **SSR** — Scoped `hydratable`, `dehydrate`, and out-of-order `hydrate` (`@xwire/core/ssr`) for per-request server isolation and lazy client registration.
-- **Transactions** — Rebaseable `createOptimisticLayer`, async `runOptimistic` with `AbortSignal` rollback, zero-flicker atomic `settle()`, and STM read-verify `createDraft` (`@xwire/core/transactions`).
-- **Optics & Stores** — `createAtomMap` and type-safe subscribable `focus()` lenses (`@xwire/core/optics`), lazy Copy-on-Write `createObjectStore` (`@xwire/core/object`), and PathTrie proxy `createDeepStore` (`@xwire/core/compat`).
-- **Collections** — Incremental 2-level Chunked Sorted Block Index with `O(1)` Top-K boundary pruning and reactive `topK(k)` signals (`@xwire/core/collections`).
-- **Protocol** — Open `fromExternalSource`, coalesced `createSyncBridge` with echo suppression and optimistic rebasing, and zero-cost `attachInspector` hooks (`@xwire/core/protocol`).
-- **React** — React 19 Compiler-safe `ScopeProvider`, `useSignal`, `useDeferredSignal`, `useSelector`, and `SelectorStabilizer` (`@xwire/core/react`).
