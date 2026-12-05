@@ -72,7 +72,7 @@ export interface CandidateModule {
   readonly id: string;
   readonly name: string;
   readonly architecture: string;
-  /** Relative path from bench/ for esbuild bundle+gzip measurement */
+  /** Relative path from bench/ for Rolldown bundle+gzip measurement */
   readonly coreEntryFile: string;
   readonly capabilities: CandidateCapabilities;
   createScope(options?: { mode?: 'client' | 'ssr' }): BenchScope;

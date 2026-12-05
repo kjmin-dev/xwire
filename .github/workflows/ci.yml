@@ -35,6 +35,9 @@ jobs:
       - name: Typecheck benchmark harness (tsrs)
         run: npm run typecheck:bench
 
+      - name: Verify tree-shaken bundle budgets (Rolldown + gzip)
+        run: node ./bench/run_precision_bench.ts --check-bundles
+
       - name: Build ESM and declarations (tsrs)
         run: npm run build
 

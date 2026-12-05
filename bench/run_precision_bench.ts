@@ -5,7 +5,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import * as esbuild from 'esbuild';
+import { rolldown } from 'rolldown';
 
 import { createCollection } from '../src/collections/index.ts';
 import { createScope as createXwireScope } from '../src/index.ts';
@@ -2572,29 +2572,45 @@ interface SubpathBundleEntry {
 }
 
 async function bundleVirtual(contents: string): Promise<BundleMeasure> {
-  const built = await esbuild.build({
-    stdin: {
-      contents,
-      resolveDir: ROOT_DIR,
-      loader: 'ts',
-    },
-    nodePaths: [path.join(BENCH_DIR, 'node_modules')],
-    bundle: true,
-    minify: true,
-    treeShaking: true,
-    format: 'esm',
+  const virtualId = path.join(ROOT_DIR, '__xwire_virtual_entry__.ts');
+  const bundle = await rolldown({
+    input: virtualId,
+    cwd: ROOT_DIR,
     external: ['react'],
-    write: false,
+    treeshake: true,
+    resolve: {
+      modules: [path.join(BENCH_DIR, 'node_modules'), 'node_modules'],
+    },
+    plugins: [
+      {
+        name: 'xwire-virtual-entry',
+        resolveId(id) {
+          return id === virtualId ? id : null;
+        },
+        load(id) {
+          return id === virtualId ? contents : null;
+        },
+      },
+    ],
   });
-  const code = built.outputFiles[0]!.contents;
-  const minifiedBytes = code.byteLength;
-  const gzippedBytes = zlib.gzipSync(code, { level: 9 }).byteLength;
-  return {
-    minifiedBytes,
-    minifiedKB: round(minifiedBytes / 1024, 2),
-    gzippedBytes,
-    gzippedKB: round(gzippedBytes / 1024, 2),
-  };
+  try {
+    const generated = await bundle.generate({
+      format: 'esm',
+      minify: true,
+      comments: false,
+    });
+    const code = Buffer.from(generated.output[0]!.code, 'utf8');
+    const minifiedBytes = code.byteLength;
+    const gzippedBytes = zlib.gzipSync(code, { level: 9 }).byteLength;
+    return {
+      minifiedBytes,
+      minifiedKB: round(minifiedBytes / 1024, 2),
+      gzippedBytes,
+      gzippedKB: round(gzippedBytes / 1024, 2),
+    };
+  } finally {
+    await bundle.close();
+  }
 }
 
 async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
@@ -2619,7 +2635,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     standalone: await bundleVirtual(`export * from '@tanstack/store';`),
   });
 
-  // @xwire/core minimal & full (v0.1 regression caps: ~5-10% headroom above measured gzip sizes)
+  // @xwire/core minimal & full (v0.1 Rolldown + Oxc minifier caps: ~5-10% headroom)
   const xwireMin = await bundleVirtual(
     `export { atom, computed, subscribe, batch } from './src/index.ts';`,
   );
@@ -2627,9 +2643,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'xwire_core_minimal',
     label: '@xwire/core { atom, computed, subscribe, batch }',
     standalone: xwireMin,
-    budgetGzipBytes: 3277,
+    budgetGzipBytes: 3226,
     budgetKind: 'standalone',
-    budgetPass: xwireMin.gzippedBytes <= 3277,
+    budgetPass: xwireMin.gzippedBytes <= 3226,
   });
 
   const xwireFull = await bundleVirtual(`export * from './src/index.ts';`);
@@ -2637,9 +2653,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'xwire_core_full',
     label: '@xwire/core (export *)',
     standalone: xwireFull,
-    budgetGzipBytes: 3379,
+    budgetGzipBytes: 3328,
     budgetKind: 'standalone',
-    budgetPass: xwireFull.gzippedBytes <= 3379,
+    budgetPass: xwireFull.gzippedBytes <= 3328,
   });
 
   // Every @xwire/core subpath: standalone + incremental delta over core full (consistent delta caps)
@@ -2651,13 +2667,13 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     budgetKind: 'standalone' | 'delta';
   }> = [
     { id: 'xwire_ssr', label: '@xwire/core/ssr', file: './src/ssr/index.ts', budgetGzipBytes: 768, budgetKind: 'delta' },
-    { id: 'xwire_transactions', label: '@xwire/core/transactions', file: './src/transactions/index.ts', budgetGzipBytes: 3277, budgetKind: 'delta' },
+    { id: 'xwire_transactions', label: '@xwire/core/transactions', file: './src/transactions/index.ts', budgetGzipBytes: 3123, budgetKind: 'delta' },
     { id: 'xwire_optics', label: '@xwire/core/optics', file: './src/optics/index.ts', budgetGzipBytes: 1382, budgetKind: 'delta' },
-    { id: 'xwire_object', label: '@xwire/core/object', file: './src/object/index.ts', budgetGzipBytes: 2150, budgetKind: 'delta' },
+    { id: 'xwire_object', label: '@xwire/core/object', file: './src/object/index.ts', budgetGzipBytes: 2099, budgetKind: 'delta' },
     { id: 'xwire_compat', label: '@xwire/core/compat', file: './src/compat/index.ts', budgetGzipBytes: 2150, budgetKind: 'delta' },
-    { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 1997, budgetKind: 'delta' },
-    { id: 'xwire_collections', label: '@xwire/core/collections', file: './src/collections/index.ts', budgetGzipBytes: 2560, budgetKind: 'delta' },
-    { id: 'xwire_react', label: '@xwire/core/react', file: './src/react/index.ts', budgetGzipBytes: 717, budgetKind: 'delta' },
+    { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 1894, budgetKind: 'delta' },
+    { id: 'xwire_collections', label: '@xwire/core/collections', file: './src/collections/index.ts', budgetGzipBytes: 2509, budgetKind: 'delta' },
+    { id: 'xwire_react', label: '@xwire/core/react', file: './src/react/index.ts', budgetGzipBytes: 666, budgetKind: 'delta' },
   ];
 
   for (const sp of subpaths) {
@@ -2791,7 +2807,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Worker Mode 4: Virtual tree-shaken esbuild + level-9 gzip bundle matrix
+  // Worker Mode 4: Virtual tree-shaken Rolldown + level-9 gzip bundle matrix
   if (process.argv.includes('--worker-bundles')) {
     const res = await runBundleMatrix();
     process.stdout.write(`__PRECISION_BENCH_JSON__${JSON.stringify(res)}\n`);
@@ -2802,7 +2818,7 @@ async function main(): Promise<void> {
   if (process.argv.includes('--check-bundles')) {
     const bundleMatrix = await runBundleMatrix();
     printTable(
-      'B10: VIRTUAL TREE-SHAKEN BUNDLE MATRIX (ESBUILD MIN + GZIP LEVEL 9)',
+      'B10: VIRTUAL TREE-SHAKEN BUNDLE MATRIX (ROLLDOWN MIN + GZIP LEVEL 9)',
       ['Bundle', 'Min (B)', 'Gzip (B)', 'Core+Sub (B gz)', 'Delta (B gz)', 'Budget'],
       bundleMatrix.entries.map((e) => [
         e.label,
@@ -2976,7 +2992,7 @@ async function main(): Promise<void> {
     };
   }
 
-  // Phase 4: Virtual Tree-Shaken esbuild + Level-9 Gzip Bundle Matrix
+  // Phase 4: Virtual Tree-Shaken Rolldown + Level-9 Gzip Bundle Matrix
   const bundleMatrix = invokeWorker<{ entries: SubpathBundleEntry[] }>('--worker-bundles');
 
   // Attach primary target bundle summary onto each target's B10_bundles_and_popped_heap
@@ -3057,7 +3073,7 @@ async function main(): Promise<void> {
   );
 
   printTable(
-    'B10: VIRTUAL TREE-SHAKEN BUNDLE MATRIX (ESBUILD MIN + GZIP LEVEL 9)',
+    'B10: VIRTUAL TREE-SHAKEN BUNDLE MATRIX (ROLLDOWN MIN + GZIP LEVEL 9)',
     ['Bundle', 'Min (B)', 'Gzip (B)', 'Core+Sub (B gz)', 'Delta (B gz)', 'Budget'],
     bundleMatrix.entries.map((e) => [
       e.label,

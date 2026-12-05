@@ -125,9 +125,9 @@
 
 ---
 
-## 6. v0.1 프로덕션 번들 예산 재정비 (Post-Implementation Addendum)
+## 6. v0.1 프로덕션 번들 예산 재정비 및 Rolldown 전환 (Post-Implementation Addendum)
 
-초기 ADR-001의 번들 추정치(4절)는 구현 착수 전 최소 스텁 기준이었다. v0.1 완성 과정에서 아래의 핵심 정합성·기능 보강이 추가됨에 따라, 공유 내부 헬퍼(`defineProp`, `endBatch`, `isLiftedSignal`) 추출 및 중복 제거로 불필요한 코드를 슬림화한 뒤 [bench/run_precision_bench.ts](../bench/run_precision_bench.ts)의 회귀 상한선을 일관된 `delta` 기준(`collections` 포함)으로 재정비했다(`node ./bench/run_precision_bench.ts --check-bundles`로 즉시 검증):
+초기 ADR-001의 번들 추정치(4절)는 구현 착수 전 최소 스텁 기준이었다. v0.1 완성 과정에서 핵심 정합성·기능 보강이 추가됨에 따라 공유 내부 헬퍼(`defineProp`, `endBatch`, `isLiftedSignal`) 추출로 중복을 제거하고, `bench/` 번들 측정기를 Oxc/VoidZero 네이티브 스택에 맞춰 `esbuild` → **`rolldown@1.4.0` (Oxc 미니파이어)** 으로 전환한 뒤 [bench/run_precision_bench.ts](../bench/run_precision_bench.ts)의 회귀 상한선을 일관된 `delta` 기준(`collections` 포함)으로 재정비했다(`node ./bench/run_precision_bench.ts --check-bundles`, CI 강제):
 
-* **코어(`3.20 KB` min / `3.30 KB` full):** 드레인 단계별 에러 분류(`compute`/`effect`/`flushHook`), `DraftStoreTarget`·`resolveDepNode` 프로토콜, 단일 이펙트 `flushScope` fast-path 포함.
-* **서브패스(`delta` 기준):** `/react` ≤ `0.70 KB`, `/ssr` ≤ `0.75 KB` (`hydratable` 스토어/렌즈 지원·`__proto__` 방어), `/optics` ≤ `1.35 KB` (TTL 정리·`focus` 캐시/배열 안전성), `/protocol` ≤ `1.95 KB` (멀티 리스너 `InstHub`·`createSyncBridge` 파생 키 동기화), `/object`·`/compat` ≤ `2.10 KB` (Proxy 트랩·STM `DraftStoreTarget` 통합), `/collections` ≤ `2.50 KB` (2레벨 Chunked B-Tree + `topK`), `/transactions` ≤ `3.20 KB` (원자적 `settle` 롤백·write-capture 멀티플렉싱·단일 atom fast-path·STM 검증). 상세 실측표는 [BENCHMARKS.md](BENCHMARKS.md#3-tree-shaken-bundle-matrix-esbuild---minify--gzip-level-9) 참조.
+* **코어(`3.15 KB` min / `3.25 KB` full):** 드레인 단계별 에러 분류(`compute`/`effect`/`flushHook`), `DraftStoreTarget`·`resolveDepNode` 프로토콜, 단일 이펙트 `flushScope` fast-path 포함.
+* **서브패스(`delta` 기준):** `/react` ≤ `0.65 KB`, `/ssr` ≤ `0.75 KB` (`hydratable` 스토어/렌즈 지원·`__proto__` 방어), `/optics` ≤ `1.35 KB` (TTL 정리·`focus` 캐시/배열 안전성), `/protocol` ≤ `1.85 KB` (멀티 리스너 `InstHub`·`createSyncBridge` 파생 키 동기화), `/object` ≤ `2.05 KB` · `/compat` ≤ `2.10 KB` (Proxy 트랩·STM `DraftStoreTarget` 통합), `/collections` ≤ `2.45 KB` (2레벨 Chunked B-Tree + `topK`), `/transactions` ≤ `3.05 KB` (원자적 `settle` 롤백·write-capture 멀티플렉싱·단일 atom fast-path·STM 검증). 상세 실측표는 [BENCHMARKS.md](BENCHMARKS.md#3-tree-shaken-bundle-matrix-rolldown---minify--gzip-level-9) 참조.

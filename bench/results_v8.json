@@ -18,42 +18,42 @@
       "id": "tanstack_minimal",
       "label": "@tanstack/store { createAtom, batch }",
       "standalone": {
-        "minifiedBytes": 3716,
+        "minifiedBytes": 3718,
         "minifiedKB": 3.63,
-        "gzippedBytes": 1528,
-        "gzippedKB": 1.49
+        "gzippedBytes": 1484,
+        "gzippedKB": 1.45
       }
     },
     {
       "id": "tanstack_store",
       "label": "@tanstack/store { createStore, createAtom, batch }",
       "standalone": {
-        "minifiedBytes": 4268,
+        "minifiedBytes": 4270,
         "minifiedKB": 4.17,
-        "gzippedBytes": 1681,
-        "gzippedKB": 1.64
+        "gzippedBytes": 1631,
+        "gzippedKB": 1.59
       }
     },
     {
       "id": "tanstack_full",
       "label": "@tanstack/store (export *)",
       "standalone": {
-        "minifiedBytes": 6907,
-        "minifiedKB": 6.75,
-        "gzippedBytes": 2402,
-        "gzippedKB": 2.35
+        "minifiedBytes": 6885,
+        "minifiedKB": 6.72,
+        "gzippedBytes": 2344,
+        "gzippedKB": 2.29
       }
     },
     {
       "id": "xwire_core_minimal",
       "label": "@xwire/core { atom, computed, subscribe, batch }",
       "standalone": {
-        "minifiedBytes": 8306,
-        "minifiedKB": 8.11,
-        "gzippedBytes": 3117,
-        "gzippedKB": 3.04
+        "minifiedBytes": 8097,
+        "minifiedKB": 7.91,
+        "gzippedBytes": 3063,
+        "gzippedKB": 2.99
       },
-      "budgetGzipBytes": 3277,
+      "budgetGzipBytes": 3226,
       "budgetKind": "standalone",
       "budgetPass": true
     },
@@ -61,12 +61,12 @@
       "id": "xwire_core_full",
       "label": "@xwire/core (export *)",
       "standalone": {
-        "minifiedBytes": 8591,
-        "minifiedKB": 8.39,
-        "gzippedBytes": 3206,
-        "gzippedKB": 3.13
+        "minifiedBytes": 8379,
+        "minifiedKB": 8.18,
+        "gzippedBytes": 3154,
+        "gzippedKB": 3.08
       },
-      "budgetGzipBytes": 3379,
+      "budgetGzipBytes": 3328,
       "budgetKind": "standalone",
       "budgetPass": true
     },
@@ -74,19 +74,19 @@
       "id": "xwire_ssr",
       "label": "@xwire/core/ssr",
       "standalone": {
-        "minifiedBytes": 10102,
-        "minifiedKB": 9.87,
-        "gzippedBytes": 3747,
-        "gzippedKB": 3.66
+        "minifiedBytes": 9858,
+        "minifiedKB": 9.63,
+        "gzippedBytes": 3689,
+        "gzippedKB": 3.6
       },
       "combinedWithCore": {
-        "minifiedBytes": 10604,
-        "minifiedKB": 10.36,
-        "gzippedBytes": 3898,
-        "gzippedKB": 3.81
+        "minifiedBytes": 10358,
+        "minifiedKB": 10.12,
+        "gzippedBytes": 3841,
+        "gzippedKB": 3.75
       },
-      "incrementalDeltaGzipBytes": 692,
-      "incrementalDeltaMinBytes": 2013,
+      "incrementalDeltaGzipBytes": 687,
+      "incrementalDeltaMinBytes": 1979,
       "budgetGzipBytes": 768,
       "budgetKind": "delta",
       "budgetPass": true
@@ -95,20 +95,20 @@
       "id": "xwire_transactions",
       "label": "@xwire/core/transactions",
       "standalone": {
-        "minifiedBytes": 17146,
-        "minifiedKB": 16.74,
-        "gzippedBytes": 6053,
-        "gzippedKB": 5.91
+        "minifiedBytes": 16819,
+        "minifiedKB": 16.42,
+        "gzippedBytes": 5852,
+        "gzippedKB": 5.71
       },
       "combinedWithCore": {
-        "minifiedBytes": 17644,
-        "minifiedKB": 17.23,
-        "gzippedBytes": 6216,
-        "gzippedKB": 6.07
+        "minifiedBytes": 17327,
+        "minifiedKB": 16.92,
+        "gzippedBytes": 6000,
+        "gzippedKB": 5.86
       },
-      "incrementalDeltaGzipBytes": 3010,
-      "incrementalDeltaMinBytes": 9053,
-      "budgetGzipBytes": 3277,
+      "incrementalDeltaGzipBytes": 2846,
+      "incrementalDeltaMinBytes": 8948,
+      "budgetGzipBytes": 3123,
       "budgetKind": "delta",
       "budgetPass": true
     },
@@ -116,19 +116,19 @@
       "id": "xwire_optics",
       "label": "@xwire/core/optics",
       "standalone": {
-        "minifiedBytes": 11786,
-        "minifiedKB": 11.51,
-        "gzippedBytes": 4318,
-        "gzippedKB": 4.22
+        "minifiedBytes": 11523,
+        "minifiedKB": 11.25,
+        "gzippedBytes": 4241,
+        "gzippedKB": 4.14
       },
       "combinedWithCore": {
-        "minifiedBytes": 12287,
-        "minifiedKB": 12,
-        "gzippedBytes": 4470,
-        "gzippedKB": 4.37
+        "minifiedBytes": 12035,
+        "minifiedKB": 11.75,
+        "gzippedBytes": 4395,
+        "gzippedKB": 4.29
       },
-      "incrementalDeltaGzipBytes": 1264,
-      "incrementalDeltaMinBytes": 3696,
+      "incrementalDeltaGzipBytes": 1241,
+      "incrementalDeltaMinBytes": 3656,
       "budgetGzipBytes": 1382,
       "budgetKind": "delta",
       "budgetPass": true
@@ -137,20 +137,20 @@
       "id": "xwire_object",
       "label": "@xwire/core/object",
       "standalone": {
-        "minifiedBytes": 14451,
-        "minifiedKB": 14.11,
-        "gzippedBytes": 5021,
-        "gzippedKB": 4.9
+        "minifiedBytes": 14170,
+        "minifiedKB": 13.84,
+        "gzippedBytes": 4928,
+        "gzippedKB": 4.81
       },
       "combinedWithCore": {
-        "minifiedBytes": 14954,
-        "minifiedKB": 14.6,
-        "gzippedBytes": 5169,
-        "gzippedKB": 5.05
+        "minifiedBytes": 14678,
+        "minifiedKB": 14.33,
+        "gzippedBytes": 5075,
+        "gzippedKB": 4.96
       },
-      "incrementalDeltaGzipBytes": 1963,
-      "incrementalDeltaMinBytes": 6363,
-      "budgetGzipBytes": 2150,
+      "incrementalDeltaGzipBytes": 1921,
+      "incrementalDeltaMinBytes": 6299,
+      "budgetGzipBytes": 2099,
       "budgetKind": "delta",
       "budgetPass": true
     },
@@ -158,19 +158,19 @@
       "id": "xwire_compat",
       "label": "@xwire/core/compat",
       "standalone": {
-        "minifiedBytes": 14415,
-        "minifiedKB": 14.08,
-        "gzippedBytes": 5068,
-        "gzippedKB": 4.95
+        "minifiedBytes": 14070,
+        "minifiedKB": 13.74,
+        "gzippedBytes": 4989,
+        "gzippedKB": 4.87
       },
       "combinedWithCore": {
-        "minifiedBytes": 14924,
-        "minifiedKB": 14.57,
-        "gzippedBytes": 5215,
-        "gzippedKB": 5.09
+        "minifiedBytes": 14578,
+        "minifiedKB": 14.24,
+        "gzippedBytes": 5135,
+        "gzippedKB": 5.01
       },
-      "incrementalDeltaGzipBytes": 2009,
-      "incrementalDeltaMinBytes": 6333,
+      "incrementalDeltaGzipBytes": 1981,
+      "incrementalDeltaMinBytes": 6199,
       "budgetGzipBytes": 2150,
       "budgetKind": "delta",
       "budgetPass": true
@@ -179,20 +179,20 @@
       "id": "xwire_protocol",
       "label": "@xwire/core/protocol",
       "standalone": {
-        "minifiedBytes": 13228,
-        "minifiedKB": 12.92,
-        "gzippedBytes": 4887,
-        "gzippedKB": 4.77
+        "minifiedBytes": 12927,
+        "minifiedKB": 12.62,
+        "gzippedBytes": 4716,
+        "gzippedKB": 4.61
       },
       "combinedWithCore": {
-        "minifiedBytes": 13726,
-        "minifiedKB": 13.4,
-        "gzippedBytes": 5038,
-        "gzippedKB": 4.92
+        "minifiedBytes": 13435,
+        "minifiedKB": 13.12,
+        "gzippedBytes": 4862,
+        "gzippedKB": 4.75
       },
-      "incrementalDeltaGzipBytes": 1832,
-      "incrementalDeltaMinBytes": 5135,
-      "budgetGzipBytes": 1997,
+      "incrementalDeltaGzipBytes": 1708,
+      "incrementalDeltaMinBytes": 5056,
+      "budgetGzipBytes": 1894,
       "budgetKind": "delta",
       "budgetPass": true
     },
@@ -200,20 +200,20 @@
       "id": "xwire_collections",
       "label": "@xwire/core/collections",
       "standalone": {
-        "minifiedBytes": 15396,
-        "minifiedKB": 15.04,
-        "gzippedBytes": 5387,
-        "gzippedKB": 5.26
+        "minifiedBytes": 15113,
+        "minifiedKB": 14.76,
+        "gzippedBytes": 5293,
+        "gzippedKB": 5.17
       },
       "combinedWithCore": {
-        "minifiedBytes": 15903,
-        "minifiedKB": 15.53,
-        "gzippedBytes": 5538,
-        "gzippedKB": 5.41
+        "minifiedBytes": 15631,
+        "minifiedKB": 15.26,
+        "gzippedBytes": 5448,
+        "gzippedKB": 5.32
       },
-      "incrementalDeltaGzipBytes": 2332,
-      "incrementalDeltaMinBytes": 7312,
-      "budgetGzipBytes": 2560,
+      "incrementalDeltaGzipBytes": 2294,
+      "incrementalDeltaMinBytes": 7252,
+      "budgetGzipBytes": 2509,
       "budgetKind": "delta",
       "budgetPass": true
     },
@@ -221,20 +221,20 @@
       "id": "xwire_react",
       "label": "@xwire/core/react",
       "standalone": {
-        "minifiedBytes": 9590,
-        "minifiedKB": 9.37,
-        "gzippedBytes": 3662,
-        "gzippedKB": 3.58
+        "minifiedBytes": 9343,
+        "minifiedKB": 9.12,
+        "gzippedBytes": 3562,
+        "gzippedKB": 3.48
       },
       "combinedWithCore": {
-        "minifiedBytes": 10092,
-        "minifiedKB": 9.86,
-        "gzippedBytes": 3810,
-        "gzippedKB": 3.72
+        "minifiedBytes": 9859,
+        "minifiedKB": 9.63,
+        "gzippedBytes": 3722,
+        "gzippedKB": 3.63
       },
-      "incrementalDeltaGzipBytes": 604,
-      "incrementalDeltaMinBytes": 1501,
-      "budgetGzipBytes": 717,
+      "incrementalDeltaGzipBytes": 568,
+      "incrementalDeltaMinBytes": 1480,
+      "budgetGzipBytes": 666,
       "budgetKind": "delta",
       "budgetPass": true
     }
@@ -1213,16 +1213,16 @@
             ]
           },
           "coreMinimal": {
-            "minifiedBytes": 8306,
-            "minifiedKB": 8.11,
-            "gzippedBytes": 3117,
-            "gzippedKB": 3.04
+            "minifiedBytes": 8097,
+            "minifiedKB": 7.91,
+            "gzippedBytes": 3063,
+            "gzippedKB": 2.99
           },
           "coreFull": {
-            "minifiedBytes": 8591,
-            "minifiedKB": 8.39,
-            "gzippedBytes": 3206,
-            "gzippedKB": 3.13
+            "minifiedBytes": 8379,
+            "minifiedKB": 8.18,
+            "gzippedBytes": 3154,
+            "gzippedKB": 3.08
           }
         }
       }
@@ -2113,16 +2113,16 @@
             ]
           },
           "coreMinimal": {
-            "minifiedBytes": 3716,
+            "minifiedBytes": 3718,
             "minifiedKB": 3.63,
-            "gzippedBytes": 1528,
-            "gzippedKB": 1.49
+            "gzippedBytes": 1484,
+            "gzippedKB": 1.45
           },
           "coreFull": {
-            "minifiedBytes": 6907,
-            "minifiedKB": 6.75,
-            "gzippedBytes": 2402,
-            "gzippedKB": 2.35
+            "minifiedBytes": 6885,
+            "minifiedKB": 6.72,
+            "gzippedBytes": 2344,
+            "gzippedKB": 2.29
           }
         }
       }
@@ -3013,16 +3013,16 @@
             ]
           },
           "coreMinimal": {
-            "minifiedBytes": 4268,
+            "minifiedBytes": 4270,
             "minifiedKB": 4.17,
-            "gzippedBytes": 1681,
-            "gzippedKB": 1.64
+            "gzippedBytes": 1631,
+            "gzippedKB": 1.59
           },
           "coreFull": {
-            "minifiedBytes": 6907,
-            "minifiedKB": 6.75,
-            "gzippedBytes": 2402,
-            "gzippedKB": 2.35
+            "minifiedBytes": 6885,
+            "minifiedKB": 6.72,
+            "gzippedBytes": 2344,
+            "gzippedKB": 2.29
           }
         }
       }

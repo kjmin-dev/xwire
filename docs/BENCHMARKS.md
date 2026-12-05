@@ -5,7 +5,7 @@
 * **Engines Tested:**
   * **V8:** Node.js `v26.14.0` (V8 `14.6.202.34-node.58`), `node --expose-gc` -> [bench/results_v8.json](../bench/results_v8.json)
   * **JavaScriptCore (JSC):** Bun `1.3.11`, `bun:jsc` `heapStats()` -> [bench/results_jsc.json](../bench/results_jsc.json)
-* **Methodology:** 4-mode subprocess isolation per target (`--worker-correctness`, `--worker-memory`, `--worker-bench`, `--worker-bundles`), >=200ms JIT warmup, **15 measured runs** reporting `median`, `p95`, and `IQR`, popped-frame heap sampling (preventing V8 Ignition loop-register retention bias), and virtual `esbuild` (`bundle: true, minify: true, treeShaking: true, format: 'esm'`) + `zlib.gzipSync(..., { level: 9 })`.
+* **Methodology:** 4-mode subprocess isolation per target (`--worker-correctness`, `--worker-memory`, `--worker-bench`, `--worker-bundles`), >=200ms JIT warmup, **15 measured runs** reporting `median`, `p95`, and `IQR`, popped-frame heap sampling (preventing V8 Ignition loop-register retention bias), and virtual `Rolldown` (`rolldown@1.4.0`, `treeshake: true, format: 'esm', minify: true, comments: false`) + `zlib.gzipSync(..., { level: 9 })`.
 
 ---
 
@@ -81,30 +81,30 @@
 
 ---
 
-## 3. Tree-Shaken Bundle Matrix (`esbuild --minify` + `gzip` Level 9)
+## 3. Tree-Shaken Bundle Matrix (`Rolldown --minify` + `gzip` Level 9)
 
-Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**10/10 v0.1 budgets PASS**):
+Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**10/10 v0.1 budgets PASS**, enforced in CI):
 
 | Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | v0.1 Budget (gz) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| `@tanstack/store { createAtom, batch }` | 3,716 | 1,528 | - | - | - |
-| `@tanstack/store (export *)` | 6,907 | 2,402 | - | - | - |
-| **`@xwire/core { atom, computed, subscribe, batch }`** | **8,306** | **3,117** | - | - | **PASS** *(≤3,277 B standalone)* |
-| **`@xwire/core` (`export *`)** | **8,591** | **3,206** | - | - | **PASS** *(≤3,379 B standalone)* |
-| `@xwire/core/react` (`external: react`) | 9,590 | 3,662 | 3,810 | **+604 B** | **PASS** *(≤717 B delta)* |
-| `@xwire/core/ssr` | 10,102 | 3,747 | 3,898 | **+692 B** | **PASS** *(≤768 B delta)* |
-| `@xwire/core/optics` | 11,786 | 4,318 | 4,470 | **+1,264 B** | **PASS** *(≤1,382 B delta)* |
-| `@xwire/core/protocol` | 13,228 | 4,887 | 5,038 | **+1,832 B** | **PASS** *(≤1,997 B delta)* |
-| `@xwire/core/object` | 14,451 | 5,021 | 5,169 | **+1,963 B** | **PASS** *(≤2,150 B delta)* |
-| `@xwire/core/compat` | 14,415 | 5,068 | 5,215 | **+2,009 B** | **PASS** *(≤2,150 B delta)* |
-| `@xwire/core/collections` | 15,396 | 5,387 | 5,538 | **+2,332 B** | **PASS** *(≤2,560 B delta)* |
-| `@xwire/core/transactions` | 17,146 | 6,053 | 6,216 | **+3,010 B** | **PASS** *(≤3,277 B delta)* |
+| `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | - | - | - |
+| `@tanstack/store (export *)` | 6,885 | 2,344 | - | - | - |
+| **`@xwire/core { atom, computed, subscribe, batch }`** | **8,097** | **3,063** | - | - | **PASS** *(≤3,226 B standalone)* |
+| **`@xwire/core` (`export *`)** | **8,379** | **3,154** | - | - | **PASS** *(≤3,328 B standalone)* |
+| `@xwire/core/react` (`external: react`) | 9,343 | 3,562 | 3,722 | **+568 B** | **PASS** *(≤666 B delta)* |
+| `@xwire/core/ssr` | 9,858 | 3,689 | 3,841 | **+687 B** | **PASS** *(≤768 B delta)* |
+| `@xwire/core/optics` | 11,523 | 4,241 | 4,395 | **+1,241 B** | **PASS** *(≤1,382 B delta)* |
+| `@xwire/core/protocol` | 12,927 | 4,716 | 4,862 | **+1,708 B** | **PASS** *(≤1,894 B delta)* |
+| `@xwire/core/object` | 14,170 | 4,928 | 5,075 | **+1,921 B** | **PASS** *(≤2,099 B delta)* |
+| `@xwire/core/compat` | 14,070 | 4,989 | 5,135 | **+1,981 B** | **PASS** *(≤2,150 B delta)* |
+| `@xwire/core/collections` | 15,113 | 5,293 | 5,448 | **+2,294 B** | **PASS** *(≤2,509 B delta)* |
+| `@xwire/core/transactions` | 16,819 | 5,852 | 6,000 | **+2,846 B** | **PASS** *(≤3,123 B delta)* |
 
 ---
 
 ## 4. Honest Trade-Offs
 
-1. **Bundle Size Floor (+0.79 KB vs full `@tanstack/store`):** `@xwire/core` (`3.13 KB` gz full / `3.04 KB` gz minimal) is `+804 B` larger than full `@tanstack/store` (`2.35 KB` gz) and `+1.55 KB` larger than minimal `{ createAtom, batch }` (`1.49 KB` gz). That overhead buys zero-global SSR scopes, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery with drain-phase error classification, single-effect fast-path flushing, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks, and 5 extension slots.
+1. **Bundle Size Floor (+0.79 KB vs full `@tanstack/store`):** `@xwire/core` (`3.08 KB` gz full / `2.99 KB` gz minimal) is `+810 B` larger than full `@tanstack/store` (`2.29 KB` gz) and `+1.54 KB` larger than minimal `{ createAtom, batch }` (`1.45 KB` gz). That overhead buys zero-global SSR scopes, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery with drain-phase error classification, single-effect fast-path flushing, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks, and 5 extension slots.
 2. **V8 Deep Diamond Full Propagation (`B3a`):** `@xwire/core` sweeps JSC (`3.65 µs` vs `3.78–4.08 µs`), while on V8 `B3a` is `5.16 µs` vs `4.36–4.50 µs` (`+15–18%`) due to per-evaluation cycle-stamped edge dedup (`_m`) that fixes Gate 12 (where `@tanstack/store` fails with duplicate edges).
 3. **50k Collection Initial Build (`B9a`):** Building the 2-level Chunked Sorted Block Index takes `~7.6–9.5 ms` and `~2.1–4.5 MB` vs `~1.8–2.0 ms` / `~0.4 MB` for a raw array, amortizing after just **3–4 single-row updates** (after which every update is `4,511x–8,891x` faster).
 4. **JSC Dictionary Spread on 1:1 Whole-Object Snapshots (`B2b-1`):** Calling whole-object `store.get()` after every single `setKey()` on a 1,000-key dictionary object incurs JSC's `{ ...obj }` spread cost (`35.0 µs` vs `1.75 µs` on V8, though still `3.3x–3.5x` faster than TanStack). For hot per-field reads, prefer `createAtomMap` (`19–59 ns`) or field-level subscriptions (`subscribeField` / `field(k)`).
