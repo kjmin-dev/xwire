@@ -328,6 +328,66 @@ fn ssr_mode_isolates_scopes_and_silences_subscriptions() {
 
 #[cfg(feature = "std")]
 #[test]
+fn equality_panic_retries_the_current_input() {
+    for watched in [false, true] {
+        let scope = Scope::new();
+        let a = scope.atom(1);
+        let fail = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&fail);
+        let c = scope.computed_with(
+            move |cx, _| cx.get(a) * 2,
+            crate::ComputedOptions::new().equals(move |x, y| {
+                assert!(!flag.replace(false), "comparison failed");
+                x == y
+            }),
+        );
+        assert_eq!(scope.get(c), 2);
+        let _sub = watched.then(|| scope.subscribe(c, |_| {}));
+        fail.set(true);
+        let error = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            scope.set(a, 2);
+            scope.get(c)
+        }));
+        assert!(error.is_err());
+        assert_eq!(scope.get(c), 4);
+        scope.set(a, 3);
+        assert_eq!(scope.get(c), 6);
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn panicking_error_reporter_preserves_the_first_error_and_drains_siblings() {
+    use crate::internal::{ScopeInstrumentation, register_instrumentation};
+    let scope = Scope::new();
+    let source = scope.atom(0);
+    let other = scope.atom(0);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let values = Rc::clone(&seen);
+    let _bad = scope.subscribe(source, |_| panic!("listener failed"));
+    let _good = scope.subscribe(other, move |v| values.borrow_mut().push(*v));
+    let _inspector = register_instrumentation(
+        &scope,
+        ScopeInstrumentation {
+            on_error: Some(Rc::new(|_, _| panic!("reporter failed"))),
+            ..Default::default()
+        },
+    );
+    let error = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        scope.batch(|| {
+            scope.set(source, 1);
+            scope.set(other, 1);
+        });
+    }))
+    .unwrap_err();
+    assert_eq!(error.downcast_ref::<&str>(), Some(&"listener failed"));
+    assert_eq!(&*seen.borrow(), &[1]);
+    scope.set(other, 2);
+    assert_eq!(&*seen.borrow(), &[1, 2]);
+}
+
+#[cfg(feature = "std")]
+#[test]
 fn panicking_subscriber_does_not_poison_queue_or_skip_siblings() {
     let scope = Scope::new();
     let a = scope.atom(0);

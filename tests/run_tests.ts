@@ -418,6 +418,32 @@ function test04DynamicBranchSwitching(): void {
 // Suite 5: set(undefined), NaN, -0/+0, custom equals
 // ---------------------------------------------------------------------------
 function test05EdgeValuesAndCustomEquals(): void {
+  for (const watched of [false, true]) {
+    const sc = createScope();
+    const input = sc.atom(1);
+    let fail = false;
+    const result = sc.computed(() => input.get() * 2, {
+      equals: (a, b) => {
+        if (fail) {
+          fail = false;
+          throw new Error('comparison failed');
+        }
+        return a === b;
+      },
+    });
+    assert.strictEqual(result.get(), 2);
+    const stop = watched ? result.subscribe(noop) : noop;
+    fail = true;
+    assert.throws(() => {
+      input.set(2);
+      result.get();
+    }, /comparison failed/);
+    assert.strictEqual(result.get(), 4);
+    input.set(3);
+    assert.strictEqual(result.get(), 6);
+    stop();
+  }
+
   const scope = createScope();
 
   // set(undefined)
