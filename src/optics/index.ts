@@ -4,6 +4,7 @@ import {
   ComputedNode,
   ScopeImpl,
   defaultScope,
+  defineProp,
   resolveDepNode,
   resolveScope,
   type LiftedWritableSignal,
@@ -297,19 +298,6 @@ function getAt(root: unknown, path: readonly (string | number)[]): unknown {
   return cur;
 }
 
-function setProp(obj: Record<string | number, unknown>, key: string | number, val: unknown): void {
-  if (key === '__proto__') {
-    Object.defineProperty(obj, key, {
-      value: val,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  } else {
-    obj[key] = val;
-  }
-}
-
 function setRec(cur: any, path: readonly (string | number)[], idx: number, val: unknown): any {
   const key = path[idx]!;
   const isLast = idx === path.length - 1;
@@ -335,7 +323,7 @@ function setRec(cur: any, path: readonly (string | number)[], idx: number, val: 
       return cur;
     }
     const copy = Object.assign(Object.getPrototypeOf(cur) === null ? Object.create(null) : {}, cur);
-    setProp(copy, key, nextChild);
+    defineProp(copy, key, nextChild);
     return copy;
   }
 
@@ -346,7 +334,7 @@ function setRec(cur: any, path: readonly (string | number)[], idx: number, val: 
     return arr;
   }
   const obj: Record<string | number, unknown> = {};
-  setProp(obj, key, nextChild);
+  defineProp(obj, key, nextChild);
   return obj;
 }
 

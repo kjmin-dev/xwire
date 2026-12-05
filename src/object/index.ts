@@ -2,6 +2,7 @@ import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
   ScopeImpl,
+  defineProp,
   emitAtom,
   ensureAtomExt,
   flushScope,
@@ -36,16 +37,10 @@ function normKey(key: PropertyKey): string | symbol {
   return typeof key === 'string' || typeof key === 'symbol' ? key : String(key);
 }
 
-function writeProp(obj: Record<PropertyKey, any>, key: string | symbol, val: unknown): void {
-  if (key === '__proto__') {
-    Object.defineProperty(obj, key, {
-      value: val,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  } else {
-    obj[key] = val;
+function cloneIfShared<T extends Record<string, any>>(s: ObjectStoreImpl<T>): void {
+  if (s._sh) {
+    s._d = { ...s._d };
+    s._sh = false;
   }
 }
 
@@ -130,11 +125,8 @@ function syncFieldChange<T extends Record<string, any>>(
   nextEff: unknown,
 ): void {
   if (s._sy) return;
-  if (s._sh) {
-    s._d = { ...s._d };
-    s._sh = false;
-  }
-  writeProp(s._d, key, nextEff);
+  cloneIfShared(s);
+  defineProp(s._d, key, nextEff);
   const rv = s._rv;
   rv._val++;
   rv._version++;
@@ -191,7 +183,7 @@ function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl
     const ext = as[i]!._ext;
     if (ext !== undefined && ext.intents !== undefined && ext.intents.length > 0) {
       copy ??= { ...s._d };
-      writeProp(copy, s._ks[i]!, ext.baseVal);
+      defineProp(copy, s._ks[i]!, ext.baseVal);
     }
   }
   if (copy !== undefined) return copy as T;
@@ -249,11 +241,8 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
           emitAtom(a, a._val);
         }
         if (a._ext !== undefined && !Object.is((s._d as any)[k], a._val)) {
-          if (s._sh) {
-            s._d = { ...s._d };
-            s._sh = false;
-          }
-          writeProp(s._d, k, a._val);
+          cloneIfShared(s);
+          defineProp(s._d, k, a._val);
         }
       }
     } finally {
@@ -349,7 +338,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
       d.writeStore(this, (prev) => {
         if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
         const copy = { ...prev } as Record<PropertyKey, unknown>;
-        writeProp(copy, dk, value);
+        defineProp(copy, dk, value);
         return copy as T;
       });
       return;
@@ -373,11 +362,8 @@ class ObjectStoreImpl<T extends Record<string, any>>
       if (!hadKey && value === undefined && !Object.hasOwn(this._d, k)) {
         const onSW = this._sc._inst?.onStoreWrite;
         const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
-        if (this._sh) {
-          this._d = { ...this._d };
-          this._sh = false;
-        }
-        writeProp(this._d, k, undefined);
+        cloneIfShared(this);
+        defineProp(this._d, k, undefined);
         this._cv++;
         const nextSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
         this._sc.batch(() => {
@@ -394,11 +380,8 @@ class ObjectStoreImpl<T extends Record<string, any>>
     if (Object.is(prev, value) && hadKey) return;
     const onSW = this._sc._inst?.onStoreWrite;
     const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
-    if (this._sh) {
-      this._d = { ...this._d };
-      this._sh = false;
-    }
-    writeProp(this._d, k, value);
+    cloneIfShared(this);
+    defineProp(this._d, k, value);
     this._cv++;
     const nextSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
 
@@ -453,7 +436,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
         if (onSW === undefined) return;
         const nextSnap = readCommittedSnapshot(this);
         const prevSnap = { ...nextSnap } as Record<PropertyKey, unknown>;
-        writeProp(prevSnap, k, prevBase);
+        defineProp(prevSnap, k, prevBase);
         onSW(this, prevSnap, nextSnap);
       };
     }

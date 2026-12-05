@@ -83,20 +83,22 @@
 
 ## 3. Tree-Shaken Bundle Matrix (`esbuild --minify` + `gzip` Level 9)
 
-| Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) |
-| :--- | ---: | ---: | ---: | ---: |
-| `@tanstack/store { createAtom, batch }` | 3,716 | 1,528 | - | - |
-| `@tanstack/store (export *)` | 6,907 | 2,402 | - | - |
-| **`@xwire/core { atom, computed, subscribe, batch }`** | **8,306** | **3,117** | - | - |
-| **`@xwire/core` (`export *`)** | **8,591** | **3,206** | - | - |
-| `@xwire/core/react` (`external: react`) | 9,590 | 3,664 | 3,811 | **+605 B** |
-| `@xwire/core/ssr` | 10,277 | 3,802 | 3,947 | **+741 B** |
-| `@xwire/core/optics` | 11,786 | 4,318 | 4,469 | **+1,263 B** |
-| `@xwire/core/object` | 14,570 | 5,028 | 5,175 | **+1,969 B** |
-| `@xwire/core/compat` | 14,415 | 5,068 | 5,213 | **+2,007 B** |
-| `@xwire/core/protocol` | 14,160 | 5,070 | 5,218 | **+2,012 B** |
-| `@xwire/core/collections` | 15,744 | 5,455 | 5,602 | **+2,396 B** |
-| `@xwire/core/transactions` | 17,639 | 6,081 | 6,244 | **+3,038 B** |
+Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**10/10 v0.1 budgets PASS**):
+
+| Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | v0.1 Budget (gz) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `@tanstack/store { createAtom, batch }` | 3,716 | 1,528 | - | - | - |
+| `@tanstack/store (export *)` | 6,907 | 2,402 | - | - | - |
+| **`@xwire/core { atom, computed, subscribe, batch }`** | **8,306** | **3,117** | - | - | **PASS** *(≤3,277 B standalone)* |
+| **`@xwire/core` (`export *`)** | **8,591** | **3,206** | - | - | **PASS** *(≤3,379 B standalone)* |
+| `@xwire/core/react` (`external: react`) | 9,590 | 3,662 | 3,810 | **+604 B** | **PASS** *(≤717 B delta)* |
+| `@xwire/core/ssr` | 10,102 | 3,747 | 3,898 | **+692 B** | **PASS** *(≤768 B delta)* |
+| `@xwire/core/optics` | 11,786 | 4,318 | 4,470 | **+1,264 B** | **PASS** *(≤1,382 B delta)* |
+| `@xwire/core/protocol` | 13,228 | 4,887 | 5,038 | **+1,832 B** | **PASS** *(≤1,997 B delta)* |
+| `@xwire/core/object` | 14,451 | 5,021 | 5,169 | **+1,963 B** | **PASS** *(≤2,150 B delta)* |
+| `@xwire/core/compat` | 14,415 | 5,068 | 5,215 | **+2,009 B** | **PASS** *(≤2,150 B delta)* |
+| `@xwire/core/collections` | 15,396 | 5,387 | 5,538 | **+2,332 B** | **PASS** *(≤2,560 B delta)* |
+| `@xwire/core/transactions` | 17,146 | 6,053 | 6,216 | **+3,010 B** | **PASS** *(≤3,277 B delta)* |
 
 ---
 

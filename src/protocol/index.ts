@@ -4,8 +4,9 @@ import {
   ComputedNode,
   ScopeImpl,
   emitAtom,
-  flushScope,
+  endBatch,
   isDraftStoreTarget,
+  isLiftedSignal,
   linkDep,
   resolveScope,
   runUntracked,
@@ -111,13 +112,7 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
         if (scope.mode === 'ssr') return undefined;
         let active = true;
         this._lv = true;
-        const snap = source.getSnapshot();
-        const eq = this._eq;
-        if (!this._in || !(eq ? eq(this._val, snap) : Object.is(this._val, snap))) {
-          this._in = true;
-          this._val = snap;
-          this._version++;
-        }
+        this._sync(source.getSnapshot());
         const unsub = source.subscribe((nextView) => {
           if (!active) return;
           const eq2 = this._eq;
@@ -140,17 +135,20 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
     this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
   }
 
+  _sync(snap: TView): void {
+    const eq = this._eq;
+    if (!this._in || !(eq ? eq(this._val, snap) : Object.is(this._val, snap))) {
+      this._in = true;
+      this._val = snap;
+      this._version++;
+    }
+  }
+
   override get(): TView {
     const sc = this._scope;
     if (sc._draft) return sc._draft.readAtom(this);
     if (!this._lv) {
-      const snap = runUntracked(sc, () => this._src.getSnapshot());
-      const eq = this._eq;
-      if (!this._in || !(eq ? eq(this._val, snap) : Object.is(this._val, snap))) {
-        this._in = true;
-        this._val = snap;
-        this._version++;
-      }
+      this._sync(runUntracked(sc, () => this._src.getSnapshot()));
     }
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;
@@ -173,12 +171,12 @@ export function fromExternalSource<TView>(
   return new ExternalSourceNode<TView>(sc, source, eq);
 }
 
+const HOOK_KEYS = ['onWrite', 'onStoreWrite', 'onCompute', 'onFlush', 'onError'] as const;
+type HookKey = (typeof HOOK_KEYS)[number];
+type AnyFn = (...args: any[]) => void;
+
 interface InstHub {
-  w: ScopeInstrumentation['onWrite'][];
-  sw: ScopeInstrumentation['onStoreWrite'][];
-  c: ScopeInstrumentation['onCompute'][];
-  f: ScopeInstrumentation['onFlush'][];
-  e: ScopeInstrumentation['onError'][];
+  h: Record<HookKey, AnyFn[]>;
   inst: ScopeInstrumentation;
 }
 
@@ -186,9 +184,8 @@ const _hubs = /* @__PURE__ */ new WeakMap<ScopeImpl, InstHub>();
 const _keyCache = /* @__PURE__ */ new WeakMap<object, string>();
 
 function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
-  if (target instanceof AtomNode) {
-    const extKey = target._ext?.key;
-    if (extKey !== undefined) return extKey;
+  if (target instanceof AtomNode && target._ext?.key !== undefined) {
+    return target._ext.key;
   }
   const keyed = sc._keyed;
   if (keyed === undefined) return undefined;
@@ -204,62 +201,42 @@ function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
 }
 
 function syncHub(sc: ScopeImpl, hub: InstHub): void {
-  const inst = hub.inst;
-  inst.onWrite =
-    hub.w.length > 0
-      ? (atom, prevBase, nextBase, prevBaseVer) => {
-          const list = hub.w.slice();
-          for (let i = 0; i < list.length; i++) list[i]!(atom, prevBase, nextBase, prevBaseVer);
-        }
-      : undefined;
-  inst.onStoreWrite =
-    hub.sw.length > 0
-      ? (store, prevBase, nextBase) => {
-          const list = hub.sw.slice();
-          for (let i = 0; i < list.length; i++) list[i]!(store, prevBase, nextBase);
-        }
-      : undefined;
-  inst.onCompute =
-    hub.c.length > 0
-      ? (comp, changed, durationMs) => {
-          const list = hub.c.slice();
-          for (let i = 0; i < list.length; i++) list[i]!(comp, changed, durationMs);
-        }
-      : undefined;
-  inst.onFlush =
-    hub.f.length > 0
-      ? (effectCount) => {
-          const list = hub.f.slice();
-          for (let i = 0; i < list.length; i++) list[i]!(effectCount);
-        }
-      : undefined;
-  inst.onError =
-    hub.e.length > 0
-      ? (err, source) => {
-          const list = hub.e.slice();
-          for (let i = 0; i < list.length; i++) list[i]!(err, source);
-        }
-      : undefined;
-
-  if (!hub.w.length && !hub.sw.length && !hub.c.length && !hub.f.length && !hub.e.length) {
+  let active = false;
+  for (let k = 0; k < HOOK_KEYS.length; k++) {
+    const key = HOOK_KEYS[k]!;
+    const fns = hub.h[key];
+    if (fns.length > 0) {
+      active = true;
+      (hub.inst as Record<HookKey, AnyFn | undefined>)[key] = (...args: unknown[]) => {
+        const list = fns.slice();
+        for (let i = 0; i < list.length; i++) list[i]!(...args);
+      };
+    } else {
+      hub.inst[key] = undefined;
+    }
+  }
+  if (!active) {
     _hubs.delete(sc);
     setBaseInstrumentation(sc, undefined);
   } else {
-    setBaseInstrumentation(sc, inst);
+    setBaseInstrumentation(sc, hub.inst);
   }
 }
 
 function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Unsubscribe {
   let hub = _hubs.get(sc);
   if (hub === undefined) {
-    hub = { w: [], sw: [], c: [], f: [], e: [], inst: {} };
+    hub = {
+      h: { onWrite: [], onStoreWrite: [], onCompute: [], onFlush: [], onError: [] },
+      inst: {},
+    };
     _hubs.set(sc, hub);
   }
-  if (hooks.onWrite !== undefined) hub.w.push(hooks.onWrite);
-  if (hooks.onStoreWrite !== undefined) hub.sw.push(hooks.onStoreWrite);
-  if (hooks.onCompute !== undefined) hub.c.push(hooks.onCompute);
-  if (hooks.onFlush !== undefined) hub.f.push(hooks.onFlush);
-  if (hooks.onError !== undefined) hub.e.push(hooks.onError);
+  for (let k = 0; k < HOOK_KEYS.length; k++) {
+    const key = HOOK_KEYS[k]!;
+    const fn = hooks[key] as AnyFn | undefined;
+    if (fn !== undefined) hub.h[key].push(fn);
+  }
   syncHub(sc, hub);
 
   let active = true;
@@ -268,25 +245,13 @@ function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Un
     active = false;
     const cur = _hubs.get(sc);
     if (cur === undefined) return;
-    if (hooks.onWrite !== undefined) {
-      const i = cur.w.indexOf(hooks.onWrite);
-      if (i >= 0) cur.w.splice(i, 1);
-    }
-    if (hooks.onStoreWrite !== undefined) {
-      const i = cur.sw.indexOf(hooks.onStoreWrite);
-      if (i >= 0) cur.sw.splice(i, 1);
-    }
-    if (hooks.onCompute !== undefined) {
-      const i = cur.c.indexOf(hooks.onCompute);
-      if (i >= 0) cur.c.splice(i, 1);
-    }
-    if (hooks.onFlush !== undefined) {
-      const i = cur.f.indexOf(hooks.onFlush);
-      if (i >= 0) cur.f.splice(i, 1);
-    }
-    if (hooks.onError !== undefined) {
-      const i = cur.e.indexOf(hooks.onError);
-      if (i >= 0) cur.e.splice(i, 1);
+    for (let k = 0; k < HOOK_KEYS.length; k++) {
+      const key = HOOK_KEYS[k]!;
+      const fn = hooks[key] as AnyFn | undefined;
+      if (fn !== undefined) {
+        const i = cur.h[key].indexOf(fn);
+        if (i >= 0) cur.h[key].splice(i, 1);
+      }
     }
     syncHub(sc, cur);
   };
@@ -389,20 +354,14 @@ export function createSyncBridge(
         explicitByAtom.set(sig, k);
       } else if (isDraftStoreTarget(sig)) {
         (explicitByStore ??= new Map()).set(sig, k);
-      } else {
-        const lifted = sig as LiftedWritableSignal<any>;
-        if (
-          typeof lifted._rootSignal === 'function' &&
-          typeof lifted._readFromRoot === 'function'
-        ) {
-          const rootSig = lifted._rootSignal();
-          let list = derivedByRoot?.get(rootSig);
-          if (list === undefined) {
-            list = [];
-            (derivedByRoot ??= new Map()).set(rootSig, list);
-          }
-          list.push({ key: k, sig: lifted });
+      } else if (isLiftedSignal(sig)) {
+        const rootSig = sig._rootSignal();
+        let list = derivedByRoot?.get(rootSig);
+        if (list === undefined) {
+          list = [];
+          (derivedByRoot ??= new Map()).set(rootSig, list);
         }
+        list.push({ key: k, sig });
       }
     }
   }
@@ -443,15 +402,9 @@ export function createSyncBridge(
       for (const [k, sig] of keyed) {
         if (sig instanceof AtomNode || isDraftStoreTarget(sig)) continue;
         if (explicitByKey !== undefined && explicitByKey.has(k)) continue;
-        const lifted = sig as LiftedWritableSignal<any>;
-        if (
-          typeof lifted._rootSignal === 'function' &&
-          typeof lifted._readFromRoot === 'function' &&
-          lifted._rootSignal() === root
-        ) {
-          const pv = lifted._readFromRoot(prevBase);
-          const nv = lifted._readFromRoot(nextBase);
-          if (!Object.is(pv, nv)) enqueueKey(k, nv);
+        if (isLiftedSignal(sig) && sig._rootSignal() === root) {
+          const nv = sig._readFromRoot(nextBase);
+          if (!Object.is(sig._readFromRoot(prevBase), nv)) enqueueKey(k, nv);
         }
       }
     }
@@ -495,12 +448,7 @@ export function createSyncBridge(
       }
     } finally {
       applyingRemote = prevApplying;
-      if (
-        !--sc._batchDepth &&
-        (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
-      ) {
-        flushScope(sc);
-      }
+      endBatch(sc);
     }
   });
 
