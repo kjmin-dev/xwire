@@ -31,6 +31,9 @@ import { test18React19RuntimeHooks } from './react.test.ts';
 import { test19OpticsCollectionsObjectCompatEdgeCases } from './edge_cases.test.ts';
 import { test20CrossLanguageConformanceSpec } from './conformance.test.ts';
 import { test21DifferentialReactiveGraphFuzz } from './fuzz.test.ts';
+import { test22Vue3Adapter } from './vue.test.ts';
+import { test23Solid2Adapter } from './solid.test.ts';
+import { test24Svelte5Adapter } from './svelte.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1740,6 +1743,21 @@ const SUITES: readonly Suite[] = [
     id: 21,
     name: 'Fuzz: 400-step differential DAG + batch + optimistic rebase/settle + sub churn oracle',
     fn: test21DifferentialReactiveGraphFuzz,
+  },
+  {
+    id: 22,
+    name: 'Vue 3: ScopeProvider + useSignal + useAtom + useSelector (SSR + hydration + client DOM)',
+    fn: test22Vue3Adapter,
+  },
+  {
+    id: 23,
+    name: 'Solid 2: ScopeProvider + useSignal + useSelector (SSR + client DOM, dev diagnostics)',
+    fn: test23Solid2Adapter,
+  },
+  {
+    id: 24,
+    name: 'Svelte 5: provideScope + useSignal + useAtom + useSelector + stores (SSR + hydration + client DOM)',
+    fn: test24Svelte5Adapter,
   },
 ];
 

@@ -83,7 +83,7 @@
 
 ## 3. Tree-Shaken Bundle Matrix (`Rolldown --minify` + `gzip` Level 9)
 
-Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**10/10 v0.1 budgets PASS**, enforced in CI):
+Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**13/13 budgets PASS**, enforced in CI):
 
 | Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | v0.1 Budget (gz) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
@@ -91,6 +91,9 @@ Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**10/10 v0.1
 | `@tanstack/store (export *)` | 6,885 | 2,344 | - | - | - |
 | **`@xwire/core { atom, computed, subscribe, batch }`** | **8,399** | **3,165** | - | - | **PASS** *(≤3,226 B standalone)* |
 | **`@xwire/core` (`export *`)** | **8,681** | **3,260** | - | - | **PASS** *(≤3,328 B standalone)* |
+| `@xwire/core/solid` (`external: solid-js`) | 8,829 | 3,390 | 3,559 | **+294 B** | **PASS** *(≤336 B delta)* |
+| `@xwire/core/vue` (`external: vue`) | 9,023 | 3,497 | 3,654 | **+389 B** | **PASS** *(≤448 B delta)* |
+| `@xwire/core/svelte` (`external: svelte`) | 9,265 | 3,504 | 3,665 | **+400 B** | **PASS** *(≤460 B delta)* |
 | `@xwire/core/react` (`external: react`) | 9,645 | 3,680 | 3,844 | **+584 B** | **PASS** *(≤666 B delta)* |
 | `@xwire/core/ssr` | 10,160 | 3,791 | 3,946 | **+686 B** | **PASS** *(≤768 B delta)* |
 | `@xwire/core/optics` | 11,825 | 4,340 | 4,494 | **+1,234 B** | **PASS** *(≤1,382 B delta)* |

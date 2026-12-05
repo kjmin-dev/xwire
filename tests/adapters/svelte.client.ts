@@ -1,0 +1,329 @@
+import { closeDom, window } from './dom.ts';
+import assert from 'node:assert/strict';
+import {
+  flushSync,
+  hydrate as hydrateComponent,
+  mount,
+  tick,
+  unmount,
+  type Component,
+} from 'svelte';
+import { get } from 'svelte/store';
+import {
+  createScope,
+  defaultScope,
+  type Atom,
+  type ReactiveScope,
+  type ReadableSignal,
+} from '../../src/index.ts';
+import { hydratable, hydrate } from '../../src/ssr/index.ts';
+import { createOptimisticLayer } from '../../src/transactions/index.ts';
+import { createObjectStore } from '../../src/object/index.ts';
+import { createDeepStore } from '../../src/compat/index.ts';
+import {
+  toReadable,
+  toWritable,
+  useAtom,
+  useSelector,
+  useSignal,
+  useStoreScope,
+  type AtomRef,
+} from '../../src/svelte/index.ts';
+import { captureDiagnostics, subLinkCount } from './harness.ts';
+import { loadFixtures } from './svelte-fixtures.ts';
+
+// Started with the `browser` + `development` conditions, so dev-compiled components are valid
+const { components, box } = await loadFixtures('client', true);
+
+interface Mounted {
+  readonly el: HTMLElement;
+  destroy(): Promise<void>;
+}
+
+function render(component: Component<any>, props: Record<string, unknown>): Mounted {
+  const el = window.document.createElement('div') as unknown as HTMLElement;
+  const instance = mount(component, { target: el, props });
+  flushSync();
+  return {
+    el,
+    async destroy(): Promise<void> {
+      await unmount(instance);
+      // `createSubscriber` releases its source one microtask after the last reader is destroyed
+      await tick();
+    },
+  };
+}
+
+function provided(scope: ReactiveScope, child: Component<any>, childProps = {}): Mounted {
+  return render(components.Provider, { scope, Child: child, childProps });
+}
+
+const first = (): string => 'first';
+const second = (): string => 'second';
+
+const diagnostics = captureDiagnostics();
+try {
+  // 1) Scope resolution: default, provideScope(), override, and outside component init
+  const sc1 = createScope();
+  const sc2 = createScope();
+  const observed: ReactiveScope[] = [];
+  const report = (scope: ReactiveScope): void => {
+    observed.push(scope);
+  };
+
+  await render(components.ScopeProbe, { report }).destroy();
+  assert.strictEqual(observed.at(-1), defaultScope);
+
+  await provided(sc1, components.ScopeProbe, { report }).destroy();
+  assert.strictEqual(observed.at(-1), sc1);
+
+  await provided(sc1, components.ScopeProbe, { report, override: sc2 }).destroy();
+  assert.strictEqual(observed.at(-1), sc2);
+
+  assert.strictEqual(useStoreScope(), defaultScope);
+  assert.strictEqual(useStoreScope(sc2), sc2);
+
+  // 2) useSignal: reactive updates, batch coalescing into one template run, computed sources
+  const count = sc1.atom(1);
+  const doubled = sc1.computed(() => count.get() * 2);
+  let signalRuns = 0;
+  const signalView = provided(sc1, components.SignalView, {
+    count,
+    doubled,
+    onrun: () => signalRuns++,
+  });
+  assert.strictEqual(signalView.el.textContent, '1/2');
+  assert.strictEqual(subLinkCount(count), 2);
+  const runsBeforeBatch = signalRuns;
+  sc1.batch(() => {
+    count.set(2);
+    count.set(3);
+    count.set(4);
+  });
+  flushSync();
+  assert.strictEqual(signalView.el.textContent, '4/8');
+  assert.strictEqual(signalRuns, runsBeforeBatch + 1);
+  await signalView.destroy();
+  assert.strictEqual(subLinkCount(count), 0);
+  assert.strictEqual(subLinkCount(doubled), 0);
+
+  // 3) useSelector: custom equals skips unrelated updates and keeps the slice reference
+  type ProfileState = { user: { name: string }; unrelated: number };
+  const profile = sc1.atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 });
+  const prefix = box('');
+  const seenSlices: { name: string }[] = [];
+  const selectorView = render(components.SelectorView, {
+    profile,
+    prefix,
+    onslice: (slice: { name: string }) => seenSlices.push(slice),
+  });
+  assert.strictEqual(selectorView.el.textContent, 'Ada');
+  assert.strictEqual(seenSlices.length, 1);
+
+  profile.set((prev) => ({ ...prev, unrelated: prev.unrelated + 1 }));
+  flushSync();
+  assert.strictEqual(seenSlices.length, 1);
+
+  profile.set((prev) => ({ ...prev, user: { name: 'Grace' } }));
+  flushSync();
+  assert.strictEqual(selectorView.el.textContent, 'Grace');
+  assert.strictEqual(seenSlices.length, 2);
+  assert.notStrictEqual(seenSlices[1], seenSlices[0]);
+
+  // Selector closures over Svelte state stay reactive
+  prefix.value = 'Dr. ';
+  flushSync();
+  assert.strictEqual(selectorView.el.textContent, 'Dr. Grace');
+  profile.set((prev) => ({ ...prev, user: { name: 'Hopper' } }));
+  flushSync();
+  assert.strictEqual(selectorView.el.textContent, 'Dr. Hopper');
+  await selectorView.destroy();
+  assert.strictEqual(subLinkCount(profile), 0);
+
+  // 4) Reactive sources: a getter argument switches the subscription
+  const left = sc1.atom('left-1');
+  const right = sc1.atom('right-1');
+  const active = box<Atom<string>>(left);
+  const sourceView = render(components.SourceView, { active });
+  assert.strictEqual(sourceView.el.textContent, 'left-1|LEFT-1');
+  assert.strictEqual(subLinkCount(left), 2);
+  assert.strictEqual(subLinkCount(right), 0);
+
+  active.value = right;
+  flushSync();
+  await tick();
+  assert.strictEqual(sourceView.el.textContent, 'right-1|RIGHT-1');
+  assert.strictEqual(subLinkCount(left), 0);
+  assert.strictEqual(subLinkCount(right), 2);
+
+  right.set('right-2');
+  left.set('left-2');
+  flushSync();
+  assert.strictEqual(sourceView.el.textContent, 'right-2|RIGHT-2');
+  await sourceView.destroy();
+  assert.strictEqual(subLinkCount(right), 0);
+
+  // 5) useAtom: two-way `bind:value`, including function-valued atoms
+  const draft = sc1.atom('a');
+  let model!: AtomRef<string>;
+  const modelView = render(components.ModelView, {
+    draft,
+    expose: (ref: AtomRef<string>) => {
+      model = ref;
+    },
+  });
+  const modelInput = modelView.el.querySelector('input')!;
+  assert.strictEqual(modelInput.value, 'a');
+  modelInput.value = 'b';
+  modelInput.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+  flushSync();
+  assert.strictEqual(draft.get(), 'b');
+  assert.strictEqual(modelView.el.textContent, 'b');
+  model.current = 'c';
+  flushSync();
+  assert.strictEqual(draft.get(), 'c');
+  assert.strictEqual(modelInput.value, 'c');
+  draft.set('d');
+  flushSync();
+  assert.strictEqual(modelView.el.textContent, 'd');
+  await modelView.destroy();
+  assert.strictEqual(subLinkCount(draft), 0);
+
+  const handler = sc1.atom<() => string>(first);
+  const handlerModel = useAtom(handler);
+  handlerModel.current = second;
+  assert.strictEqual(handler.get(), second);
+  assert.strictEqual(handlerModel.current, second);
+
+  // 6) Store contract: `$store` auto-subscription + writable `bind:value={$store}`
+  const stored = sc1.atom(5);
+  const storeView = render(components.StoreView, { count: stored });
+  assert.strictEqual(storeView.el.textContent, '5:5');
+  stored.set(6);
+  flushSync();
+  assert.strictEqual(storeView.el.textContent, '6:6');
+  const storeInput = storeView.el.querySelector('input')!;
+  storeInput.value = '42';
+  storeInput.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+  flushSync();
+  assert.strictEqual(stored.get(), 42);
+  assert.strictEqual(storeView.el.textContent, '42:42');
+  await storeView.destroy();
+  assert.strictEqual(subLinkCount(stored), 0);
+
+  // The contract also holds outside components: synchronous first emission, set / update, cleanup
+  const readable = toReadable(stored);
+  const writable = toWritable(stored);
+  assert.strictEqual(get(readable), 42);
+  const emitted: number[] = [];
+  const stop = writable.subscribe((v) => emitted.push(v));
+  writable.set(1);
+  writable.update((n) => n + 1);
+  assert.deepStrictEqual(emitted, [42, 1, 2]);
+  assert.strictEqual(subLinkCount(stored), 1);
+  stop();
+  assert.strictEqual(subLinkCount(stored), 0);
+
+  // 7) Untracked reads (event handlers, plain modules) read through without subscribing
+  const base = sc1.atom(2);
+  const plain: ReadableSignal<number> = { get: () => base.get() * 100 };
+  const plainRef = useSignal(plain, sc1);
+  const plainSlice = useSelector(
+    base,
+    (n) => ({ parity: n % 2 }),
+    (a, b) => a.parity === b.parity,
+  );
+  const firstSlice = plainSlice.current;
+  assert.strictEqual(plainRef.current, 200);
+  base.set(4);
+  assert.strictEqual(plainRef.current, 400);
+  assert.strictEqual(plainSlice.current, firstSlice);
+  base.set(5);
+  assert.notStrictEqual(plainSlice.current, firstSlice);
+  assert.strictEqual(subLinkCount(base), 0);
+
+  // 8) Object / deep stores + tearing-freedom across sibling consumers and optimistic layers
+  const tearScope = createScope();
+  const baseNum = tearScope.atom(1);
+  const scaled = tearScope.computed(() => baseNum.get() * 10);
+  const tearStore = createObjectStore(tearScope, { v: 1, tag: 'ok' });
+  const deepStore = createDeepStore(tearScope, { nested: { v: 1 } });
+  const tearView = provided(tearScope, components.TearView, {
+    baseNum,
+    scaled,
+    tearStore,
+    deepStore,
+  });
+  const assertNoTearing = (): void => {
+    const parts = (tearView.el.textContent ?? '').split('|').map(Number);
+    for (const part of parts.slice(1)) {
+      assert.strictEqual(part, parts[0]! * 10, `Torn render detected: ${tearView.el.textContent}`);
+    }
+  };
+  assertNoTearing();
+  for (let step = 2; step <= 8; step++) {
+    tearScope.batch(() => {
+      baseNum.set(step);
+      tearStore.setKey('v', step);
+      deepStore.setKey('nested', { v: step });
+    });
+    flushSync();
+    assertNoTearing();
+  }
+  const layer = createOptimisticLayer(tearScope);
+  tearScope.batch(() => {
+    layer.update(baseNum, (n) => n + 5);
+    layer.update(tearStore.field('v'), (n) => n + 5);
+    deepStore.setKey('nested', { v: 13 });
+  });
+  flushSync();
+  assert.strictEqual(tearView.el.textContent, '13|130|130|130');
+  tearScope.batch(() => {
+    layer.revert();
+    deepStore.setKey('nested', { v: 8 });
+  });
+  flushSync();
+  assert.strictEqual(tearView.el.textContent, '8|80|80|80');
+  await tearView.destroy();
+  assert.strictEqual(subLinkCount(baseNum), 0);
+  assert.strictEqual(subLinkCount(scaled), 0);
+  assert.strictEqual(subLinkCount((tearStore as unknown as { _dep: unknown })._dep), 0);
+  assert.strictEqual(subLinkCount((deepStore as unknown as { _dep: unknown })._dep), 0);
+
+  // 9) Hydration of server markup produced by `tests/svelte.test.ts` (payload passed via env)
+  const ssr = JSON.parse(process.env.XWIRE_SVELTE_SSR ?? 'null') as {
+    body: string;
+    payload: Record<string, unknown>;
+  } | null;
+  assert.ok(ssr, 'missing XWIRE_SVELTE_SSR payload from the server-rendering half');
+  const clientScope = createScope();
+  hydrate(clientScope, ssr.payload);
+  const clientTitle = hydratable('title', 'fallback', { scope: clientScope });
+  const clientClicks = hydratable('clicks', 0, { scope: clientScope });
+  const hydrateContainer = window.document.createElement('div') as unknown as HTMLElement;
+  hydrateContainer.innerHTML = ssr.body;
+  const hydrated = hydrateComponent(components.Provider, {
+    target: hydrateContainer,
+    props: {
+      scope: clientScope,
+      Child: components.Hydrated,
+      childProps: { title: clientTitle, clicks: clientClicks },
+    },
+  });
+  flushSync();
+  assert.strictEqual(hydrateContainer.textContent, 'SSR-Ada#7');
+  clientClicks.set((n) => n + 1);
+  clientTitle.set('Hydrated-Grace');
+  flushSync();
+  assert.strictEqual(hydrateContainer.textContent, 'Hydrated-Grace#8');
+  await unmount(hydrated);
+  await tick();
+  assert.strictEqual(subLinkCount(clientTitle), 0);
+  assert.strictEqual(subLinkCount(clientClicks), 0);
+
+  // Svelte's development build must not have reported any warning (hydration mismatch, ...)
+  assert.deepStrictEqual(diagnostics.messages, []);
+} finally {
+  diagnostics.restore();
+  await closeDom();
+}

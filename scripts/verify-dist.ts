@@ -283,11 +283,13 @@ function verifyConsumerTypecheck(): void {
     const scopeDir = path.join(tmpDir, 'node_modules', '@xwire');
     fs.mkdirSync(scopeDir, { recursive: true });
     fs.symlinkSync(ROOT_DIR, path.join(scopeDir, 'core'), linkType);
-    fs.symlinkSync(
-      path.join(ROOT_DIR, 'node_modules', 'react'),
-      path.join(tmpDir, 'node_modules', 'react'),
-      linkType,
-    );
+    for (const peer of ['react', 'vue', 'solid-js', 'svelte']) {
+      fs.symlinkSync(
+        path.join(ROOT_DIR, 'node_modules', peer),
+        path.join(tmpDir, 'node_modules', peer),
+        linkType,
+      );
+    }
     fs.symlinkSync(
       path.join(ROOT_DIR, 'node_modules', '@types'),
       path.join(tmpDir, 'node_modules', '@types'),
@@ -320,6 +322,34 @@ import {
   useSignal,
   useStoreScope,
 } from '@xwire/core/react';
+import {
+  ScopeKey,
+  ScopeProvider as VueScopeProvider,
+  provideScope as provideVueScope,
+  useAtom as useVueAtom,
+  useSelector as useVueSelector,
+  useSignal as useVueSignal,
+} from '@xwire/core/vue';
+import {
+  ScopeContext,
+  ScopeProvider as SolidScopeProvider,
+  useSelector as useSolidSelector,
+  useSignal as useSolidSignal,
+  type MaybeAccessor,
+} from '@xwire/core/solid';
+import {
+  provideScope as provideSvelteScope,
+  toReadable,
+  toWritable,
+  useAtom as useSvelteAtom,
+  useSelector as useSvelteSelector,
+  useSignal as useSvelteSignal,
+  type AtomRef,
+  type SignalRef,
+} from '@xwire/core/svelte';
+import type { ComputedRef, Ref } from 'vue';
+import type { Accessor } from 'solid-js';
+import type { Readable, Writable } from 'svelte/store';
 
 const scope = createScope();
 const count: Atom<number> = atom(1, { scope });
@@ -363,10 +393,27 @@ const col = createCollection({
 });
 const top = col.topK(5);
 
+// Framework adapters: public signatures must resolve against each framework's own types
+const vueCount: Readonly<Ref<number>> = useVueSignal(() => count, scope);
+const vueModel: Ref<number> = useVueAtom(count, scope);
+const vueName: ComputedRef<string> = useVueSelector(nested, (s) => s.user.name);
+const solidSource: MaybeAccessor<Atom<number>> = () => count;
+const solidCount: Accessor<number> = useSolidSignal(solidSource, scope);
+const solidName: Accessor<string> = useSolidSelector(nested, (s) => s.user.name);
+const svelteCount: SignalRef<number> = useSvelteSignal(() => count, scope);
+const svelteModel: AtomRef<number> = useSvelteAtom(count, scope);
+const svelteName: SignalRef<string> = useSvelteSelector(nested, (s) => s.user.name);
+const svelteReadable: Readable<number> = toReadable(doubled, scope);
+const svelteWritable: Writable<number> = toWritable(count, scope);
+
 export {
+  ScopeContext,
+  ScopeKey,
   ScopeProvider,
   SelectorStabilizer,
+  SolidScopeProvider,
   StmConflictError,
+  VueScopeProvider,
   bridge,
   deepStore,
   doubled,
@@ -376,7 +423,16 @@ export {
   nameLens,
   namePath,
   objStore,
+  provideSvelteScope,
+  provideVueScope,
   runOptimistic,
+  solidCount,
+  solidName,
+  svelteCount,
+  svelteModel,
+  svelteName,
+  svelteReadable,
+  svelteWritable,
   top,
   unsubInsp,
   useAtomValue,
@@ -385,6 +441,9 @@ export {
   useSelector,
   useSignal,
   useStoreScope,
+  vueCount,
+  vueModel,
+  vueName,
 };
 `;
     fs.writeFileSync(path.join(tmpDir, 'consumer.ts'), consumerSource);
@@ -464,7 +523,7 @@ function main(): void {
       ? `Bun ${(globalThis as unknown as { Bun: { version: string } }).Bun.version}`
       : `Node ${process.version}`;
   console.log(
-    `dist/ package verification passed on ${runtime} (exports, .d.ts, sourcemaps, tsrs/tsc declaration parity, 9-subpath runtime smoke, consumer NodeNext + Bundler typecheck via tsrs + tsc).`,
+    `dist/ package verification passed on ${runtime} (exports, .d.ts, sourcemaps, tsrs/tsc declaration parity, 12-subpath runtime smoke, consumer NodeNext + Bundler typecheck via tsrs + tsc).`,
   );
 }
 

@@ -1,6 +1,6 @@
 # @xwire/core
 
-**Zero-global scoped reactive core** with **forward-only GC-safe unwatched computeds**, **rebaseable optimistic layers + STM read-verify**, **type-safe optics**, **incremental Top-K collections**, and **React 19 Compiler-safe adapters**.
+**Zero-global scoped reactive core** with **forward-only GC-safe unwatched computeds**, **rebaseable optimistic layers + STM read-verify**, **type-safe optics**, **incremental Top-K collections**, and first-party **React 19, Vue 3, Solid 2, and Svelte 5 adapters**.
 
 Pure erasable TypeScript with zero runtime dependencies — publishes ES2023 ESM for Node.js 20+, Bun, and modern browsers (development and native `.ts` test execution are pinned to Node.js v26+ and Bun 1.3+ in [`mise.toml`](mise.toml)).
 
@@ -37,7 +37,10 @@ src/
 ├── compat/index.ts          # `@xwire/core/compat`      — deep PathTrie Auto-Tracking Proxy (legacy migration)
 ├── protocol/index.ts        # `@xwire/core/protocol`    — fromExternalSource, createSyncBridge, attachInspector
 ├── collections/index.ts     # `@xwire/core/collections` — generic 2-level Chunked B-Tree + reactive topK(k)
-└── react/index.ts           # `@xwire/core/react`       — React 19 Compiler-safe hooks + concurrent SelectorStabilizer
+├── react/index.ts           # `@xwire/core/react`       — React 19 Compiler-safe hooks + concurrent SelectorStabilizer
+├── vue/index.ts             # `@xwire/core/vue`         — Vue 3 read-through refs (`customRef`) + `v-model` atoms
+├── solid/index.ts           # `@xwire/core/solid`       — Solid 2 accessors + owner-scoped subscriptions
+└── svelte/index.ts          # `@xwire/core/svelte`      — Svelte 5 `createSubscriber` refs + store contract
 ```
 
 ---
@@ -244,6 +247,44 @@ const value = useSignal(count);
 const { value: rows, isPending } = useDeferredSignal(top50);
 ```
 
+### Vue 3, Solid 2 & Svelte 5 Adapters
+
+Each adapter is an optional-peer subpath that imports only `src/core/`, shares the `useSignal` / `useSelector` / `useStoreScope` vocabulary, reads through to `signal.get()` (snapshots are never copied or deeply proxied), and releases its subscription with the owning component — including after server rendering. Pass a getter instead of a signal to switch sources reactively (`useSignal(() => props.atom)`).
+
+```ts
+// Vue 3.5+ — `<script setup>`
+import { ScopeProvider, useAtom, useSelector, useSignal } from '@xwire/core/vue';
+
+const value = useSignal(count); //            Readonly<Ref<number>>
+const draft = useAtom(title); //              Ref<string>, works with v-model
+const name = useSelector(user, (u) => u.name); // ComputedRef<string> with early cutoff
+```
+
+```tsx
+// Solid 2.0+
+import { ScopeProvider, useSelector, useSignal } from '@xwire/core/solid';
+
+const value = useSignal(count); //            Accessor<number>
+const name = useSelector(user, (u) => u.name); // memo with custom `equals`
+return <ScopeProvider scope={scope}>{value()}</ScopeProvider>;
+```
+
+```svelte
+<!-- Svelte 5.7+ (runes) -->
+<script>
+  import { toWritable, useAtom, useSelector, useSignal } from '@xwire/core/svelte';
+
+  const value = useSignal(count); //            { readonly current }
+  const draft = useAtom(title); //              { current }, works with bind:value
+  const name = useSelector(user, (u) => u.name);
+  const store = toWritable(count); //           Svelte store contract ($store)
+</script>
+
+<input bind:value={draft.current} /> {value.current} {name.current} {$store}
+```
+
+Signals read inside a framework's own `computed` / `createMemo` / `$derived` are tracked only through these adapters; a bare `atom.get()` is an untracked read there. `@xwire/core/solid` targets `solid-js` 2, whose server build requires Node.js 22.12+.
+
 ---
 
 ## Verified Cross-Engine Benchmarks (15 Runs, Process-Isolated)
@@ -318,7 +359,7 @@ npm run build
 npm run verify:dist
 npm run verify:dist:bun
 
-# Run 20-suite test, WeakRef GC & cross-language conformance suite on Node.js v26 (V8) and Bun 1.3 (JSC)
+# Run 24-suite test, WeakRef GC, framework adapter & cross-language conformance suite on Node.js v26 (V8) and Bun 1.3 (JSC)
 npm test
 npm run test:bun
 

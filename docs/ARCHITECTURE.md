@@ -35,6 +35,9 @@ flowchart TB
         OBJ["@xwire/core/object (lazy AtomMap + CoW ObjectStore)"]
         CMP["@xwire/core/compat (WeakMap PathTrie Deep Proxy)"]
         RCT["@xwire/core/react (React 19 Compiler-Safe Hooks + SelectorStabilizer)"]
+        VUE["@xwire/core/vue (Vue 3 Read-Through customRef + v-model Atoms)"]
+        SLD["@xwire/core/solid (Solid 2 Accessors + Owner-Scoped Subscriptions)"]
+        SVT["@xwire/core/svelte (Svelte 5 createSubscriber Refs + Store Contract)"]
     end
 
     subgraph L0["Layer 0: @xwire/core Core (src/core/* & src/index.ts)"]
@@ -66,6 +69,7 @@ flowchart TB
 3. **Zero-Flicker Atomic `settle()` (`@xwire/core/transactions`):** `layer.settle(serverUpdate)` snapshots committed values/versions of touched atoms + intercepts any writes inside `serverUpdate()` via `scope._inst`, strips the layer inside `batch()`, and restores every base atom atomically if `serverUpdate()` throws.
 4. **External Pull Bitflag (`F_EXTERNAL`):** Propagates bitwise during `linkDep` (`sub.flags |= dep.flags & F_EXTERNAL`) so unwatched `computed()` graphs reading `fromExternalSource()` or `col.topK(k)` always observe fresh external snapshots.
 5. **Deterministic Total-Order Collection Index (`@xwire/core/collections`):** `createCollection<T, K>` wraps user `compare(a, b)` with deterministic key tie-breaking (`_totalCmp`) over a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`), paired with `O(1)` Top-K boundary checks and `TopKSignal` (`AtomNode` subclass) so `col.topK(k)` is a first-class reactive signal.
+6. **Read-Through Framework Adapters (`@xwire/core/vue`, `@xwire/core/solid`, `@xwire/core/svelte`):** Each adapter keeps only a notification primitive in the host framework (`customRef` trigger, an `ownedWrite` version signal, `createSubscriber`) and always reads the value from `signal.get()`, so there is no second copy of state to tear and CoW snapshots are never deeply proxied. Subscription lifetime is delegated to the host's own ownership model — Vue `watchEffect` (stopped right after setup during SSR), Solid `onCleanup` on the current owner (render roots are disposed after server rendering), Svelte `createSubscriber` (never started on the server) — so no adapter retains a listener past its component or request. Adapters import only `src/core/` and never each other, preserving the star topology.
 
 ---
 

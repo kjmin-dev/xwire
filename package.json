@@ -8,11 +8,14 @@
     "react",
     "reactive",
     "signals",
+    "solid",
     "ssr",
     "state-management",
     "stm",
     "store",
-    "typescript"
+    "svelte",
+    "typescript",
+    "vue"
   ],
   "homepage": "https://github.com/kjmin-dev/xwire#readme",
   "bugs": {
@@ -68,6 +71,18 @@
       "types": "./dist/react/index.d.ts",
       "default": "./dist/react/index.js"
     },
+    "./vue": {
+      "types": "./dist/vue/index.d.ts",
+      "default": "./dist/vue/index.js"
+    },
+    "./solid": {
+      "types": "./dist/solid/index.d.ts",
+      "default": "./dist/solid/index.js"
+    },
+    "./svelte": {
+      "types": "./dist/svelte/index.d.ts",
+      "default": "./dist/svelte/index.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -97,6 +112,7 @@
     "prepublishOnly": "npm run check && npm run build && npm run verify:dist && npm run verify:dist:runtime && npm test"
   },
   "devDependencies": {
+    "@solidjs/web": "^2.0.4",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
@@ -105,14 +121,29 @@
     "oxlint": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "solid-js": "^2.0.4",
+    "svelte": "^5.60.2",
     "tsrs": "7.1.0-beta.tsrs9",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vue": "^3.5.47"
   },
   "peerDependencies": {
-    "react": ">=18.0.0"
+    "react": ">=18.0.0",
+    "solid-js": ">=2.0.0",
+    "svelte": ">=5.7.0",
+    "vue": ">=3.5.0"
   },
   "peerDependenciesMeta": {
     "react": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    },
+    "svelte": {
+      "optional": true
+    },
+    "vue": {
       "optional": true
     }
   },

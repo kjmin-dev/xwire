@@ -9,13 +9,14 @@
 
 ## Repository Map
 
-| Path                                                                      | Role                                                                                       |
-| :------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------- |
-| `src/core/`                                                               | `@xwire/core` Layer 0 push-pull engine (`scope.ts`, `internal.ts`, `flags.ts`, `types.ts`) |
-| `src/{ssr,transactions,optics,object,compat,react,protocol,collections}/` | Tree-shakeable TS subpaths (compose with `src/core/` only)                                 |
-| `crates/crosswire{,-core,-tx,-collections,-protocol}/`                    | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace             |
-| `spec/conformance.json`                                                   | Shared cross-language test vectors (TS Suite 20 + Rust `conformance.rs`)                   |
-| `tests/`, `bench/`, `scripts/`                                            | 20-suite Node/Bun tests, 15-run isolated benchmarks, dist verifiers                        |
+| Path                                                                | Role                                                                                       |
+| :------------------------------------------------------------------ | :----------------------------------------------------------------------------------------- |
+| `src/core/`                                                         | `@xwire/core` Layer 0 push-pull engine (`scope.ts`, `internal.ts`, `flags.ts`, `types.ts`) |
+| `src/{ssr,transactions,optics,object,compat,protocol,collections}/` | Tree-shakeable TS subpaths (compose with `src/core/` only)                                 |
+| `src/{react,vue,solid,svelte}/`                                     | UI framework adapters (optional peers; compose with `src/core/` only)                      |
+| `crates/crosswire{,-core,-tx,-collections,-protocol}/`              | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace             |
+| `spec/conformance.json`                                             | Shared cross-language test vectors (TS Suite 20 + Rust `conformance.rs`)                   |
+| `tests/`, `bench/`, `scripts/`                                      | 24-suite Node/Bun tests, 15-run isolated benchmarks, dist verifiers                        |
 
 ## Core Invariants (Non-Negotiable)
 

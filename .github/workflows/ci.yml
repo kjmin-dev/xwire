@@ -49,10 +49,10 @@ jobs:
           npm run verify:dist:bun
           npm run verify:dist:runtime
 
-      - name: Run 21-suite test, fuzz & conformance suite (Node / V8)
+      - name: Run 24-suite test, fuzz, adapter & conformance suite (Node / V8)
         run: npm test
 
-      - name: Run 21-suite test, fuzz & conformance suite (Bun / JSC)
+      - name: Run 24-suite test, fuzz, adapter & conformance suite (Bun / JSC)
         run: npm run test:bun
 
       - name: Upload built dist artifact

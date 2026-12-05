@@ -4,10 +4,16 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
+import { createSSRApp, defineComponent, h } from 'vue';
+import { renderToString as renderVueToString } from 'vue/server-renderer';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const PKG_PATH = path.join(ROOT_DIR, 'package.json');
+
+// solid-js 2 declares `engines.node >= 22.12`; older Node lines still verify every other subpath.
+const [NODE_MAJOR = 0, NODE_MINOR = 0] = process.versions.node.split('.').map(Number);
+const SUPPORTS_SOLID = NODE_MAJOR > 22 || (NODE_MAJOR === 22 && NODE_MINOR >= 12);
 
 function verifyManifestAndExportPaths(pkg) {
   assert.strictEqual(pkg.name, '@xwire/core');
@@ -44,6 +50,9 @@ async function verifyRuntimeExportsAndSmoke() {
   const protocol = await loadBuiltModule('protocol/index.js');
   const collections = await loadBuiltModule('collections/index.js');
   const react = await loadBuiltModule('react/index.js');
+  const vue = await loadBuiltModule('vue/index.js');
+  const solid = SUPPORTS_SOLID ? await loadBuiltModule('solid/index.js') : undefined;
+  const svelte = await loadBuiltModule('svelte/index.js');
 
   const expectedExports = [
     [
@@ -90,7 +99,49 @@ async function verifyRuntimeExportsAndSmoke() {
         'useStoreScope',
       ],
     ],
+    [
+      '@xwire/core/vue',
+      vue,
+      [
+        'ScopeKey',
+        'ScopeProvider',
+        'provideScope',
+        'useAtom',
+        'useAtomValue',
+        'useSelector',
+        'useSignal',
+        'useStoreScope',
+      ],
+    ],
+    [
+      '@xwire/core/svelte',
+      svelte,
+      [
+        'provideScope',
+        'toReadable',
+        'toWritable',
+        'useAtom',
+        'useAtomValue',
+        'useSelector',
+        'useSignal',
+        'useStoreScope',
+      ],
+    ],
   ];
+  if (solid !== undefined) {
+    expectedExports.push([
+      '@xwire/core/solid',
+      solid,
+      [
+        'ScopeContext',
+        'ScopeProvider',
+        'useAtomValue',
+        'useSelector',
+        'useSignal',
+        'useStoreScope',
+      ],
+    ]);
+  }
 
   for (const [pkgName, mod, names] of expectedExports) {
     for (const exportName of names) {
@@ -242,6 +293,67 @@ async function verifyRuntimeExportsAndSmoke() {
     createElement(react.ScopeProvider, { scope: reactSsrScope }, createElement(ProfileView)),
   );
   assert.strictEqual(html, '<span>Ada:42:42</span>');
+
+  // 10) @xwire/core/vue (SSR renderToString)
+  const vueSsrScope = core.createScope({ mode: 'ssr' });
+  const vueUser = vueSsrScope.atom({ name: 'Ada', score: 42 });
+  const VueProfile = defineComponent({
+    setup() {
+      assert.strictEqual(vue.useStoreScope(), vueSsrScope);
+      const full = vue.useSignal(vueUser);
+      const model = vue.useAtom(vueUser);
+      const name = vue.useSelector(vueUser, (u) => u.name);
+      return () => h('span', `${name.value}:${full.value.score}:${model.value.score}`);
+    },
+  });
+  const vueHtml = await renderVueToString(
+    createSSRApp({
+      render: () => h(vue.ScopeProvider, { scope: vueSsrScope }, () => h(VueProfile)),
+    }),
+  );
+  assert.ok(vueHtml.includes('<span>Ada:42:42</span>'), vueHtml);
+
+  // 11) @xwire/core/svelte (server runtime: read-through refs + store contract)
+  const svelteScope = core.createScope();
+  const svelteUser = svelteScope.atom({ name: 'Ada', score: 42 });
+  assert.strictEqual(svelte.useStoreScope(), core.defaultScope);
+  assert.strictEqual(svelte.useSignal(svelteUser).current.score, 42);
+  assert.strictEqual(svelte.useSelector(svelteUser, (u) => u.name).current, 'Ada');
+  const svelteModel = svelte.useAtom(svelteUser);
+  svelteModel.current = { name: 'Grace', score: 43 };
+  assert.strictEqual(svelteModel.current.name, 'Grace');
+  const svelteSeen = [];
+  const svelteStore = svelte.toWritable(svelteUser);
+  const stopSvelteStore = svelteStore.subscribe((u) => svelteSeen.push(u.score));
+  svelteStore.update((u) => ({ ...u, score: u.score + 1 }));
+  stopSvelteStore();
+  svelteStore.set({ name: 'Hopper', score: 0 });
+  assert.deepStrictEqual(svelteSeen, [43, 44]);
+
+  // 12) @xwire/core/solid (SSR renderToString; requires the Node line solid-js 2 supports)
+  if (solid !== undefined) {
+    const { createComponent } = await import('solid-js');
+    const { renderToString: renderSolidToString } = await import('@solidjs/web');
+    const solidSsrScope = core.createScope({ mode: 'ssr' });
+    const solidUser = solidSsrScope.atom({ name: 'Ada', score: 42 });
+    const SolidProfile = () => {
+      assert.strictEqual(solid.useStoreScope(), solidSsrScope);
+      const full = solid.useSignal(solidUser);
+      const name = solid.useSelector(solidUser, (u) => u.name);
+      return `${name()}:${full().score}`;
+    };
+    const solidHtml = renderSolidToString(
+      () =>
+        createComponent(solid.ScopeProvider, {
+          scope: solidSsrScope,
+          get children() {
+            return createComponent(SolidProfile, {});
+          },
+        }),
+      { noScripts: true },
+    );
+    assert.strictEqual(solidHtml, 'Ada:42');
+  }
 }
 
 async function main() {
@@ -252,7 +364,10 @@ async function main() {
     typeof globalThis.Bun !== 'undefined'
       ? `Bun ${globalThis.Bun.version}`
       : `Node ${process.version}`;
-  console.log(`dist/ runtime verification passed on ${runtime} (all 9 built ESM subpaths).`);
+  const coverage = SUPPORTS_SOLID
+    ? 'all 12 built ESM subpaths'
+    : '11 of 12 built ESM subpaths; @xwire/core/solid needs Node >= 22.12';
+  console.log(`dist/ runtime verification passed on ${runtime} (${coverage}).`);
 }
 
 await main();

@@ -16,6 +16,9 @@ Complete API reference covering all **9 TypeScript ESM subpaths** (`@xwire/core`
   7. [`@xwire/core/protocol`](#7-xwirecoreprotocol)
   8. [`@xwire/core/collections`](#8-xwirecorecollections)
   9. [`@xwire/core/react`](#9-xwirecorereact)
+     - [9.1 `@xwire/core/vue`](#91-xwirecorevue)
+     - [9.2 `@xwire/core/solid`](#92-xwirecoresolid)
+     - [9.3 `@xwire/core/svelte`](#93-xwirecoresvelte)
 - **Part II — Rust (`crosswire` Workspace)**
   10. [`crosswire-core`](#10-crosswire-core)
   11. [`crosswire-tx`](#11-crosswire-tx)
@@ -180,6 +183,48 @@ React 19 Compiler-safe hooks (`peerDependencies: { react: ">=18.0.0" }`, optiona
 | `useDeferredSignal` / `useDeferredAtomValue` | `useDeferredSignal<T>(signal: ReadableSignal<T>, scope?): DeferredSignalResult<T>` | Concurrent `useDeferredValue`-backed read returning `{ value, isPending }` with zero tearing. |
 | `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect` (immune to aborted concurrent render corruption). |
 | `SelectorStabilizer` | `class SelectorStabilizer<T, S>` | Pure state holder separating render-phase snapshot memoization from committed subscription comparison. |
+
+The Vue, Solid and Svelte adapters below share the same vocabulary. All of them read through to `signal.get()`, accept a reactive source (ref / accessor / getter) wherever a signal is expected, and release their subscriptions with the owning component or effect scope, including after server rendering.
+
+### 9.1 `@xwire/core/vue`
+
+Vue 3 composables (`peerDependencies: { vue: ">=3.5.0" }`, optional).
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `ScopeProvider` | `<ScopeProvider :scope="scope"><slot /></ScopeProvider>` | Provides a `ReactiveScope` to descendant composables. |
+| `provideScope` | `provideScope(scope: ReactiveScope): void` | Same as `ScopeProvider`, called from a component's `setup()`. |
+| `ScopeKey` | `const ScopeKey: InjectionKey<ReactiveScope>` | Injection key for app-level provision: `app.provide(ScopeKey, scope)`. |
+| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the injected scope, or `defaultScope` (also outside any injection context). |
+| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeRefOrGetter<ReadableSignal<T>>, scope?): Readonly<Ref<T>>` | Read-through `customRef`; values are never copied or deeply proxied. Signals held in `ref()` / `reactive()` state are unwrapped with `toRaw`. |
+| `useAtom` | `useAtom<T>(signal: MaybeRefOrGetter<WritableSignal<T>>, scope?): Ref<T>` | Two-way ref for `v-model`; assignment stores the value literally (function values included). |
+| `useSelector` | `useSelector<T, S>(source: MaybeRefOrGetter<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): ComputedRef<S>` | Lazy `computed` slice; an equal slice keeps its previous reference so dependents do not re-run. |
+
+### 9.2 `@xwire/core/solid`
+
+Solid 2 primitives (`peerDependencies: { "solid-js": ">=2.0.0" }`, optional; `solid-js` 2 requires Node.js 22.12+ on the server).
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `ScopeProvider` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant primitives. |
+| `ScopeContext` | `const ScopeContext: Context<ReactiveScope>` | The underlying context, usable directly as `<ScopeContext value={scope}>`. |
+| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the nearest provided scope, or `defaultScope`. |
+| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, scope?): Accessor<T>` | Read-through accessor. The subscription is owned by the current owner (`onCleanup`); notifications use an `ownedWrite` signal, so `atom.set()` is safe from inside memos and effects. |
+| `useSelector` | `useSelector<T, S>(source: MaybeAccessor<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): Accessor<S>` | `createMemo` slice with `equals` (default `Object.is`) as its cutoff. |
+
+### 9.3 `@xwire/core/svelte`
+
+Svelte 5 runes-compatible refs and store adapters (`peerDependencies: { svelte: ">=5.7.0" }`, optional). Plain TypeScript: no Svelte compiler step is required to consume the subpath.
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `provideScope` | `provideScope(scope: ReactiveScope): void` | Provides a `ReactiveScope` to descendants via `setContext` (call during component initialisation). |
+| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the provided scope, or `defaultScope` (also outside component initialisation). |
+| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeGetter<ReadableSignal<T>>, scope?): SignalRef<T>` | `{ readonly current }` backed by `createSubscriber`: subscribes with the first tracking reader, unsubscribes after the last, never on the server. Do not destructure `current`. |
+| `useAtom` | `useAtom<T>(signal: MaybeGetter<WritableSignal<T>>, scope?): AtomRef<T>` | `{ current }` with a setter, for `bind:value={ref.current}`. |
+| `useSelector` | `useSelector<T, S>(source: MaybeGetter<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): SignalRef<S>` | Slice whose readers are only invalidated when `equals` reports a change; an equal slice keeps its previous reference. |
+| `toReadable` | `toReadable<T>(signal: ReadableSignal<T>, scope?): Readable<T>` | Svelte store contract (`$store`), emitting the current value synchronously on subscribe. |
+| `toWritable` | `toWritable<T>(signal: WritableSignal<T>, scope?): Writable<T>` | Writable store (`set` / `update`) for `bind:value={$store}`. |
 
 ---
 

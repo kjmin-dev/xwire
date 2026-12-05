@@ -2576,7 +2576,8 @@ async function bundleVirtual(contents: string): Promise<BundleMeasure> {
   const bundle = await rolldown({
     input: virtualId,
     cwd: ROOT_DIR,
-    external: ['react'],
+    // UI frameworks are peer dependencies of their adapter subpaths and never bundled
+    external: [/^(?:react|vue|solid-js|svelte)(?:\/|$)/],
     treeshake: true,
     resolve: {
       modules: [path.join(BENCH_DIR, 'node_modules'), 'node_modules'],
@@ -2674,6 +2675,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 1894, budgetKind: 'delta' },
     { id: 'xwire_collections', label: '@xwire/core/collections', file: './src/collections/index.ts', budgetGzipBytes: 2509, budgetKind: 'delta' },
     { id: 'xwire_react', label: '@xwire/core/react', file: './src/react/index.ts', budgetGzipBytes: 666, budgetKind: 'delta' },
+    { id: 'xwire_vue', label: '@xwire/core/vue', file: './src/vue/index.ts', budgetGzipBytes: 448, budgetKind: 'delta' },
+    { id: 'xwire_solid', label: '@xwire/core/solid', file: './src/solid/index.ts', budgetGzipBytes: 336, budgetKind: 'delta' },
+    { id: 'xwire_svelte', label: '@xwire/core/svelte', file: './src/svelte/index.ts', budgetGzipBytes: 460, budgetKind: 'delta' },
   ];
 
   for (const sp of subpaths) {
@@ -2839,7 +2843,8 @@ async function main(): Promise<void> {
       );
       process.exit(1);
     }
-    console.log('\nAll 10 @xwire/core bundle budgets PASSED.');
+    const budgeted = bundleMatrix.entries.filter((e) => e.budgetPass !== undefined).length;
+    console.log(`\nAll ${budgeted} @xwire/core bundle budgets PASSED.`);
     return;
   }
 
