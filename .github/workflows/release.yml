@@ -44,12 +44,7 @@ jobs:
       - name: Verify package.json, Cargo.toml, and tag versions match
         id: version
         run: |
-          pkg_ver="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
-          cargo_ver="$(node -e "const s=require('node:fs').readFileSync('crates/Cargo.toml','utf8'); const m=/\\[workspace\\.package\\][\\s\\S]*?^version\\s*=\\s*\"([^\"]+)\"/m.exec(s); if(!m) process.exit(1); console.log(m[1]);")"
-          if [ "$pkg_ver" != "$cargo_ver" ]; then
-            echo "::error::Version mismatch: package.json=$pkg_ver vs crates/Cargo.toml=$cargo_ver"
-            exit 1
-          fi
+          pkg_ver="$(node -e "import('./scripts/changelog.ts').then(async ({ readWorkspaceVersion }) => console.log(await readWorkspaceVersion(process.cwd())))")"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "v$pkg_ver" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match workspace version v$pkg_ver"
             exit 1
@@ -97,7 +92,7 @@ jobs:
 
       - name: Pack npm tarball
         run: |
-          npm pack --pack-destination release-artifacts
+          npm pack --ignore-scripts --pack-destination release-artifacts
           ls -la release-artifacts
 
       - name: Verify Rust 1.100 workspace, no_std/wasm32, docs, and offline packaging
@@ -151,10 +146,19 @@ jobs:
             echo "@xwire/core@${VERSION} is already published on npm; skipping."
             exit 0
           fi
+          tag_args=()
+          if [[ "$VERSION" == *-* ]]; then
+            tag_args+=(--tag next)
+          fi
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            npmrc="$RUNNER_TEMP/publish.npmrc"
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$npmrc"
+            export NPM_CONFIG_USERCONFIG="$npmrc"
+          fi
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            npm publish "$tarball" --provenance --access public
+            npm publish "$tarball" --provenance --access public "${tag_args[@]}"
           else
-            npm publish "$tarball" --dry-run --access public
+            npm publish "$tarball" --dry-run --access public "${tag_args[@]}"
           fi
 
   publish-crates:
