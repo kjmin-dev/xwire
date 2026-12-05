@@ -8,13 +8,13 @@ import zlib from 'node:zlib';
 import * as esbuild from 'esbuild';
 
 import { createCollection } from '../src/collections/index.ts';
-import { createScope as createXbusScope } from '../src/index.ts';
-import { createObjectStore as createXbusObjectStore } from '../src/object/index.ts';
-import { createAtomMap as createXbusAtomMap, focus as xbusFocus } from '../src/optics/index.ts';
-import { dehydrate as xbusDehydrate, hydrate as xbusHydrate } from '../src/ssr/index.ts';
+import { createScope as createXwireScope } from '../src/index.ts';
+import { createObjectStore as createXwireObjectStore } from '../src/object/index.ts';
+import { createAtomMap as createXwireAtomMap, focus as xwireFocus } from '../src/optics/index.ts';
+import { dehydrate as xwireDehydrate, hydrate as xwireHydrate } from '../src/ssr/index.ts';
 import {
-  createDraft as createXbusDraft,
-  createOptimisticLayer as createXbusOptimisticLayer,
+  createDraft as createXwireDraft,
+  createOptimisticLayer as createXwireOptimisticLayer,
 } from '../src/transactions/index.ts';
 import type { AtomMap } from '../src/optics/index.ts';
 import type { ReactiveScope } from '../src/index.ts';
@@ -114,7 +114,7 @@ function compareRowsDesc(a: RowRecord, b: RowRecord): number {
   return diff !== 0 ? diff : a.id - b.id;
 }
 
-class XbusCollectionAdapter implements CollectionHandle {
+class XwireCollectionAdapter implements CollectionHandle {
   readonly _col: ReturnType<typeof createCollection<RowRecord, number>>;
 
   constructor(scope: ReactiveScope, initial: RowRecord[]) {
@@ -155,11 +155,11 @@ class XbusCollectionAdapter implements CollectionHandle {
   }
 }
 
-class XbusBenchScope implements PrecisionScope {
+class XwireBenchScope implements PrecisionScope {
   readonly _sc: ReactiveScope;
 
   constructor(options?: { mode?: 'client' | 'ssr' }) {
-    this._sc = createXbusScope(options);
+    this._sc = createXwireScope(options);
   }
 
   atom<T>(
@@ -185,42 +185,42 @@ class XbusBenchScope implements PrecisionScope {
   }
 
   createObjectStore<T extends Record<string, any>>(initial: T): ObjectStoreHandle<T> {
-    return createXbusObjectStore(this._sc, initial);
+    return createXwireObjectStore(this._sc, initial);
   }
 
   createAtomMap<K, V>(createInitial: (key: K) => V): AtomMap<K, V> {
-    return createXbusAtomMap(this._sc, createInitial);
+    return createXwireAtomMap(this._sc, createInitial);
   }
 
   focus<T extends object, V = unknown>(
     root: WritableSignal<T>,
     ...path: readonly (string | number)[]
   ): WritableSignal<V> {
-    return xbusFocus<T, V>(root, ...path);
+    return xwireFocus<T, V>(root, ...path);
   }
 
   createOptimisticLayer(): OptimisticLayerHandle {
-    return createXbusOptimisticLayer(this._sc);
+    return createXwireOptimisticLayer(this._sc);
   }
 
   createDraft() {
-    return createXbusDraft(this._sc);
+    return createXwireDraft(this._sc);
   }
 
   dehydrate(): Record<string, unknown> {
-    return xbusDehydrate(this._sc);
+    return xwireDehydrate(this._sc);
   }
 
   hydrate(data: Record<string, unknown>): void {
-    xbusHydrate(this._sc, data);
+    xwireHydrate(this._sc, data);
   }
 
   createCollection(initial: RowRecord[]): CollectionHandle {
-    return new XbusCollectionAdapter(this._sc, initial);
+    return new XwireCollectionAdapter(this._sc, initial);
   }
 }
 
-const XBUS_CAPABILITIES: CandidateCapabilities = {
+const XWIRE_CAPABILITIES: CandidateCapabilities = {
   ssrIsolated: true,
   exceptionSafeFlush: true,
   undefinedSetSafe: true,
@@ -236,9 +236,9 @@ const xwireCandidate: PrecisionCandidateModule = {
   name: '@xwire/core (Modular Scoped Core)',
   architecture: 'Scoped intrusive push-pull core + modular subpaths (object/optics/tx/ssr/collections)',
   coreEntryFile: '../src/index.ts',
-  capabilities: XBUS_CAPABILITIES,
+  capabilities: XWIRE_CAPABILITIES,
   createScope(options?: { mode?: 'client' | 'ssr' }): PrecisionScope {
-    return new XbusBenchScope(options);
+    return new XwireBenchScope(options);
   },
 };
 
@@ -265,7 +265,7 @@ const OPTIONAL_CANDIDATES: TargetEntry[] = [
 const ALL_TARGETS: TargetEntry[] = [...DEFAULT_TARGETS, ...OPTIONAL_CANDIDATES];
 
 async function loadTarget(id: string): Promise<PrecisionCandidateModule> {
-  if (id === 'xwire' || id === 'xbus') return xwireCandidate;
+  if (id === 'xwire') return xwireCandidate;
   const entry = ALL_TARGETS.find((c) => c.id === id);
   if (!entry || !entry.file || !entry.exportName) {
     throw new Error(`Unknown target id: ${id}`);
@@ -2055,7 +2055,7 @@ function benchB2cAtomMapRot(cand: PrecisionCandidateModule) {
   const FIELDS = 1_000;
   const keys = Array.from({ length: FIELDS }, (_, i) => `f${i}`);
 
-  // 1. Keyed AtomMap (first-class AtomMap on xbus, Map<string, Atom<number>> on TanStack/others)
+  // 1. Keyed AtomMap (first-class AtomMap on @xwire/core, Map<string, Atom<number>> on TanStack/others)
   const MAP_OPS = 100_000;
   const mapScope = cand.createScope();
   let mapSubAcc = 0;
