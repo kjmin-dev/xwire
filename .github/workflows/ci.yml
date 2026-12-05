@@ -5,12 +5,71 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, edited, synchronize, reopened]
 
 permissions:
   contents: read
 
 jobs:
+  pr-language:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Enforce English commit messages and PR metadata
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync } from 'node:child_process';
+
+          const nonEnglish = /\p{Script=Hangul}|\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}/u;
+          const failures = [];
+
+          if (!process.env.PR_TITLE || !process.env.PR_TITLE.trim()) {
+            failures.push('PR title must not be empty.');
+          } else if (nonEnglish.test(process.env.PR_TITLE)) {
+            failures.push('PR title must be written in English.');
+          }
+
+          if (!process.env.PR_BODY || !process.env.PR_BODY.trim()) {
+            failures.push('PR body must not be empty.');
+          } else if (nonEnglish.test(process.env.PR_BODY)) {
+            failures.push('PR body must be written in English.');
+          }
+
+          const raw = execFileSync(
+            'git',
+            ['log', '--format=%H%x1f%B%x1e', `${process.env.BASE_SHA}..${process.env.HEAD_SHA}`],
+            { encoding: 'utf8' },
+          );
+
+          for (const entry of raw.split('\x1e')) {
+            const trimmed = entry.trim();
+            if (!trimmed) continue;
+            const [sha, ...rest] = trimmed.split('\x1f');
+            const message = rest.join('\x1f').trim();
+            if (nonEnglish.test(message)) {
+              const subject = message.split('\n')[0];
+              failures.push(`Commit ${sha.slice(0, 7)} must be written in English: ${subject}`);
+            }
+          }
+
+          if (failures.length > 0) {
+            for (const msg of failures) console.error(`ERROR: ${msg}`);
+            process.exit(1);
+          }
+          console.log('All PR metadata and commit messages passed English-only check.');
+          EOF
+
   verify:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

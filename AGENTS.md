@@ -1,0 +1,12 @@
+# Repository Agent Guidelines
+
+## Git Commit & Pull Request Language Policy
+
+- **Commit messages**: MUST always be written in **English** using Conventional Commits format (e.g. `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`).
+- **Pull request titles and bodies**: MUST always be written in **English**, regardless of the language used in chat prompts.
+- Do not include Korean (or other non-English prose) in commit messages, PR titles, or PR bodies.
+
+## Toolchain & Verification
+
+- Runtime versions are pinned in `mise.toml` (`node`, `bun`).
+- Run `npm run check` (`oxfmt --check`, `oxlint` with `tsrs`, `tsrs` typecheck), `npm run build`, `npm test`, and `npm run test:bun` before committing or opening/updating a PR.
