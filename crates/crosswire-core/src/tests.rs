@@ -628,3 +628,85 @@ fn disposing_a_watched_computed_unlinks_and_runs_reentrant_cleanup_once() {
     assert_eq!(s.get(a), 1);
     assert_eq!(sub_link_count(&s, a.id()), 0);
 }
+
+#[test]
+fn dropping_a_subscription_can_drop_another_in_the_same_scope() {
+    for queued in [false, true] {
+        let scope = Scope::new();
+        let atom = scope.atom(0);
+        let inner = scope.subscribe(atom, |_| {});
+        let outer = scope.subscribe(atom, move |_| {
+            let _keep_alive = &inner;
+        });
+        scope.batch(|| {
+            if queued {
+                scope.set(atom, 1);
+            }
+            drop(outer);
+        });
+        assert_eq!(scope.live_node_count(), 1);
+        assert_eq!(sub_link_count(&scope, atom.id()), 0);
+    }
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_subscription_drops_captures_outside_the_mutex() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+    let (done, completion) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for queued in [false, true] {
+            let scope = crate::SyncScope::new();
+            let atom = scope.atom(0);
+            let inner = scope.subscribe(atom, |_| {});
+            let outer = scope.subscribe(atom, move |_| {
+                let _keep_alive = &inner;
+            });
+            scope.batch(|| {
+                if queued {
+                    scope.set(atom, 1);
+                }
+                drop(outer);
+            });
+        }
+        done.send(()).unwrap();
+    });
+    completion
+        .recv_timeout(Duration::from_secs(5))
+        .expect("nested cleanup blocked");
+    worker.join().unwrap();
+}
+
+#[test]
+fn disposal_invalidates_watched_and_unwatched_derivations() {
+    for batched in [false, true] {
+        let s = Scope::new();
+        let a = s.atom(5);
+        let mid = s.computed(move |cx| cx.get(a));
+        let watched = s.computed(move |cx| cx.try_get(mid).unwrap_or(-1));
+        let unwatched = s.computed(move |cx| cx.try_get(mid).unwrap_or(-1));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        assert_eq!(s.get(unwatched), 5);
+        let _sub = s.subscribe(watched, move |v| sink.borrow_mut().push(*v));
+        if batched {
+            s.batch(|| {
+                assert!(s.dispose(mid));
+                assert_eq!(s.get(watched), -1);
+                assert!(seen.borrow().is_empty());
+            });
+        } else {
+            assert!(s.dispose(mid));
+        }
+        assert_eq!((s.get(watched), s.get(unwatched)), (-1, -1));
+        assert_eq!(&*seen.borrow(), &[-1]);
+    }
+
+    let s = Scope::new();
+    let atom = s.atom(1);
+    let c = s.computed(move |cx| cx.try_get(atom).ok());
+    let _sub = s.subscribe(c, |_| {});
+    assert!(s.dispose(atom));
+    assert_eq!(s.get(c), None);
+}
