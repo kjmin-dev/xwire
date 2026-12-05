@@ -459,7 +459,7 @@ function purgeDeps(sub: ComputedNode<any>, scope: ScopeRuntime): void {
 
   const isWatching = (sub.flags & F_WATCHING) !== 0;
   while (stale !== undefined) {
-    const next = stale.nextDep;
+    const next: Link | undefined = stale.nextDep;
     stale.prevDep = undefined;
     stale.nextDep = undefined;
     stale._evalId = -1;

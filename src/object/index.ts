@@ -8,13 +8,7 @@ import {
   propagate,
   resolveScope,
 } from '../core/internal.ts';
-import type {
-  Atom,
-  EqualityFn,
-  ReactiveScope,
-  Subscriber,
-  Unsubscribe,
-} from '../core/types.ts';
+import type { Atom, EqualityFn, ReactiveScope, Subscriber, Unsubscribe } from '../core/types.ts';
 
 export interface SubscribeFieldOptions<R> {
   equals?: EqualityFn<R>;
@@ -267,7 +261,7 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
   }
 
   set(next: T | ((prev: T) => T)): void {
-    const val = typeof next === 'function' ? (next as (prev: T) => T)(this._d) : next;
+    const val = typeof next === 'function' ? next(this._d) : next;
     applyFullSet(this, val);
   }
 

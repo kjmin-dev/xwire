@@ -280,7 +280,7 @@ function unwrapContainer(
         (copy as unknown[])[i] = next;
       } else if (!Object.is(item, next)) {
         copy = val.slice();
-        (copy as unknown[])[i] = next;
+        copy[i] = next;
       }
     }
   } else {
@@ -365,8 +365,8 @@ function diffTrie(node: PathTrieNode, prev: unknown, next: unknown, force: boole
   const pObj = prev !== null && (typeof prev === 'object' || typeof prev === 'function');
   const nObj = next !== null && (typeof next === 'object' || typeof next === 'function');
   for (const [k, child] of ch) {
-    const pHas = pObj && k in (prev as object);
-    const nHas = nObj && k in (next as object);
+    const pHas = pObj && k in prev;
+    const nHas = nObj && k in next;
     const pv = pHas ? (prev as any)[k] : undefined;
     const nv = nHas ? (next as any)[k] : undefined;
     diffTrie(child, pv, nv, pHas !== nHas);
@@ -427,7 +427,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T> {
   }
 
   set(next: T | ((prev: T) => T)): void {
-    const val = typeof next === 'function' ? (next as (prev: T) => T)(this._d) : next;
+    const val = typeof next === 'function' ? next(this._d) : next;
     applyDeepSet(this, val);
   }
 

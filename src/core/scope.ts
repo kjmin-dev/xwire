@@ -69,10 +69,15 @@ export interface DraftInterceptor {
 }
 
 export interface ScopeInstrumentation {
-  onWrite?(atom: AtomNode<any>, prevBase: unknown, nextBase: unknown, prevBaseVer: number): void;
-  onCompute?(comp: ComputedNode<any>, changed: boolean, durationMs: number): void;
-  onFlush?(effectCount: number): void;
-  onError?(err: unknown, source: 'compute' | 'effect' | 'flushHook'): void;
+  onWrite?: (
+    atom: AtomNode<any>,
+    prevBase: unknown,
+    nextBase: unknown,
+    prevBaseVer: number,
+  ) => void;
+  onCompute?: (comp: ComputedNode<any>, changed: boolean, durationMs: number) => void;
+  onFlush?: (effectCount: number) => void;
+  onError?: (err: unknown, source: 'compute' | 'effect' | 'flushHook') => void;
 }
 
 type HookEntry = [WatchedHook[], UnwatchedHook[], CleanupFn[]];
@@ -309,14 +314,14 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   node.flags &= ~(F_DIRTY | F_ERROR);
   if (node._r === node) node._r = undefined;
 
-  const tail = node._u;
-  let stale = tail !== undefined ? tail.n : node._deps;
+  const tail = node._u as Link | undefined;
+  let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
   if (stale !== undefined) {
     if (tail !== undefined) tail.n = undefined;
     else node._deps = undefined;
     const watched = (node.flags & F_UNWATCHED) === 0;
     do {
-      const nx = stale.n;
+      const nx: Link | undefined = stale.n;
       stale.p = stale.n = undefined;
       if (watched) unlinkSub(stale);
       stale = nx;
@@ -325,7 +330,8 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
 
   const eq = node._eq;
   const changed =
-    (pf & F_HAS_VALUE) === 0 || !(eq !== undefined ? eq(node._val, next) : Object.is(node._val, next));
+    (pf & F_HAS_VALUE) === 0 ||
+    !(eq !== undefined ? eq(node._val, next) : Object.is(node._val, next));
   if (changed) {
     node.flags |= F_HAS_VALUE;
     node._val = next;
@@ -529,43 +535,43 @@ export function flushScope(scope: ScopeImpl): void {
   }
 }
 
-export function emitAtom<T>(atom: AtomNode<T>, val: T): void {
-  atom._val = val;
-  atom._version++;
-  const subs = atom._subs;
+export function emitAtom<T>(node: AtomNode<T>, val: T): void {
+  node._val = val;
+  node._version++;
+  const subs = node._subs;
   if (subs !== undefined) {
-    const sc = atom._scope;
-    propagate(atom, subs, sc);
+    const sc = node._scope;
+    propagate(node, subs, sc);
     if (sc._batchDepth === 0 && sc._qh !== undefined) flushScope(sc);
   }
 }
 
-function setAtomSlow<T>(atom: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
-  const sc = atom._scope;
+function setAtomSlow<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
+  const sc = node._scope;
   if (sc._draft !== undefined) {
-    sc._draft.writeAtom(atom, raw ? () => next as T : next);
+    sc._draft.writeAtom(node, raw ? () => next as T : next);
     return;
   }
-  atom._ext!.write(atom, raw ? () => next as T : next);
+  node._ext!.write(node, raw ? () => next as T : next);
 }
 
-function setAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
-  const sc = atom._scope;
-  if (sc._draft !== undefined || atom._ext !== undefined) {
-    setAtomSlow(atom, next, raw);
+function setAtom<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
+  const sc = node._scope;
+  if (sc._draft !== undefined || node._ext !== undefined) {
+    setAtomSlow(node, next, raw);
     return;
   }
-  const prev = atom._val;
+  const prev = node._val;
   const val = !raw && typeof next === 'function' ? (next as (p: T) => T)(prev) : (next as T);
-  const eq = atom._eq;
+  const eq = node._eq;
   if (eq !== undefined ? eq(prev, val) : Object.is(prev, val)) return;
-  const prevVer = atom._version;
-  atom._val = val;
-  atom._version = prevVer + 1;
-  const subs = atom._subs;
-  if (subs !== undefined) propagate(atom, subs, sc);
+  const prevVer = node._version;
+  node._val = val;
+  node._version = prevVer + 1;
+  const subs = node._subs;
+  if (subs !== undefined) propagate(node, subs, sc);
   const inst = sc._inst;
-  if (inst !== undefined && inst.onWrite !== undefined) inst.onWrite(atom, prev, val, prevVer);
+  if (inst !== undefined && inst.onWrite !== undefined) inst.onWrite(node, prev, val, prevVer);
   if (sc._batchDepth === 0 && sc._qh !== undefined) flushScope(sc);
 }
 
@@ -794,10 +800,7 @@ const _defaultScope = /* @__PURE__ */ new ScopeImpl();
 export const defaultScope: ReactiveScope = _defaultScope;
 
 /* @__NO_SIDE_EFFECTS__ */
-export function atom<T>(
-  initial: T,
-  options?: AtomOptions<T> & { scope?: ReactiveScope },
-): Atom<T> {
+export function atom<T>(initial: T, options?: AtomOptions<T> & { scope?: ReactiveScope }): Atom<T> {
   return ((options?.scope as ScopeImpl | undefined) ?? _defaultScope).atom(initial, options);
 }
 

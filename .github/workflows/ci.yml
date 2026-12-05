@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - name: Verify pinned runtimes
+        run: |
+          node -v
+          npm -v
+          bun -v
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Format, lint, and typecheck (Oxfmt + Oxlint + tsrs)
+        run: npm run check
+
+      - name: Build ESM and declarations (tsrs)
+        run: npm run build
+
+      - name: Run 16-gate test suite (Node / V8)
+        run: npm test
+
+      - name: Run 16-gate test suite (Bun / JSC)
+        run: npm run test:bun

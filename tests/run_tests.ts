@@ -85,7 +85,7 @@ function test01BasicCore(): void {
   const a = scope.atom(1);
   const b = scope.atom(10);
   const prevSeen: (number | undefined)[] = [];
-  const sum = scope.computed((prev) => {
+  const sum = scope.computed<number>((prev) => {
     prevSeen.push(prev);
     return a.get() + b.get();
   });
@@ -448,10 +448,10 @@ function test05EdgeValuesAndCustomEquals(): void {
   const u3 = scope.subscribe(zeroAtom, (v) => zeroSeen.push(v));
   zeroAtom.set(-0);
   zeroAtom.set(-0);
-  zeroAtom.set(+0);
+  zeroAtom.set(0);
   assert.strictEqual(zeroSeen.length, 2);
   assert.ok(Object.is(zeroSeen[0], -0));
-  assert.ok(Object.is(zeroSeen[1], +0));
+  assert.ok(Object.is(zeroSeen[1], 0));
   u3();
 
   // Custom equals on atom and computed
@@ -487,9 +487,7 @@ function test06CycleDetectionAndRecovery(): void {
   const cyclic = scope.atom(true);
   const baseVal = scope.atom(10);
   let b!: Computed<number>;
-  const a: Computed<number> = scope.computed(() =>
-    cyclic.get() ? b.get() + 1 : baseVal.get(),
-  );
+  const a: Computed<number> = scope.computed(() => (cyclic.get() ? b.get() + 1 : baseVal.get()));
   b = scope.computed(() => a.get() + 1);
 
   assert.throws(() => a.get(), /Cycle/);
@@ -569,33 +567,33 @@ function test07ExceptionSafeFlushRecovery(): void {
 // ---------------------------------------------------------------------------
 // Suite 8: SSR multi-scope concurrency + out-of-order hydrate/dehydrate + pending key deletion
 // ---------------------------------------------------------------------------
+async function runSsrRequest(reqId: number): Promise<Record<string, unknown>> {
+  const ssrScope = createScope({ mode: 'ssr' });
+  assert.strictEqual(ssrScope.mode, 'ssr');
+  const user = hydratable('user', `init-${reqId}`, { scope: ssrScope });
+  const count = hydratable('count', reqId * 10, { scope: ssrScope });
+  const summary = ssrScope.computed(() => `${user.get()}:${count.get()}`);
+
+  let effectFired = 0;
+  const unsub = ssrScope.subscribe(summary, () => {
+    effectFired++;
+  });
+
+  await new Promise((r) => setTimeout(r, (3 - reqId) * 2));
+  user.set(`req-${reqId}`);
+  await new Promise((r) => setTimeout(r, reqId * 2));
+  count.set((c) => c + 1);
+
+  assert.strictEqual(summary.get(), `req-${reqId}:${reqId * 10 + 1}`);
+  assert.strictEqual(effectFired, 0); // SSR subscriptions are strict no-ops
+  assert.strictEqual(subLinkCount(user), 0);
+  unsub();
+  return dehydrate(ssrScope);
+}
+
 async function test08SsrIsolationAndHydration(): Promise<void> {
   // Concurrent SSR requests across interleaved async ticks
-  const runRequest = async (reqId: number): Promise<Record<string, unknown>> => {
-    const ssrScope = createScope({ mode: 'ssr' });
-    assert.strictEqual(ssrScope.mode, 'ssr');
-    const user = hydratable('user', `init-${reqId}`, { scope: ssrScope });
-    const count = hydratable('count', reqId * 10, { scope: ssrScope });
-    const summary = ssrScope.computed(() => `${user.get()}:${count.get()}`);
-
-    let effectFired = 0;
-    const unsub = ssrScope.subscribe(summary, () => {
-      effectFired++;
-    });
-
-    await new Promise((r) => setTimeout(r, (3 - reqId) * 2));
-    user.set(`req-${reqId}`);
-    await new Promise((r) => setTimeout(r, reqId * 2));
-    count.set((c) => c + 1);
-
-    assert.strictEqual(summary.get(), `req-${reqId}:${reqId * 10 + 1}`);
-    assert.strictEqual(effectFired, 0); // SSR subscriptions are strict no-ops
-    assert.strictEqual(subLinkCount(user), 0);
-    unsub();
-    return dehydrate(ssrScope);
-  };
-
-  const [d1, d2, d3] = await Promise.all([runRequest(1), runRequest(2), runRequest(3)]);
+  const [d1, d2, d3] = await Promise.all([runSsrRequest(1), runSsrRequest(2), runSsrRequest(3)]);
   assert.deepStrictEqual(d1, { user: 'req-1', count: 11 });
   assert.deepStrictEqual(d2, { user: 'req-2', count: 21 });
   assert.deepStrictEqual(d3, { user: 'req-3', count: 31 });
@@ -859,7 +857,10 @@ function test12Gate13ObjectStoreImmutabilityAndFieldOptimistic(): void {
 
   const uRoot = store.subscribe((snap) => rootSeen.push(snap.f42));
   const uField = f42.subscribe((v) => fieldSeen.push(v));
-  const uSel = store.subscribeField((s) => s.f42, (v) => selSeen.push(v));
+  const uSel = store.subscribeField(
+    (s) => s.f42,
+    (v) => selSeen.push(v),
+  );
 
   const l1 = createOptimisticLayer(scope);
   l1.update(f42, (v) => v + 50);
@@ -1031,7 +1032,8 @@ function test14Gate15SparseObjectStoreLazyKeys(): void {
     _ki: Map<string | symbol, number>;
   };
 
-  assert.strictEqual(internal._ks.length, 0);
+  const atomCount = (): number => internal._ks.length;
+  assert.strictEqual(atomCount(), 0);
 
   const seen: Record<string, number[]> = { f0: [], f1: [], f2: [], f3: [], f4: [] };
   const unsubs = (['f0', 'f1', 'f2', 'f3', 'f4'] as const).map((k) =>
@@ -1041,8 +1043,8 @@ function test14Gate15SparseObjectStoreLazyKeys(): void {
     ),
   );
 
-  assert.ok(internal._ks.length <= 5, `expected <= 5 atoms, got ${internal._ks.length}`);
-  assert.strictEqual(internal._ks.length, 5);
+  assert.ok(atomCount() <= 5, `expected <= 5 atoms, got ${atomCount()}`);
+  assert.strictEqual(atomCount(), 5);
   assert.strictEqual(internal._as.length, 5);
   assert.strictEqual(internal._ki.size, 5);
 
@@ -1051,8 +1053,8 @@ function test14Gate15SparseObjectStoreLazyKeys(): void {
   unsubs[1]!();
   unsubs[2]!();
 
-  assert.ok(internal._ks.length <= 2, `expected <= 2 atoms after prune, got ${internal._ks.length}`);
-  assert.strictEqual(internal._ks.length, 2);
+  assert.ok(atomCount() <= 2, `expected <= 2 atoms after prune, got ${atomCount()}`);
+  assert.strictEqual(atomCount(), 2);
   assert.strictEqual(internal._as.length, 2);
   assert.strictEqual(internal._ki.size, 2);
 
@@ -1062,14 +1064,14 @@ function test14Gate15SparseObjectStoreLazyKeys(): void {
   }
   store.setKey('f3', 303);
   store.set({ ...store.get(), f4: 404 });
-  assert.strictEqual(internal._ks.length, 2);
+  assert.strictEqual(atomCount(), 2);
   assert.deepStrictEqual(seen.f0, []);
   assert.deepStrictEqual(seen.f3, [303]);
   assert.deepStrictEqual(seen.f4, [404]);
 
   unsubs[3]!();
   unsubs[4]!();
-  assert.strictEqual(internal._ks.length, 0);
+  assert.strictEqual(atomCount(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,7 +1135,8 @@ async function test15Gate16aDeepStoreAndSelectorStabilizer(): Promise<void> {
   const d0 = new Date('2026-12-05T00:00:00.000Z');
   const m0 = new Map<string, number>([['k', 7]]);
   const set0 = new Set<string>(['alpha']);
-  const frozen0 = Object.freeze({ a: 1, inner: Object.freeze({ b: 2 }) });
+  type FrozenObj = Readonly<{ a: number; inner: Readonly<{ b: number }> }>;
+  const frozen0: FrozenObj = Object.freeze({ a: 1, inner: Object.freeze({ b: 2 }) });
 
   const builtins = createDeepStore(scope, { d: d0, m: m0, st: set0, frozen: frozen0 });
   const tsSel = builtins.select((s) => s.d.getTime());
@@ -1156,7 +1159,10 @@ async function test15Gate16aDeepStoreAndSelectorStabilizer(): Promise<void> {
   assert.strictEqual(utilTypes.isProxy(fOut.innerRef), false);
 
   const frozenSeen: number[] = [];
-  const uFrozen = builtins.subscribeField((s) => s.frozen.inner.b, (v) => frozenSeen.push(v));
+  const uFrozen = builtins.subscribeField(
+    (s) => s.frozen.inner.b,
+    (v) => frozenSeen.push(v),
+  );
   builtins.setKey('frozen', Object.freeze({ a: 1, inner: Object.freeze({ b: 3 }) }));
   assert.deepStrictEqual(frozenSeen, [3]);
   uFrozen();
@@ -1562,7 +1568,11 @@ interface Suite {
 }
 
 const SUITES: readonly Suite[] = [
-  { id: 1, name: 'Basic atom/computed/subscribe/batch + return + setValue(fn)', fn: test01BasicCore },
+  {
+    id: 1,
+    name: 'Basic atom/computed/subscribe/batch + return + setValue(fn)',
+    fn: test01BasicCore,
+  },
   { id: 2, name: 'Deep diamond glitch-freedom', fn: test02DeepDiamondGlitchFree },
   {
     id: 3,
@@ -1571,7 +1581,11 @@ const SUITES: readonly Suite[] = [
   },
   { id: 4, name: 'Dynamic branch switching (cond ? a : b)', fn: test04DynamicBranchSwitching },
   { id: 5, name: 'set(undefined), NaN, -0/+0, custom equals', fn: test05EdgeValuesAndCustomEquals },
-  { id: 6, name: 'Cycle detection (A -> B -> A throws & recovers)', fn: test06CycleDetectionAndRecovery },
+  {
+    id: 6,
+    name: 'Cycle detection (A -> B -> A throws & recovers)',
+    fn: test06CycleDetectionAndRecovery,
+  },
   { id: 7, name: 'Exception-safe flush recovery', fn: test07ExceptionSafeFlushRecovery },
   {
     id: 8,
@@ -1622,7 +1636,7 @@ const SUITES: readonly Suite[] = [
 
 async function main(): Promise<void> {
   const runtime = IS_BUN
-    ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version} (JSC)`
+    ? `Bun ${(globalThis as unknown as { Bun: { version: string } }).Bun.version} (JSC)`
     : `Node ${process.version} (V8 ${process.versions.v8})`;
   console.log(`\nRunning @xwire/core 16-gate test suite on ${runtime}...\n`);
 

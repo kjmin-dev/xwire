@@ -179,9 +179,24 @@ Measured on Apple M1 (`darwin/arm64`) against real `@tanstack/store@0.11.3` (`ta
 
 ---
 
-## Scripts
+## Development & Scripts
+
+Runtime versions (`node 26.14.0`, `bun 1.3.11`) are pinned in [`mise.toml`](mise.toml), and the TypeScript toolchain is powered by [Oxc](https://oxc.rs) (`tsrs`, `oxlint` with `tsrs` type-aware linting, and `oxfmt`).
 
 ```bash
+# Install pinned Node & Bun runtimes and dev dependencies
+mise install
+npm install
+
+# Run format check (Oxfmt), type-aware lint (Oxlint + tsrs), and strict typecheck (tsrs)
+npm run check
+npm run fmt
+npm run lint
+npm run typecheck
+
+# Build publishable ESM + isolated .d.ts declarations into dist/
+npm run build
+
 # Run 16-gate test & WeakRef GC suite on Node.js v26 (V8) and Bun 1.3 (JSC)
 npm test
 npm run test:bun
