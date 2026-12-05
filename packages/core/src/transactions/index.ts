@@ -4,9 +4,12 @@ import {
   ComputedNode,
   ScopeImpl,
   SharedAtomExt,
+  applyAtomEffectiveValue,
+  emitCapturedStoreWrite,
   emitCapturedWrite,
   endBatch,
   ensureAtomExt,
+  foldAtomIntents,
   getCommittedValue,
   getCommittedVersion,
   isDraftStoreTarget,
@@ -17,12 +20,14 @@ import {
   resolveScope,
   restoreAtomBase,
   runUntracked,
+  shouldForwardCapturedStoreWrite,
   shouldForwardCapturedWrite,
   writeAtomBase,
   type DraftInterceptor,
   type DraftStoreTarget,
   type LayerIntentRecord,
   type LiftedWritableSignal,
+  type StoreWriteCaptureFn,
   type WriteCaptureFn,
   type WriteCaptureHandle,
 } from '../core/internal.ts';
@@ -84,6 +89,7 @@ let _layerSeq = 0;
 
 type UndoEntry = [prevBase: unknown, prevBaseVer: number, prevEff: unknown, prevEffVer: number];
 type WriteRecord = [atom: AtomNode<any>, prevBase: unknown, nextBase: unknown, prevBaseVer: number];
+type StoreWriteRecord = [store: DraftStoreTarget<any>, prevBase: unknown, nextBase: unknown];
 
 function resolveTarget<T>(
   sig: WritableSignal<T>,
@@ -158,20 +164,19 @@ function abortReason(sig: AbortSignal): unknown {
     : new Error('Aborted');
 }
 
-function recordExtraUndo(
-  map: Map<AtomNode<any>, UndoEntry>,
-  atom: AtomNode<any>,
-  prevBase: unknown,
-  prevBaseVer: number,
+function snapshotAtom(atom: AtomNode<any>): UndoEntry {
+  return [getCommittedValue(atom), getCommittedVersion(atom), atom._val, atom._version];
+}
+
+function rollbackStoresAndAtoms(
+  storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined,
+  atomUndo: Map<AtomNode<any>, UndoEntry> | undefined,
 ): void {
-  if (!map.has(atom)) {
-    const hasExt = atom._ext !== undefined;
-    map.set(atom, [
-      prevBase,
-      prevBaseVer,
-      hasExt ? atom._val : prevBase,
-      hasExt ? atom._version : prevBaseVer,
-    ]);
+  if (storeUndo !== undefined) {
+    for (const [store, prevSnap] of storeUndo) store._draftCommit(prevSnap);
+  }
+  if (atomUndo !== undefined) {
+    for (const [atom, entry] of atomUndo) rollbackAtom(atom, entry);
   }
 }
 
@@ -227,8 +232,9 @@ class OptimisticLayerImpl implements OptimisticLayer {
       if (idx === intents.length) intents.push(rec);
       else intents.splice(idx, 0, rec);
     }
+    let nextEff: unknown;
     try {
-      recomputeAtomEffectiveValue(atom, ext);
+      nextEff = foldAtomIntents(ext);
     } catch (err) {
       const rm = intents.indexOf(rec);
       if (rm >= 0) intents.splice(rm, 1);
@@ -241,6 +247,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
     } else if (t0 !== atom) {
       (this._ts ??= new Set([t0])).add(atom);
     }
+    applyAtomEffectiveValue(atom, nextEff);
   }
 
   revert(): void {
@@ -296,12 +303,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
       } else {
         undo = new Map();
         for (const atom of ts) {
-          undo.set(atom, [
-            getCommittedValue(atom),
-            getCommittedVersion(atom),
-            atom._val,
-            atom._version,
-          ]);
+          undo.set(atom, snapshotAtom(atom));
           const ext = atom._ext as SharedAtomExt<any> | undefined;
           if (ext !== undefined) stripLayerIntents(ext, this, true);
         }
@@ -309,27 +311,43 @@ class OptimisticLayerImpl implements OptimisticLayer {
 
       if (serverUpdate !== undefined) {
         let bufferedWrites: WriteRecord[] | undefined;
+        let bufferedStoreWrites: StoreWriteRecord[] | undefined;
+        let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
         let mux!: WriteCaptureHandle;
         const capture: WriteCaptureFn = (atom, prevBase, nextBase, prevBaseVer) => {
           if (ts !== undefined || atom !== t0) {
-            recordExtraUndo((undo ??= new Map()), atom, prevBase, prevBaseVer);
+            const map = (undo ??= new Map());
+            if (!map.has(atom)) {
+              const hasExt = atom._ext !== undefined;
+              map.set(atom, [
+                prevBase,
+                prevBaseVer,
+                hasExt ? atom._val : prevBase,
+                hasExt ? atom._version : prevBaseVer,
+              ]);
+            }
           }
           if (shouldForwardCapturedWrite(mux)) {
             (bufferedWrites ??= []).push([atom, prevBase, nextBase, prevBaseVer]);
           }
         };
-        mux = pushWriteCapture(sc, capture);
+        const storeCapture: StoreWriteCaptureFn = (store, prevBase, nextBase) => {
+          const su = (storeUndo ??= new Map());
+          if (!su.has(store)) su.set(store, prevBase);
+          if (shouldForwardCapturedStoreWrite(mux)) {
+            (bufferedStoreWrites ??= []).push([store, prevBase, nextBase]);
+          }
+        };
+        mux = pushWriteCapture(sc, capture, storeCapture);
         let failed = false;
         try {
           serverUpdate();
         } catch (err) {
           failed = true;
           popWriteCapture(sc, mux, capture);
+          rollbackStoresAndAtoms(storeUndo, undo);
           if (ts === undefined && t0 !== undefined) {
             rollbackAtom(t0, [u0Base, u0BaseVer, u0Eff, u0EffVer]);
-          }
-          if (undo !== undefined) {
-            for (const [atom, entry] of undo) rollbackAtom(atom, entry);
           }
           ts?.clear();
           throw err;
@@ -340,6 +358,12 @@ class OptimisticLayerImpl implements OptimisticLayer {
           for (let i = 0; i < bufferedWrites.length; i++) {
             const r = bufferedWrites[i]!;
             emitCapturedWrite(mux, r[0], r[1], r[2], r[3]);
+          }
+        }
+        if (bufferedStoreWrites !== undefined) {
+          for (let i = 0; i < bufferedStoreWrites.length; i++) {
+            const r = bufferedStoreWrites[i]!;
+            emitCapturedStoreWrite(mux, r[0], r[1], r[2]);
           }
         }
       }
@@ -621,13 +645,22 @@ class DraftImpl implements Draft, DraftInterceptor {
     sc._draft = undefined;
     try {
       sc.batch(() => {
+        const atomUndo = new Map<AtomNode<any>, UndoEntry>();
+        for (const atom of writes.keys()) atomUndo.set(atom, snapshotAtom(atom));
+        let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
         if (storeWrites !== undefined) {
-          for (const [store, val] of storeWrites) {
-            store._draftCommit(val);
-          }
+          storeUndo = new Map();
+          for (const store of storeWrites.keys())
+            storeUndo.set(store, store._draftRead('committed'));
         }
-        for (const [atom, val] of writes) {
-          writeAtomBase(atom, val);
+        try {
+          if (storeWrites !== undefined) {
+            for (const [store, val] of storeWrites) store._draftCommit(val);
+          }
+          for (const [atom, val] of writes) writeAtomBase(atom, val);
+        } catch (err) {
+          rollbackStoresAndAtoms(storeUndo, atomUndo);
+          throw err;
         }
       });
     } finally {

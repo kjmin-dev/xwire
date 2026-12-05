@@ -838,10 +838,195 @@ function testThrowingErrorReporterIsolation(): void {
   }
 }
 
+function testP0CoreAndSubpathDefectRegressions(): void {
+  // 1. Unwatched single-root cache (_r) must clear across watched -> unwatched dynamic dep expansion
+  {
+    const sc = createScope();
+    const a = sc.atom(1);
+    const b = sc.atom(10);
+    const c = sc.computed(() => (a.get() === 1 ? 100 : b.get()));
+    assert.strictEqual(c.get(), 100); // caches _r = a
+    const stop = c.subscribe(() => {});
+    a.set(2); // watched recompute expands deps to [a, b]
+    stop(); // becomes unwatched
+    assert.strictEqual(c.get(), 10);
+    b.set(999);
+    assert.strictEqual(c.get(), 999);
+  }
+
+  // 2. propagate() error recovery over a deep diamond DAG stays O(V+E) linear (no 2^D blowup)
+  {
+    const sc = createScope();
+    const a = sc.atom(1);
+    let fail = false;
+    const errNode = sc.computed(() => {
+      const v = a.get();
+      if (fail) throw new Error('diamond-boom');
+      return v;
+    });
+    let prev: ReturnType<typeof sc.computed<number>> = errNode;
+    for (let i = 0; i < 30; i++) {
+      const p = prev;
+      const l = sc.computed(() => p.get() + 1);
+      const r = sc.computed(() => p.get() + 2);
+      prev = sc.computed(() => l.get() + r.get());
+    }
+    const seen: number[] = [];
+    const stop = prev.subscribe((v) => seen.push(v));
+    fail = true;
+    assert.throws(() => a.set(2), /diamond-boom/);
+    fail = false;
+    const t0 = performance.now();
+    a.set(3);
+    const dt = performance.now() - t0;
+    stop();
+    assert.strictEqual(seen.length, 1);
+    assert.ok(dt < 100, `Expected linear diamond recovery, took ${dt.toFixed(1)}ms`);
+  }
+
+  // 3. OptimisticLayer.update() remains revertible when a subscriber throws during flush
+  {
+    const sc = createScope();
+    const a = sc.atom(0);
+    let throwSub = true;
+    const stop = a.subscribe((v) => {
+      if (throwSub && v === 1) throw new Error('opt-sub-boom');
+    });
+    const l = createOptimisticLayer(sc);
+    assert.throws(() => l.update(a, (x) => x + 1), /opt-sub-boom/);
+    assert.strictEqual(a.get(), 1);
+    throwSub = false;
+    l.revert();
+    assert.strictEqual(a.get(), 0);
+    stop();
+  }
+
+  // 4. ObjectStore.set(fn) receives committed snapshot and never bakes optimistic field overlays
+  {
+    const sc = createScope();
+    const store = createObjectStore(sc, { name: 'Ada', count: 10 });
+    const countField = store.field('count');
+    const l = createOptimisticLayer(sc);
+    l.update(countField, (n) => n + 5); // base=10, effective=15
+    store.set((prev) => {
+      assert.strictEqual(prev.count, 10);
+      return { ...prev, name: 'Grace' };
+    });
+    assert.strictEqual(store.get().name, 'Grace');
+    assert.strictEqual(store.get().count, 15);
+    l.revert();
+    assert.strictEqual(store.get().count, 10);
+  }
+
+  // 5. linkSub attaches subscriber before firing onWatched hooks; self-removing onWatched does not skip siblings
+  {
+    const sc = createScope();
+    const a = sc.atom(1);
+    const c = sc.computed(() => a.get() * 10);
+    const events: string[] = [];
+    let rmSelf: (() => void) | undefined;
+    rmSelf = onWatched(c, () => {
+      events.push('w1');
+      rmSelf?.();
+      const tmp = c.subscribe(() => {});
+      tmp();
+    });
+    const rmW2 = onWatched(c, () => {
+      events.push('w2');
+    });
+    const rmU = onUnwatched(c, () => {
+      events.push('unwatched');
+    });
+    const seen: number[] = [];
+    const stop = c.subscribe((v) => seen.push(v));
+    assert.deepStrictEqual(events, ['w1', 'w2']);
+    a.set(2);
+    assert.deepStrictEqual(seen, [20]);
+    stop();
+    assert.deepStrictEqual(events, ['w1', 'w2', 'unwatched']);
+    rmW2();
+    rmU();
+  }
+
+  // 6. syncFieldChange updates atom._version before flushing store subscribers under OptimisticLayer
+  {
+    const sc = createScope();
+    const store = createObjectStore(sc, { a: 1 });
+    const fieldA = store.field('a');
+    const unwatchedComp = sc.computed(() => fieldA.get() * 10);
+    assert.strictEqual(unwatchedComp.get(), 10);
+    let observed = -1;
+    const stop = store.subscribe(() => {
+      observed = unwatchedComp.get();
+    });
+    const layer = createOptimisticLayer(sc);
+    layer.update(fieldA, (x) => x + 1);
+    assert.strictEqual(observed, 20);
+    stop();
+    layer.revert();
+  }
+
+  // 7. OptimisticLayer.settle() rolls back ObjectStore writes & Draft.commit() rolls back atomically on throw
+  {
+    const sc = createScope();
+    const store = createObjectStore(sc, { a: 1, b: 2 });
+    const aField = store.field('a');
+    const layer = createOptimisticLayer(sc);
+    layer.update(aField, (n) => n + 10);
+    assert.throws(() => {
+      layer.settle(() => {
+        store.setKey('b', 99);
+        throw new Error('store-settle-boom');
+      });
+    }, /store-settle-boom/);
+    assert.strictEqual(store.get().a, 1);
+    assert.strictEqual(store.get().b, 2);
+
+    const x = sc.atom(1);
+    let failEq = false;
+    const y = sc.atom(10, {
+      equals(prev, next) {
+        if (failEq) throw new Error('draft-eq-boom');
+        return Object.is(prev, next);
+      },
+    });
+    const draft = createDraft(sc);
+    draft.set(x, 2);
+    draft.set(y, 20);
+    failEq = true;
+    assert.throws(() => draft.commit(), /draft-eq-boom/);
+    failEq = false;
+    assert.strictEqual(x.get(), 1);
+    assert.strictEqual(y.get(), 10);
+  }
+
+  // 8. Collection TopKSignal cache evicts unwatched views beyond bound & clears F_MUTABLE
+  {
+    const sc = createScope();
+    const col = createCollection<{ id: number; score: number }, number>({
+      scope: sc,
+      getId: (r) => r.id,
+      compare: (a, b) => b.score - a.score,
+      initial: [{ id: 1, score: 10 }],
+    });
+    const top1 = col.topK(1);
+    assert.strictEqual(((top1 as unknown as { flags: number }).flags & 1) === 0, true);
+    const stopTop1 = top1.subscribe(() => {});
+    const unwatched2 = col.topK(2);
+    for (let k = 3; k <= 90; k++) {
+      col.topK(k);
+    }
+    assert.strictEqual(col.topK(1), top1);
+    assert.notStrictEqual(col.topK(2), unwatched2);
+    stopTop1();
+  }
+}
+
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
   testObjectAndCompatEdgeCases();
   testScopedStoreInteropDraftAndHydratable();
   testThrowingErrorReporterIsolation();
+  testP0CoreAndSubpathDefectRegressions();
 }

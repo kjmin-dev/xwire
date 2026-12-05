@@ -187,7 +187,10 @@ interface InstHub {
 }
 
 const _hubs = /* @__PURE__ */ new WeakMap<ScopeImpl, InstHub>();
-const _keyCache = /* @__PURE__ */ new WeakMap<object, string>();
+const _revKeyed = /* @__PURE__ */ new WeakMap<
+  Map<string, WritableSignal<any>>,
+  { rev: WeakMap<object, string>; size: number }
+>();
 
 function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
   if (target instanceof AtomNode && target._ext?.key !== undefined) {
@@ -195,14 +198,15 @@ function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
   }
   const keyed = sc._keyed;
   if (keyed === undefined) return undefined;
-  const cached = _keyCache.get(target);
-  if (cached !== undefined && keyed.get(cached) === target) return cached;
-  for (const [k, s] of keyed) {
-    if (s === target) {
-      _keyCache.set(target, k);
-      return k;
-    }
+  let cache = _revKeyed.get(keyed);
+  if (cache === undefined || cache.size !== keyed.size) {
+    const rev = new WeakMap<object, string>();
+    for (const [k, s] of keyed) rev.set(s, k);
+    cache = { rev, size: keyed.size };
+    _revKeyed.set(keyed, cache);
   }
+  const hit = cache.rev.get(target);
+  if (hit !== undefined && keyed.get(hit) === target) return hit;
   return undefined;
 }
 
@@ -285,6 +289,17 @@ export function attachInspector(
         prevValue: prevBase,
         nextValue: nextBase,
         version: prevBaseVer + 1,
+      });
+    };
+    hooks.onStoreWrite = (store, prevBase, nextBase) => {
+      fn({
+        type: 'write',
+        scope: sc,
+        target: store as unknown as ReadableSignal<unknown>,
+        key: findSignalKey(sc, store),
+        prevValue: prevBase,
+        nextValue: nextBase,
+        version: store._draftVersion('committed'),
       });
     };
   }
@@ -384,7 +399,16 @@ export function createSyncBridge(
       patches.push({ key, value, origin: 'local', txId });
     }
     pending.clear();
-    void adapter.push(patches);
+    const res = adapter.push(patches);
+    if (res !== undefined && typeof (res as PromiseLike<void>).then === 'function') {
+      void Promise.resolve(res).catch((err: unknown) => {
+        try {
+          sc._inst?.onError?.(err, 'flushHook');
+        } catch {
+          // Keep async rejection isolated if an error reporter throws.
+        }
+      });
+    }
   };
 
   const enqueueKey = (key: string, value: unknown): void => {

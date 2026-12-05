@@ -5,7 +5,6 @@ import {
   defineProp,
   emitAtom,
   ensureAtomExt,
-  flushScope,
   propagate,
   resolveScope,
   type DraftStoreTarget,
@@ -121,7 +120,6 @@ function bumpRoot<T extends Record<string, any>>(s: ObjectStoreImpl<T>): void {
 function syncFieldChange<T extends Record<string, any>>(
   s: ObjectStoreImpl<T>,
   key: string | symbol,
-  atom: AtomNode<any>,
   nextEff: unknown,
 ): void {
   if (s._sy) return;
@@ -131,12 +129,7 @@ function syncFieldChange<T extends Record<string, any>>(
   rv._val++;
   rv._version++;
   if (rv._subs !== undefined) {
-    const sc = s._sc;
-    propagate(rv, rv._subs, sc);
-    if (atom._subs === undefined && sc._batchDepth === 0 && sc._qh !== undefined) {
-      atom._val = nextEff;
-      flushScope(sc);
-    }
+    propagate(rv, rv._subs, s._sc);
   }
 }
 
@@ -181,7 +174,7 @@ function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl
   let copy: Record<PropertyKey, unknown> | undefined;
   for (let i = 0; i < as.length; i++) {
     const ext = as[i]!._ext;
-    if (ext !== undefined && ext.intents !== undefined && ext.intents.length > 0) {
+    if (ext !== undefined && !Object.is((s._d as any)[s._ks[i]!], ext.baseVal)) {
       copy ??= { ...s._d };
       defineProp(copy, s._ks[i]!, ext.baseVal);
     }
@@ -318,7 +311,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
       d.writeStore(this, next);
       return;
     }
-    const val = typeof next === 'function' ? next(this._d) : next;
+    const val = typeof next === 'function' ? next(readCommittedSnapshot(this)) : next;
     applyFullSet(this, val);
   }
 
@@ -424,8 +417,8 @@ class ObjectStoreImpl<T extends Record<string, any>>
     const atom = ensureKeyAtom(this, k, true) as AtomNode<T[K]>;
     const ext = ensureAtomExt(atom);
     if (ext.onValueChange === undefined) {
-      ext.onValueChange = (a, nextEff) => {
-        syncFieldChange(this, k, a, nextEff);
+      ext.onValueChange = (_a, nextEff) => {
+        syncFieldChange(this, k, nextEff);
       };
     }
     if (ext.onBaseChange === undefined) {

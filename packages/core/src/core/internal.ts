@@ -174,13 +174,19 @@ export function applyAtomEffectiveValue<T>(atom: AtomNode<T>, nextEff: T): void 
   const eq = atom._eq;
   if (eq === undefined ? Object.is(prevEff, nextEff) : eq(prevEff, nextEff)) return;
   const ext = atom._ext;
-  if (ext !== undefined && ext.onValueChange !== undefined) {
-    ext.onValueChange(atom, nextEff);
+  if (ext === undefined || ext.onValueChange === undefined) {
+    emitAtom(atom, nextEff);
+    return;
   }
-  emitAtom(atom, nextEff);
+  atom._val = nextEff;
+  atom._version++;
+  const sc = atom._scope;
+  ext.onValueChange(atom, nextEff);
+  if (atom._subs !== undefined) propagate(atom, atom._subs, sc);
+  if (sc._batchDepth === 0 && sc._qh !== undefined) flushScope(sc);
 }
 
-export function recomputeAtomEffectiveValue<T>(atom: AtomNode<T>, ext: SharedAtomExt<T>): void {
+export function foldAtomIntents<T>(ext: SharedAtomExt<T>): T {
   let val = ext.baseVal;
   const intents = ext.intents;
   if (intents !== undefined) {
@@ -188,7 +194,11 @@ export function recomputeAtomEffectiveValue<T>(atom: AtomNode<T>, ext: SharedAto
       val = intents[i]!.updater(val);
     }
   }
-  applyAtomEffectiveValue(atom, val);
+  return val;
+}
+
+export function recomputeAtomEffectiveValue<T>(atom: AtomNode<T>, ext: SharedAtomExt<T>): void {
+  applyAtomEffectiveValue(atom, foldAtomIntents(ext));
 }
 
 export function writeAtomBase<T>(atom: AtomNode<T>, nextBase: T): void {
@@ -296,9 +306,20 @@ export type WriteCaptureFn = (
   prevBaseVer: number,
 ) => void;
 
+export type StoreWriteCaptureFn = (
+  store: DraftStoreTarget<any>,
+  prevBase: unknown,
+  nextBase: unknown,
+) => void;
+
+export interface WriteCaptureEntry {
+  w: WriteCaptureFn;
+  s: StoreWriteCaptureFn | undefined;
+}
+
 export interface WriteCaptureHandle {
   base: ScopeInstrumentation | undefined;
-  captures: WriteCaptureFn[];
+  captures: WriteCaptureEntry[];
   proxy: ScopeInstrumentation;
   synced: boolean;
 }
@@ -308,7 +329,6 @@ const _instMux = /* @__PURE__ */ new WeakMap<ScopeImpl, WriteCaptureHandle>();
 function syncProxy(mux: WriteCaptureHandle): void {
   const b = mux.base;
   const p = mux.proxy;
-  p.onStoreWrite = b?.onStoreWrite;
   p.onCompute = b?.onCompute;
   p.onFlush = b?.onFlush;
   p.onError = b?.onError;
@@ -333,10 +353,15 @@ export function setBaseInstrumentation(
   }
 }
 
-export function pushWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): WriteCaptureHandle {
+export function pushWriteCapture(
+  sc: ScopeImpl,
+  capture: WriteCaptureFn,
+  storeCapture?: StoreWriteCaptureFn,
+): WriteCaptureHandle {
+  const entry: WriteCaptureEntry = { w: capture, s: storeCapture };
   let mux = _instMux.get(sc);
   if (mux === undefined) {
-    const captures: WriteCaptureFn[] = [capture];
+    const captures: WriteCaptureEntry[] = [entry];
     const m: WriteCaptureHandle = {
       base: sc._inst,
       captures,
@@ -344,13 +369,14 @@ export function pushWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): WriteC
       proxy: {
         onWrite(atom, prevBase, nextBase, prevBaseVer) {
           const cap = captures[captures.length - 1];
-          if (cap !== undefined) {
-            cap(atom, prevBase, nextBase, prevBaseVer);
-          } else {
-            m.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
-          }
+          if (cap !== undefined) cap.w(atom, prevBase, nextBase, prevBaseVer);
+          else m.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
         },
-        onStoreWrite: undefined,
+        onStoreWrite(store, prevBase, nextBase) {
+          const cap = captures[captures.length - 1];
+          if (cap?.s !== undefined) cap.s(store, prevBase, nextBase);
+          else m.base?.onStoreWrite?.(store, prevBase, nextBase);
+        },
         onCompute: undefined,
         onFlush: undefined,
         onError: undefined,
@@ -359,10 +385,8 @@ export function pushWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): WriteC
     _instMux.set(sc, m);
     mux = m;
   } else {
-    if (mux.captures.length === 0 && sc._inst !== mux.proxy) {
-      mux.base = sc._inst;
-    }
-    mux.captures.push(capture);
+    if (mux.captures.length === 0 && sc._inst !== mux.proxy) mux.base = sc._inst;
+    mux.captures.push(entry);
   }
   if (mux.captures.length === 1) {
     if (mux.base !== undefined || mux.synced) syncProxy(mux);
@@ -377,20 +401,18 @@ export function popWriteCapture(
   capture: WriteCaptureFn,
 ): void {
   const caps = mux.captures;
-  const top = caps.length - 1;
-  if (top >= 0 && caps[top] === capture) {
-    caps.pop();
-  } else {
-    const idx = caps.lastIndexOf(capture);
-    if (idx >= 0) caps.splice(idx, 1);
-  }
-  if (caps.length === 0) {
-    sc._inst = mux.base;
-  }
+  let idx = caps.length - 1;
+  while (idx >= 0 && caps[idx]!.w !== capture) idx--;
+  if (idx >= 0) caps.splice(idx, 1);
+  if (caps.length === 0) sc._inst = mux.base;
 }
 
 export function shouldForwardCapturedWrite(mux: WriteCaptureHandle): boolean {
   return mux.captures.length > 1 || mux.base?.onWrite !== undefined;
+}
+
+export function shouldForwardCapturedStoreWrite(mux: WriteCaptureHandle): boolean {
+  return mux.captures.length > 1 || mux.base?.onStoreWrite !== undefined;
 }
 
 export function emitCapturedWrite(
@@ -400,10 +422,18 @@ export function emitCapturedWrite(
   nextBase: unknown,
   prevBaseVer: number,
 ): void {
-  const outerCap = mux.captures[mux.captures.length - 1];
-  if (outerCap !== undefined) {
-    outerCap(atom, prevBase, nextBase, prevBaseVer);
-    return;
-  }
-  mux.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
+  const cap = mux.captures[mux.captures.length - 1];
+  if (cap !== undefined) cap.w(atom, prevBase, nextBase, prevBaseVer);
+  else mux.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
+}
+
+export function emitCapturedStoreWrite(
+  mux: WriteCaptureHandle,
+  store: DraftStoreTarget<any>,
+  prevBase: unknown,
+  nextBase: unknown,
+): void {
+  const cap = mux.captures[mux.captures.length - 1];
+  if (cap?.s !== undefined) cap.s(store, prevBase, nextBase);
+  else mux.base?.onStoreWrite?.(store, prevBase, nextBase);
 }

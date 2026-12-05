@@ -1016,3 +1016,97 @@ fn sync_scope_rolls_back_failed_watch_activation() {
         assert_eq!(scope.get(c), 70);
     }
 }
+
+#[test]
+fn unwatched_single_root_clears_across_watched_dynamic_dep_expansion() {
+    let scope = Scope::new();
+    let a = scope.atom(1i32);
+    let b = scope.atom(10i32);
+    let c = scope.computed(move |cx| if cx.get(a) == 1 { 100 } else { cx.get(b) });
+
+    // Unwatched 1-dep read caches root_dep = a
+    assert_eq!(scope.get(c), 100);
+    // Subscribing then changing `a` expands deps to [a, b] while watched
+    let sub = scope.subscribe(c, |_| {});
+    scope.set(a, 2);
+    assert_eq!(scope.get(c), 10);
+    drop(sub);
+
+    // Unwatched read followed by mutating `b` must not return stale value
+    assert_eq!(scope.get(c), 10);
+    scope.set(b, 999);
+    assert_eq!(scope.get(c), 999);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn error_recovery_over_deep_diamond_stays_linear() {
+    use core::cell::Cell;
+
+    let scope = Scope::new();
+    let a = scope.atom(1i64);
+    let fail = Rc::new(Cell::new(false));
+    let fail_c = Rc::clone(&fail);
+    let err_node = scope.computed(move |cx| {
+        let v = cx.get(a);
+        assert!(!fail_c.get(), "diamond-boom");
+        v
+    });
+    let mut prev = err_node;
+    for _ in 0..30 {
+        let p = prev;
+        let l = scope.computed(move |cx| cx.get(p) + 1);
+        let r = scope.computed(move |cx| cx.get(p) + 2);
+        prev = scope.computed(move |cx| cx.get(l) + cx.get(r));
+    }
+    let seen = Rc::new(Cell::new(0usize));
+    let seen_c = Rc::clone(&seen);
+    let _sub = scope.subscribe(prev, move |_| seen_c.set(seen_c.get() + 1));
+
+    fail.set(true);
+    assert!(std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| scope.set(a, 2))).is_err());
+    fail.set(false);
+    let start = std::time::Instant::now();
+    scope.set(a, 3);
+    assert_eq!(seen.get(), 1);
+    assert!(start.elapsed().as_millis() < 200);
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_error_recovery_over_deep_diamond_stays_linear() {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::SyncScope;
+
+    let scope = SyncScope::new();
+    let a = scope.atom(1i64);
+    let fail = Arc::new(AtomicBool::new(false));
+    let fail_c = Arc::clone(&fail);
+    let err_node = scope.computed(move |cx| {
+        let v = cx.get(a);
+        assert!(!fail_c.load(Ordering::SeqCst), "sync-diamond-boom");
+        v
+    });
+    let mut prev = err_node;
+    for _ in 0..30 {
+        let p = prev;
+        let l = scope.computed(move |cx| cx.get(p) + 1);
+        let r = scope.computed(move |cx| cx.get(p) + 2);
+        prev = scope.computed(move |cx| cx.get(l) + cx.get(r));
+    }
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_c = Arc::clone(&seen);
+    let _sub = scope.subscribe(prev, move |_| {
+        seen_c.fetch_add(1, Ordering::SeqCst);
+    });
+
+    fail.store(true, Ordering::SeqCst);
+    assert!(std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| scope.set(a, 2))).is_err());
+    fail.store(false, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    scope.set(a, 3);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert!(start.elapsed().as_millis() < 200);
+}

@@ -239,3 +239,29 @@ fn disposal_during_draft_commit_rolls_back_without_notification() {
     );
     assert_eq!(scope.get(a), 0);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn optimistic_layer_update_reverts_cleanly_after_subscriber_panic() {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    let scope = Scope::new();
+    let a = scope.atom(0i32);
+    let should_panic = Rc::new(Cell::new(true));
+    let p_flag = Rc::clone(&should_panic);
+    let _sub = scope.subscribe(a, move |v| {
+        assert!(!(p_flag.get() && *v == 1), "subscriber panic");
+    });
+
+    let mut layer = OptimisticLayer::new(&scope);
+    let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        layer.update(a, |n| n + 1);
+    }));
+    assert!(res.is_err());
+    assert_eq!(scope.get(a), 1);
+
+    should_panic.set(false);
+    layer.revert();
+    assert_eq!(scope.get(a), 0);
+}

@@ -7,7 +7,7 @@ use core::cell::RefCell;
 
 use crosswire_core::internal::{
     AnyVal, delete_hydrated_key, find_keyed_atom, get_committed_val, get_or_init_scope_ext,
-    keyed_atoms, register_keyed_atom, write_atom_base_raw,
+    is_node_alive, keyed_atoms, register_keyed_atom, write_atom_base_raw,
 };
 use crosswire_core::{Atom, NodeId, Scope};
 
@@ -64,6 +64,15 @@ impl WireRegistry {
         dec(wire).map(Some)
     }
 
+    pub(crate) fn prune_disposed(&self, scope: &Scope) {
+        self.encoders
+            .borrow_mut()
+            .retain(|&id, _| is_node_alive(scope, id));
+        self.decoders
+            .borrow_mut()
+            .retain(|&id, _| is_node_alive(scope, id));
+    }
+
     pub(crate) fn take_pending(&self, key: &str) -> Option<WireValue> {
         self.pending_wire.borrow_mut().remove(key)
     }
@@ -93,6 +102,7 @@ pub fn hydratable<T: WireCodec + PartialEq + 'static>(
         None => initial,
     };
     let atom = scope.atom(init_val);
+    reg.prune_disposed(scope);
     reg.register_codec::<T>(atom.id());
     register_keyed_atom(scope, &key, atom.id());
     atom
@@ -109,6 +119,7 @@ pub fn register_hydratable<T: WireCodec + 'static>(
     }
     let key = key.into();
     let reg = WireRegistry::for_scope(scope);
+    reg.prune_disposed(scope);
     reg.register_codec::<T>(atom.id());
     if let Some(wire) = reg.take_pending(&key)
         && let Ok(decoded) = T::from_wire(&wire)
@@ -122,6 +133,7 @@ pub fn register_hydratable<T: WireCodec + 'static>(
 /// wire-compatible with `@xwire/core/ssr`'s `dehydrate()`.
 pub fn dehydrate(scope: &Scope) -> HydratedState {
     let reg = WireRegistry::for_scope(scope);
+    reg.prune_disposed(scope);
     let mut out = HydratedState::new();
     for (key, id) in keyed_atoms(scope) {
         if let Ok(committed) = get_committed_val(scope, id)
