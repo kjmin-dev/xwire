@@ -12,6 +12,9 @@ run_cmd() {
 }
 
 run_cmd npm run check
+if [ -d bench/node_modules ]; then
+  run_cmd npm run typecheck:bench
+fi
 run_cmd npm run build
 run_cmd npm run verify:dist
 run_cmd npm test

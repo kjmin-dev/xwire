@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::RefCell;
+use core::mem::DropGuard;
 
 use crate::flags::{
     F_ATOM_EXT, F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_EXTERNAL,
@@ -404,10 +405,10 @@ impl ScopeInner {
             None => return,
         };
 
-        if let Some(p_idx) = prev_idx {
-            if self.link(p_idx).dep == dep {
-                return;
-            }
+        if let Some(p_idx) = prev_idx
+            && self.link(p_idx).dep == dep
+        {
+            return;
         }
 
         let next_idx = match prev_idx {
@@ -421,26 +422,26 @@ impl ScopeInner {
             return;
         };
 
-        if let Some(n_idx) = next_idx {
-            if self.link(n_idx).dep == dep {
-                self.link_mut(n_idx).ver = dep_ver;
-                if let Some(dn) = self.node_mut(dep) {
-                    dn.mark = cyc;
-                }
-                if let Some(sn) = self.node_mut(sub) {
-                    if let NodeKind::Computed(c) = &mut sn.kind {
-                        c.cursor = Some(n_idx);
-                    }
-                }
-                if (sub_flags & F_UNWATCHED) != 0 {
-                    self.merge_root(dep, sub);
-                } else if (dep_flags & F_EXTERNAL) != 0 {
-                    if let Some(sn) = self.node_mut(sub) {
-                        sn.flags |= F_EXTERNAL;
-                    }
-                }
-                return;
+        if let Some(n_idx) = next_idx
+            && self.link(n_idx).dep == dep
+        {
+            self.link_mut(n_idx).ver = dep_ver;
+            if let Some(dn) = self.node_mut(dep) {
+                dn.mark = cyc;
             }
+            if let Some(sn) = self.node_mut(sub)
+                && let NodeKind::Computed(c) = &mut sn.kind
+            {
+                c.cursor = Some(n_idx);
+            }
+            if (sub_flags & F_UNWATCHED) != 0 {
+                self.merge_root(dep, sub);
+            } else if (dep_flags & F_EXTERNAL) != 0
+                && let Some(sn) = self.node_mut(sub)
+            {
+                sn.flags |= F_EXTERNAL;
+            }
+            return;
         }
 
         // Cycle-stamp deduplication with predecessor fallback for nested C1 -> a -> C2(a) -> a
@@ -476,27 +477,27 @@ impl ScopeInner {
 
         if let Some(p_idx) = prev_idx {
             self.link_mut(p_idx).next_dep = Some(new_idx);
-        } else if let Some(sn) = self.node_mut(sub) {
-            if let NodeKind::Computed(c) = &mut sn.kind {
-                c.deps = Some(new_idx);
-            }
+        } else if let Some(sn) = self.node_mut(sub)
+            && let NodeKind::Computed(c) = &mut sn.kind
+        {
+            c.deps = Some(new_idx);
         }
         if let Some(n_idx) = next_idx {
             self.link_mut(n_idx).prev_dep = Some(new_idx);
         }
-        if let Some(sn) = self.node_mut(sub) {
-            if let NodeKind::Computed(c) = &mut sn.kind {
-                c.cursor = Some(new_idx);
-            }
+        if let Some(sn) = self.node_mut(sub)
+            && let NodeKind::Computed(c) = &mut sn.kind
+        {
+            c.cursor = Some(new_idx);
         }
 
         if (sub_flags & F_UNWATCHED) != 0 {
             self.merge_root(dep, sub);
         } else {
-            if (dep_flags & F_EXTERNAL) != 0 {
-                if let Some(sn) = self.node_mut(sub) {
-                    sn.flags |= F_EXTERNAL;
-                }
+            if (dep_flags & F_EXTERNAL) != 0
+                && let Some(sn) = self.node_mut(sub)
+            {
+                sn.flags |= F_EXTERNAL;
             }
             self.link_sub_collect(new_idx, pending_hooks);
         }
@@ -521,10 +522,10 @@ impl ScopeInner {
                             sn.flags = f | F_QUEUED;
                         }
                         if let Some(qt) = self.qt {
-                            if let Some(qn) = self.node_mut(qt) {
-                                if let NodeKind::Effect(ef) = &mut qn.kind {
-                                    ef.next_queued = Some(sub.index);
-                                }
+                            if let Some(qn) = self.node_mut(qt)
+                                && let NodeKind::Effect(ef) = &mut qn.kind
+                            {
+                                ef.next_queued = Some(sub.index);
                             }
                         } else {
                             self.qh = Some(sub);
@@ -537,10 +538,10 @@ impl ScopeInner {
                     }
                     let flag = if e_dep == source { F_DIRTY } else { F_PENDING };
                     let clean = (f & (F_DIRTY | F_PENDING)) == 0 || force;
-                    if clean || flag < (f & F_PENDING) {
-                        if let Some(sn) = self.node_mut(sub) {
-                            sn.flags = (f & !(F_PENDING | F_ERROR)) | flag;
-                        }
+                    if (clean || flag < (f & F_PENDING))
+                        && let Some(sn) = self.node_mut(sub)
+                    {
+                        sn.flags = (f & !(F_PENDING | F_ERROR)) | flag;
                     }
                     if clean {
                         let child = self.node(sub).and_then(|n| n.subs_head);
@@ -719,67 +720,6 @@ fn values_equal(eq: &ErasedEqFn, a: &AnyVal, b: &AnyVal) -> bool {
         return true;
     }
     eq(&**a, &**b)
-}
-
-struct UntrackedGuard<'a> {
-    scope: &'a Scope,
-    prev: Option<NodeId>,
-}
-
-impl Drop for UntrackedGuard<'_> {
-    fn drop(&mut self) {
-        self.scope.inner.borrow_mut().active_sub = self.prev;
-    }
-}
-
-struct ComputeGuard<'a> {
-    scope: &'a Scope,
-    node_id: NodeId,
-    prev_sub: Option<NodeId>,
-    succeeded: bool,
-}
-
-impl Drop for ComputeGuard<'_> {
-    fn drop(&mut self) {
-        let mut inner = self.scope.inner.borrow_mut();
-        inner.active_sub = self.prev_sub;
-        if let Some(n) = inner.node_mut(self.node_id) {
-            n.flags &= !F_RECURSED_CHECK;
-            if !self.succeeded {
-                if let NodeKind::Computed(c) = &mut n.kind {
-                    c.root_dep = None;
-                }
-            }
-        }
-    }
-}
-
-struct BatchGuard<'a> {
-    scope: &'a Scope,
-}
-
-impl Drop for BatchGuard<'_> {
-    fn drop(&mut self) {
-        let should_flush = {
-            let mut inner = self.scope.inner.borrow_mut();
-            inner.batch_depth -= 1;
-            inner.batch_depth == 0 && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
-        };
-        if should_flush {
-            self.scope.flush_scope();
-        }
-    }
-}
-
-struct DraftGuard<'a> {
-    scope: &'a Scope,
-    prev: Option<Rc<dyn DraftInterceptor>>,
-}
-
-impl Drop for DraftGuard<'_> {
-    fn drop(&mut self) {
-        self.scope.inner.borrow_mut().draft = self.prev.take();
-    }
 }
 
 impl Scope {
@@ -1358,10 +1298,10 @@ impl Scope {
                 prev_sub: None,
                 next_sub: None,
             });
-            if let Some(en) = inner.node_mut(eff_id) {
-                if let NodeKind::Effect(ef) = &mut en.kind {
-                    ef.dep_link = Some(link_idx);
-                }
+            if let Some(en) = inner.node_mut(eff_id)
+                && let NodeKind::Effect(ef) = &mut en.kind
+            {
+                ef.dep_link = Some(link_idx);
             }
             inner.link_sub_collect(link_idx, &mut pending_hooks);
             (eff_id, link_idx)
@@ -1378,10 +1318,10 @@ impl Scope {
         }
         {
             let mut inner = self.inner.borrow_mut();
-            if let Some(tv) = inner.node(target).map(|n| n.version) {
-                if inner.links[link_idx as usize].is_some() {
-                    inner.link_mut(link_idx).ver = tv;
-                }
+            if let Some(tv) = inner.node(target).map(|n| n.version)
+                && inner.links[link_idx as usize].is_some()
+            {
+                inner.link_mut(link_idx).ver = tv;
             }
         }
 
@@ -1492,17 +1432,25 @@ impl Scope {
     /// Coalesces multiple writes into a single glitch-free flush upon return (even on panic).
     pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
         self.inner.borrow_mut().batch_depth += 1;
-        let _guard = BatchGuard { scope: self };
+        let _guard = DropGuard::new(self, |scope| {
+            let should_flush = {
+                let mut inner = scope.inner.borrow_mut();
+                inner.batch_depth -= 1;
+                inner.batch_depth == 0 && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
+            };
+            if should_flush {
+                scope.flush_scope();
+            }
+        });
         f()
     }
 
     /// Runs `f` with dependency tracking temporarily suspended.
     pub fn untracked<R>(&self, f: impl FnOnce() -> R) -> R {
-        let prev = {
-            let mut inner = self.inner.borrow_mut();
-            inner.active_sub.take()
-        };
-        let _guard = UntrackedGuard { scope: self, prev };
+        let prev = self.inner.borrow_mut().active_sub.take();
+        let _guard = DropGuard::new(prev, |p| {
+            self.inner.borrow_mut().active_sub = p;
+        });
         f()
     }
 
@@ -1646,20 +1594,30 @@ impl Scope {
             }
         };
 
-        let mut guard = ComputeGuard {
-            scope: self,
-            node_id: id,
-            prev_sub,
-            succeeded: false,
-        };
+        let guard = DropGuard::new(prev_sub, |ps| {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_sub = ps;
+            if let Some(n) = inner.node_mut(id) {
+                n.flags &= !F_RECURSED_CHECK;
+                if let NodeKind::Computed(c) = &mut n.kind {
+                    c.root_dep = None;
+                }
+            }
+        });
 
         let cx = EvalContext {
             scope: self,
             tracking: true,
         };
         let next_val = compute_fn(&cx, prev_val.as_deref());
-        guard.succeeded = true;
-        drop(guard);
+        let restored_sub = DropGuard::dismiss(guard);
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_sub = restored_sub;
+            if let Some(n) = inner.node_mut(id) {
+                n.flags &= !F_RECURSED_CHECK;
+            }
+        }
 
         // Trim stale dependency links and clear F_DIRTY | F_ERROR
         let mut pending_hooks = Vec::new();
@@ -1740,10 +1698,10 @@ impl Scope {
                         let l = inner.link(l_idx);
                         (l.sub, l.next_sub)
                     };
-                    if let Some(sn) = inner.node_mut(sub_id) {
-                        if (sn.flags & (F_PENDING | F_DIRTY)) == F_PENDING {
-                            sn.flags = (sn.flags & !F_PENDING) | F_DIRTY;
-                        }
+                    if let Some(sn) = inner.node_mut(sub_id)
+                        && (sn.flags & (F_PENDING | F_DIRTY)) == F_PENDING
+                    {
+                        sn.flags = (sn.flags & !F_PENDING) | F_DIRTY;
                     }
                     cur = nx;
                 }
@@ -1922,10 +1880,10 @@ impl Scope {
                     let inner = self.inner.borrow();
                     let dep = inner.link(l_idx).dep;
                     inner.node(dep).and_then(|dn| {
-                        if (dn.flags & F_ATOM_EXT) == F_ATOM_EXT {
-                            if let NodeKind::Atom(a) = &dn.kind {
-                                return a.external_poll.clone();
-                            }
+                        if (dn.flags & F_ATOM_EXT) == F_ATOM_EXT
+                            && let NodeKind::Atom(a) = &dn.kind
+                        {
+                            return a.external_poll.clone();
                         }
                         None
                     })
@@ -2033,13 +1991,13 @@ impl Scope {
                     if let Some(cn) = inner.node_mut(cur) {
                         cn.flags &= !F_PENDING;
                         cn.mark = stamp;
-                        if let NodeKind::Computed(c) = &mut cn.kind {
-                            if c.root_dep.is_some() {
-                                if let Some(rv) = root_ver_opt {
-                                    c.root_ver = rv;
-                                } else {
-                                    c.root_dep = None;
-                                }
+                        if let NodeKind::Computed(c) = &mut cn.kind
+                            && c.root_dep.is_some()
+                        {
+                            if let Some(rv) = root_ver_opt {
+                                c.root_ver = rv;
+                            } else {
+                                c.root_dep = None;
                             }
                         }
                     }
@@ -2146,12 +2104,13 @@ impl Scope {
                 };
 
                 if disposed {
-                    if let Some(slot) = inner.nodes.get_mut(eff_id.index as usize) {
-                        if slot.generation == eff_id.generation && slot.node.is_some() {
-                            slot.node = None;
-                            slot.generation = slot.generation.wrapping_add(1).max(1);
-                            inner.free_nodes.push(eff_id.index);
-                        }
+                    if let Some(slot) = inner.nodes.get_mut(eff_id.index as usize)
+                        && slot.generation == eff_id.generation
+                        && slot.node.is_some()
+                    {
+                        slot.node = None;
+                        slot.generation = slot.generation.wrapping_add(1).max(1);
+                        inner.free_nodes.push(eff_id.index);
                     }
                     EffectWork::Skip
                 } else if let Some(li) = link_idx {
@@ -2250,87 +2209,74 @@ impl Scope {
             (ps, pdp)
         };
 
-        #[cfg(feature = "std")]
-        {
-            let mut total_count = 0usize;
-            let mut first_panic: Option<Box<dyn Any + Send>> = None;
+        core::cfg_select! {
+            feature = "std" => {
+                let mut total_count = 0usize;
+                let mut first_panic: Option<Box<dyn Any + Send>> = None;
 
-            loop {
-                let res =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_once()));
-                match res {
-                    Ok(c) => {
-                        total_count += c;
-                        break;
-                    }
-                    Err(payload) => {
-                        let dp = {
-                            let mut inner = self.inner.borrow_mut();
-                            let d = inner.drain_phase;
-                            inner.drain_phase = 2;
-                            d
-                        };
-                        let msg = payload
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("panic");
-                        let source = match dp {
-                            0 => ErrorSource::Compute,
-                            1 => ErrorSource::FlushHook,
-                            _ => ErrorSource::Effect,
-                        };
-                        self.notify_error_instrumentation(msg, source);
-                        if first_panic.is_none() {
-                            first_panic = Some(payload);
-                        }
-                        let has_more = {
-                            let inner = self.inner.borrow();
-                            inner.qh.is_some() || !inner.flush_hooks.is_empty()
-                        };
-                        if !has_more {
+                loop {
+                    let res =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_once()));
+                    match res {
+                        Ok(c) => {
+                            total_count += c;
                             break;
                         }
+                        Err(payload) => {
+                            let dp = {
+                                let mut inner = self.inner.borrow_mut();
+                                let d = inner.drain_phase;
+                                inner.drain_phase = 2;
+                                d
+                            };
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("panic");
+                            let source = match dp {
+                                0 => ErrorSource::Compute,
+                                1 => ErrorSource::FlushHook,
+                                _ => ErrorSource::Effect,
+                            };
+                            self.notify_error_instrumentation(msg, source);
+                            if first_panic.is_none() {
+                                first_panic = Some(payload);
+                            }
+                            let has_more = {
+                                let inner = self.inner.borrow();
+                                inner.qh.is_some() || !inner.flush_hooks.is_empty()
+                            };
+                            if !has_more {
+                                break;
+                            }
+                        }
                     }
                 }
-            }
 
-            {
-                let mut inner = self.inner.borrow_mut();
-                inner.active_sub = prev_sub;
-                inner.drain_phase = prev_dp;
-                inner.batch_depth -= 1;
-            }
-            self.notify_flush_instrumentation(total_count);
-
-            if let Some(panic_payload) = first_panic {
-                std::panic::resume_unwind(panic_payload);
-            }
-        }
-
-        #[cfg(not(feature = "std"))]
-        {
-            struct NoStdFlushGuard<'a> {
-                scope: &'a Scope,
-                prev_sub: Option<NodeId>,
-                prev_dp: u8,
-            }
-            impl Drop for NoStdFlushGuard<'_> {
-                fn drop(&mut self) {
-                    let mut inner = self.scope.inner.borrow_mut();
-                    inner.active_sub = self.prev_sub;
-                    inner.drain_phase = self.prev_dp;
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.active_sub = prev_sub;
+                    inner.drain_phase = prev_dp;
                     inner.batch_depth -= 1;
                 }
+                self.notify_flush_instrumentation(total_count);
+
+                if let Some(panic_payload) = first_panic {
+                    std::panic::resume_unwind(panic_payload);
+                }
             }
-            let _guard = NoStdFlushGuard {
-                scope: self,
-                prev_sub,
-                prev_dp,
-            };
-            let count = self.drain_once();
-            drop(_guard);
-            self.notify_flush_instrumentation(count);
+            _ => {
+                let guard = DropGuard::new((prev_sub, prev_dp), |(ps, pdp)| {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.active_sub = ps;
+                    inner.drain_phase = pdp;
+                    inner.batch_depth -= 1;
+                });
+                let count = self.drain_once();
+                drop(guard);
+                self.notify_flush_instrumentation(count);
+            }
         }
     }
 
@@ -2471,29 +2417,6 @@ impl Scope {
         id: NodeId,
         record: LayerIntentRecord,
     ) -> Result<(), CoreError> {
-        struct RollbackGuard<'a> {
-            scope: &'a Scope,
-            id: NodeId,
-            idx: usize,
-            committed: bool,
-        }
-        impl Drop for RollbackGuard<'_> {
-            fn drop(&mut self) {
-                if !self.committed {
-                    let mut inner = self.scope.inner.borrow_mut();
-                    if let Some(n) = inner.node_mut(self.id) {
-                        if let NodeKind::Atom(a) = &mut n.kind {
-                            if let Some(ext) = a.ext.as_mut() {
-                                if self.idx < ext.intents.len() {
-                                    ext.intents.remove(self.idx);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         self.ensure_atom_ext_impl(id)?;
         let seq = record.layer_seq;
         let insert_idx = {
@@ -2513,25 +2436,28 @@ impl Scope {
             }
         };
 
-        let mut guard = RollbackGuard {
-            scope: self,
-            id,
-            idx: insert_idx,
-            committed: false,
-        };
+        let guard = DropGuard::new(insert_idx, |idx| {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(n) = inner.node_mut(id)
+                && let NodeKind::Atom(a) = &mut n.kind
+                && let Some(ext) = a.ext.as_mut()
+                && idx < ext.intents.len()
+            {
+                ext.intents.remove(idx);
+            }
+        });
         self.recompute_atom_effective_value_impl(id)?;
-        guard.committed = true;
+        DropGuard::dismiss(guard);
         Ok(())
     }
 
     pub(crate) fn strip_layer_intents_impl(&self, id: NodeId, layer_seq: u64) {
         let mut inner = self.inner.borrow_mut();
-        if let Some(n) = inner.node_mut(id) {
-            if let NodeKind::Atom(a) = &mut n.kind {
-                if let Some(ext) = a.ext.as_mut() {
-                    ext.intents.retain(|rec| rec.layer_seq != layer_seq);
-                }
-            }
+        if let Some(n) = inner.node_mut(id)
+            && let NodeKind::Atom(a) = &mut n.kind
+            && let Some(ext) = a.ext.as_mut()
+        {
+            ext.intents.retain(|rec| rec.layer_seq != layer_seq);
         }
     }
 
@@ -2657,11 +2583,10 @@ impl Scope {
         draft: Option<Rc<dyn DraftInterceptor>>,
         f: impl FnOnce() -> R,
     ) -> R {
-        let prev = {
-            let mut inner = self.inner.borrow_mut();
-            core::mem::replace(&mut inner.draft, draft)
-        };
-        let _guard = DraftGuard { scope: self, prev };
+        let prev = core::mem::replace(&mut self.inner.borrow_mut().draft, draft);
+        let _guard = DropGuard::new(prev, |p| {
+            self.inner.borrow_mut().draft = p;
+        });
         f()
     }
 
@@ -2670,23 +2595,6 @@ impl Scope {
         id: NodeId,
         draft: Rc<dyn DraftInterceptor>,
     ) -> Result<AnyVal, CoreError> {
-        struct DraftEvalGuard<'a> {
-            scope: &'a Scope,
-            id: NodeId,
-            prev_sub: Option<NodeId>,
-            prev_draft: Option<Rc<dyn DraftInterceptor>>,
-        }
-        impl Drop for DraftEvalGuard<'_> {
-            fn drop(&mut self) {
-                let mut inner = self.scope.inner.borrow_mut();
-                inner.active_sub = self.prev_sub;
-                inner.draft = self.prev_draft.take();
-                if let Some(n) = inner.node_mut(self.id) {
-                    n.flags &= !F_RECURSED_CHECK;
-                }
-            }
-        }
-
         let (prev_sub, prev_draft, compute_fn, prev_val) = {
             let mut inner = self.inner.borrow_mut();
             let pf = inner.node(id).ok_or(CoreError::Disposed)?.flags;
@@ -2708,12 +2616,14 @@ impl Scope {
             }
         };
 
-        let _guard = DraftEvalGuard {
-            scope: self,
-            id,
-            prev_sub,
-            prev_draft,
-        };
+        let _guard = DropGuard::new((prev_sub, prev_draft), |(ps, pd)| {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_sub = ps;
+            inner.draft = pd;
+            if let Some(n) = inner.node_mut(id) {
+                n.flags &= !F_RECURSED_CHECK;
+            }
+        });
         let cx = EvalContext {
             scope: self,
             tracking: false,
@@ -2725,10 +2635,10 @@ impl Scope {
         let poll = {
             let inner = self.inner.borrow();
             inner.node(id).and_then(|n| {
-                if (n.flags & F_EXTERNAL) != 0 {
-                    if let NodeKind::Atom(a) = &n.kind {
-                        return a.external_poll.clone();
-                    }
+                if (n.flags & F_EXTERNAL) != 0
+                    && let NodeKind::Atom(a) = &n.kind
+                {
+                    return a.external_poll.clone();
                 }
                 None
             })
@@ -2779,12 +2689,11 @@ impl Scope {
                 NodeKind::Atom(a) => Some((*a.val).type_id()),
                 _ => None,
             });
-            if let Some(n) = inner.node_mut(id) {
-                if let NodeKind::Atom(a) = &mut n.kind {
-                    if let Some(ext) = a.ext.as_mut() {
-                        ext.key = Some(String::from(key));
-                    }
-                }
+            if let Some(n) = inner.node_mut(id)
+                && let NodeKind::Atom(a) = &mut n.kind
+                && let Some(ext) = a.ext.as_mut()
+            {
+                ext.key = Some(String::from(key));
             }
             match inner.hydrated.get(key) {
                 Some(hv) if Some((**hv).type_id()) == expected_tid => inner.hydrated.remove(key),
@@ -2810,12 +2719,11 @@ impl Scope {
 
     pub(crate) fn find_atom_key_impl(&self, id: NodeId) -> Option<String> {
         let inner = self.inner.borrow();
-        if let Some(NodeKind::Atom(a)) = inner.node(id).map(|n| &n.kind) {
-            if let Some(ext) = &a.ext {
-                if let Some(k) = &ext.key {
-                    return Some(k.clone());
-                }
-            }
+        if let Some(NodeKind::Atom(a)) = inner.node(id).map(|n| &n.kind)
+            && let Some(ext) = &a.ext
+            && let Some(k) = &ext.key
+        {
+            return Some(k.clone());
         }
         for (k, &nid) in &inner.keyed {
             if nid == id {
@@ -2934,12 +2842,12 @@ impl Scope {
             return false;
         }
         let mut inner = self.inner.borrow_mut();
-        if let Some(n) = inner.node_mut(id) {
-            if let NodeKind::Atom(a) = &mut n.kind {
-                a.val = next_val;
-                n.version += 1;
-                return true;
-            }
+        if let Some(n) = inner.node_mut(id)
+            && let NodeKind::Atom(a) = &mut n.kind
+        {
+            a.val = next_val;
+            n.version += 1;
+            return true;
         }
         false
     }

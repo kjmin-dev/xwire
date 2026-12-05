@@ -5,6 +5,7 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::mem::DropGuard;
 
 use crosswire_core::internal::{
     ScopeInstrumentation, alloc_token, delete_hydrated_key, find_atom_key, find_keyed_atom,
@@ -192,17 +193,6 @@ pub struct SyncBridge {
     remote_cleanup: Option<CleanupFn>,
 }
 
-struct RemoteFlagGuard {
-    flag: Rc<Cell<bool>>,
-    prev: bool,
-}
-
-impl Drop for RemoteFlagGuard {
-    fn drop(&mut self) {
-        self.flag.set(self.prev);
-    }
-}
-
 impl SyncBridge {
     /// Number of coalesced local key writes awaiting flush.
     #[inline]
@@ -268,9 +258,8 @@ pub fn create_sync_bridge<A: SyncAdapter>(
     } else {
         let seq = Rc::clone(&tx_seq);
         Rc::new(move || {
-            let n = seq.get() + 1;
-            seq.set(n);
-            format!("tx_{n}")
+            seq.update(|n| n + 1);
+            format!("tx_{}", seq.get())
         })
     };
 
@@ -330,10 +319,10 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     else {
                         return;
                     };
-                    if let Some(f) = &filter {
-                        if !f(&key) {
-                            return;
-                        }
+                    if let Some(f) = &filter
+                        && !f(&key)
+                    {
+                        return;
                     }
                     let Some(wire_val) = reg.encode(id, next_base) else {
                         return;
@@ -362,17 +351,14 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                 return;
             };
             let prev_applying = applying_remote.replace(true);
-            let _guard = RemoteFlagGuard {
-                flag: Rc::clone(&applying_remote),
-                prev: prev_applying,
-            };
+            let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
 
             sc.batch(|| {
                 for patch in patches {
-                    if let Some(f) = &filter {
-                        if !f(&patch.key) {
-                            continue;
-                        }
+                    if let Some(f) = &filter
+                        && !f(&patch.key)
+                    {
+                        continue;
                     }
                     let target = explicit_by_key
                         .get(&patch.key)

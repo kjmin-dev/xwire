@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use std::sync::Mutex;
 
 use crate::flags::{
@@ -521,10 +522,10 @@ impl SyncScopeInner {
             }
         }
 
-        if let Some(n) = self.node_mut(comp_id) {
-            if let SyncNodeKind::Computed(c) = &mut n.kind {
-                c.deps = head;
-            }
+        if let Some(n) = self.node_mut(comp_id)
+            && let SyncNodeKind::Computed(c) = &mut n.kind
+        {
+            c.deps = head;
         }
     }
 
@@ -547,10 +548,10 @@ impl SyncScopeInner {
                             sn.flags = f | F_QUEUED;
                         }
                         if let Some(qt) = self.qt {
-                            if let Some(qn) = self.node_mut(qt) {
-                                if let SyncNodeKind::Effect(ef) = &mut qn.kind {
-                                    ef.next_queued = Some(sub.index);
-                                }
+                            if let Some(qn) = self.node_mut(qt)
+                                && let SyncNodeKind::Effect(ef) = &mut qn.kind
+                            {
+                                ef.next_queued = Some(sub.index);
                             }
                         } else {
                             self.qh = Some(sub);
@@ -563,10 +564,10 @@ impl SyncScopeInner {
                     }
                     let flag = if e_dep == source { F_DIRTY } else { F_PENDING };
                     let clean = (f & (F_DIRTY | F_PENDING)) == 0 || force;
-                    if clean || flag < (f & F_PENDING) {
-                        if let Some(sn) = self.node_mut(sub) {
-                            sn.flags = (f & !(F_PENDING | F_ERROR)) | flag;
-                        }
+                    if (clean || flag < (f & F_PENDING))
+                        && let Some(sn) = self.node_mut(sub)
+                    {
+                        sn.flags = (f & !(F_PENDING | F_ERROR)) | flag;
                     }
                     if clean {
                         let child = self.node(sub).and_then(|n| n.subs_head);
@@ -731,23 +732,6 @@ fn sync_values_equal(eq: &SyncEqFn, a: &SyncVal, b: &SyncVal) -> bool {
         return true;
     }
     eq(&**a, &**b)
-}
-
-struct SyncBatchGuard<'a> {
-    scope: &'a SyncScope,
-}
-
-impl Drop for SyncBatchGuard<'_> {
-    fn drop(&mut self) {
-        let should_flush = {
-            let mut inner = self.scope.lock();
-            inner.batch_depth -= 1;
-            inner.batch_depth == 0 && inner.qh.is_some()
-        };
-        if should_flush {
-            self.scope.flush_scope();
-        }
-    }
 }
 
 impl SyncScope {
@@ -950,7 +934,16 @@ impl SyncScope {
     /// Coalesces multiple writes into a single glitch-free flush upon return.
     pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
         self.lock().batch_depth += 1;
-        let _guard = SyncBatchGuard { scope: self };
+        let _guard = DropGuard::new(self, |scope| {
+            let should_flush = {
+                let mut inner = scope.lock();
+                inner.batch_depth -= 1;
+                inner.batch_depth == 0 && inner.qh.is_some()
+            };
+            if should_flush {
+                scope.flush_scope();
+            }
+        });
         f()
     }
 
@@ -1003,10 +996,10 @@ impl SyncScope {
                 prev_sub: None,
                 next_sub: None,
             });
-            if let Some(en) = inner.node_mut(eff_id) {
-                if let SyncNodeKind::Effect(ef) = &mut en.kind {
-                    ef.dep_link = Some(link_idx);
-                }
+            if let Some(en) = inner.node_mut(eff_id)
+                && let SyncNodeKind::Effect(ef) = &mut en.kind
+            {
+                ef.dep_link = Some(link_idx);
             }
             inner.link_sub(link_idx);
             (eff_id, link_idx)
@@ -1018,10 +1011,10 @@ impl SyncScope {
         }
         {
             let mut inner = self.lock();
-            if let Some(tv) = inner.node(target).map(|n| n.version) {
-                if inner.links[link_idx as usize].is_some() {
-                    inner.link_mut(link_idx).ver = tv;
-                }
+            if let Some(tv) = inner.node(target).map(|n| n.version)
+                && inner.links[link_idx as usize].is_some()
+            {
+                inner.link_mut(link_idx).ver = tv;
             }
         }
 
@@ -1055,10 +1048,10 @@ impl SyncScope {
         id: NodeId,
         parent_frame: Option<&EvalFrame<'_>>,
     ) -> Result<(), CoreError> {
-        if let Some(pf) = parent_frame {
-            if pf.contains(id) {
-                return Err(CoreError::Cycle);
-            }
+        if let Some(pf) = parent_frame
+            && pf.contains(id)
+        {
+            return Err(CoreError::Cycle);
         }
 
         loop {
@@ -1134,10 +1127,10 @@ impl SyncScope {
                         let l = inner.link(l_idx);
                         (l.sub, l.next_sub)
                     };
-                    if let Some(sn) = inner.node_mut(sub_id) {
-                        if (sn.flags & (F_PENDING | F_DIRTY)) == F_PENDING {
-                            sn.flags = (sn.flags & !F_PENDING) | F_DIRTY;
-                        }
+                    if let Some(sn) = inner.node_mut(sub_id)
+                        && (sn.flags & (F_PENDING | F_DIRTY)) == F_PENDING
+                    {
+                        sn.flags = (sn.flags & !F_PENDING) | F_DIRTY;
                     }
                     cur = nx;
                 }
@@ -1253,12 +1246,13 @@ impl SyncScope {
                 };
 
                 if disposed {
-                    if let Some(slot) = inner.nodes.get_mut(eff_id.index as usize) {
-                        if slot.generation == eff_id.generation && slot.node.is_some() {
-                            slot.node = None;
-                            slot.generation = slot.generation.wrapping_add(1).max(1);
-                            inner.free_nodes.push(eff_id.index);
-                        }
+                    if let Some(slot) = inner.nodes.get_mut(eff_id.index as usize)
+                        && slot.generation == eff_id.generation
+                        && slot.node.is_some()
+                    {
+                        slot.node = None;
+                        slot.generation = slot.generation.wrapping_add(1).max(1);
+                        inner.free_nodes.push(eff_id.index);
                     }
                     Work::Skip
                 } else if let Some(li) = link_idx {

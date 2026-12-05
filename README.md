@@ -272,7 +272,7 @@ Measured on Apple M1 (`darwin/arm64`) against real `@tanstack/store@0.11.3` (`ta
 
 ## Native Rust Workspace (`crosswire`)
 
-This monorepo also includes a **zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`)** pure-Rust workspace under [`crates/`](crates/crosswire/README.md), sharing cross-language conformance vectors in [`spec/conformance.json`](spec/conformance.json) and wire-format parity with `@xwire/core/protocol` & `@xwire/core/ssr`:
+This monorepo also includes a **zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`), Rust 1.100 (Edition 2024)** pure-Rust workspace under [`crates/`](crates/crosswire/README.md), sharing cross-language conformance vectors in [`spec/conformance.json`](spec/conformance.json) and wire-format parity with `@xwire/core/protocol` & `@xwire/core/ssr`:
 
 ```text
 crates/

@@ -11,10 +11,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/kjmin-dev/xwire"
-homepage = "https://github.com/kjmin-dev/xwire"
 keywords = ["reactive", "signals", "optimistic", "stm", "top-k"]
 categories = ["data-structures", "concurrency", "no-std"]
 

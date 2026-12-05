@@ -1,6 +1,6 @@
 # `crosswire`
 
-**Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) transactional reactive state engine for Rust** — combining a scoped push-pull arena (`Copy` handles + `SyncScope`), **rebaseable optimistic mutation layers + STM read-verify drafts**, **exact incremental 2-level Chunked B-Tree Top-K collections**, and **open JSON wire protocols** compatible with [`@xwire/core`](../../README.md).
+**Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`), Rust 1.100 (Edition 2024) transactional reactive state engine for Rust** — combining a scoped push-pull arena (`Copy` handles + `SyncScope`), **rebaseable optimistic mutation layers + STM read-verify drafts**, **exact incremental 2-level Chunked B-Tree Top-K collections**, and **open JSON wire protocols** compatible with [`@xwire/core`](../../README.md).
 
 ## Feature Flags & Modular Workspace
 

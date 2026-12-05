@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::RefCell;
 use core::fmt;
+use core::mem::DropGuard;
 
 use crosswire_core::internal::{
     AnyVal, DraftInterceptor, LayerIntentRecord, alloc_token, emit_captured_write,
@@ -76,32 +77,6 @@ struct UndoEntry {
     base_ver: u64,
     eff_val: AnyVal,
     eff_ver: u64,
-}
-
-struct SettleGuard {
-    scope: Scope,
-    cap_token: u64,
-    undo: Rc<RefCell<BTreeMap<NodeId, UndoEntry>>>,
-    committed: bool,
-}
-
-impl Drop for SettleGuard {
-    fn drop(&mut self) {
-        pop_write_capture(&self.scope, self.cap_token);
-        if !self.committed {
-            let entries = core::mem::take(&mut *self.undo.borrow_mut());
-            for (id, entry) in entries {
-                restore_atom_snapshot(
-                    &self.scope,
-                    id,
-                    entry.base_val,
-                    entry.base_ver,
-                    &entry.eff_val,
-                    entry.eff_ver,
-                );
-            }
-        }
-    }
 }
 
 struct WriteRecord {
@@ -204,7 +179,7 @@ impl OptimisticLayer {
     /// If `server_update` panics, every touched or written atom is atomically rolled back to its
     /// exact pre-settle base and effective snapshot.
     pub fn settle_with(&mut self, server_update: impl FnOnce()) {
-        let _ = self.try_settle::<(), ()>(|| {
+        let Ok(()) = self.try_settle::<(), !>(|| {
             server_update();
             Ok(())
         });
@@ -283,18 +258,27 @@ impl OptimisticLayer {
                 }),
             );
 
-            let mut guard = SettleGuard {
-                scope: sc.clone(),
-                cap_token,
-                undo: Rc::clone(&undo),
-                committed: false,
-            };
+            // RAII rollback guard guarantees atomic restoration on BOTH Err and panic!
+            let guard = DropGuard::new((sc.clone(), cap_token, Rc::clone(&undo)), |(s, tok, u)| {
+                pop_write_capture(&s, tok);
+                let entries = core::mem::take(&mut *u.borrow_mut());
+                for (id, entry) in entries {
+                    restore_atom_snapshot(
+                        &s,
+                        id,
+                        entry.base_val,
+                        entry.base_ver,
+                        &entry.eff_val,
+                        entry.eff_ver,
+                    );
+                }
+            });
 
             let result = server_update();
             match result {
                 Ok(val) => {
-                    guard.committed = true;
-                    drop(guard);
+                    let (s, tok, _u) = DropGuard::dismiss(guard);
+                    pop_write_capture(&s, tok);
 
                     let writes = core::mem::take(&mut *buffered.borrow_mut());
                     for w in writes {

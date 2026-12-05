@@ -105,10 +105,10 @@ pub fn register_hydratable<T: WireCodec + 'static>(
     let key = key.into();
     let reg = WireRegistry::for_scope(scope);
     reg.register_codec::<T>(atom.id());
-    if let Some(wire) = reg.take_pending(&key) {
-        if let Ok(decoded) = T::from_wire(&wire) {
-            write_atom_base_raw(scope, atom.id(), Rc::new(decoded));
-        }
+    if let Some(wire) = reg.take_pending(&key)
+        && let Ok(decoded) = T::from_wire(&wire)
+    {
+        write_atom_base_raw(scope, atom.id(), Rc::new(decoded));
     }
     register_keyed_atom(scope, &key, atom.id());
 }
@@ -119,10 +119,10 @@ pub fn dehydrate(scope: &Scope) -> HydratedState {
     let reg = WireRegistry::for_scope(scope);
     let mut out = HydratedState::new();
     for (key, id) in keyed_atoms(scope) {
-        if let Ok(committed) = get_committed_val(scope, id) {
-            if let Some(wire) = reg.encode(id, &committed) {
-                out.insert(key, wire);
-            }
+        if let Ok(committed) = get_committed_val(scope, id)
+            && let Some(wire) = reg.encode(id, &committed)
+        {
+            out.insert(key, wire);
         }
     }
     out

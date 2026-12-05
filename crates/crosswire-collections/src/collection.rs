@@ -589,13 +589,13 @@ where
     /// Unregisters a previously created Top-K view. Returns `false` if already removed.
     pub fn unwatch_top_k(&mut self, id: TopKViewId) -> bool {
         let idx = id.index as usize;
-        if let Some(Some(view)) = self.views.get(idx) {
-            if view.generation == id.generation {
-                self.views[idx] = None;
-                self.view_gens[idx] = self.view_gens[idx].wrapping_add(1).max(1);
-                self.free_views.push(id.index);
-                return true;
-            }
+        if let Some(Some(view)) = self.views.get(idx)
+            && view.generation == id.generation
+        {
+            self.views[idx] = None;
+            self.view_gens[idx] = self.view_gens[idx].wrapping_add(1).max(1);
+            self.free_views.push(id.index);
+            return true;
         }
         false
     }

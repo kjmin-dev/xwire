@@ -307,7 +307,10 @@ impl WireValue {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
-            Self::Int(i) => out.push_str(&i.to_string()),
+            Self::Int(i) => {
+                let mut buf = fmt::NumBuffer::new();
+                out.push_str(i.format_into(&mut buf));
+            }
             Self::Float(f) => {
                 if f.is_finite() {
                     let _ = write!(out, "{f}");
@@ -557,10 +560,8 @@ impl JsonParser<'_> {
         let slice = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.err("invalid number UTF-8"))?;
 
-        if !is_float {
-            if let Ok(i) = slice.parse::<i64>() {
-                return Ok(WireValue::Int(i));
-            }
+        if !is_float && let Ok(i) = slice.parse::<i64>() {
+            return Ok(WireValue::Int(i));
         }
         let f = slice
             .parse::<f64>()
