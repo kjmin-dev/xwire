@@ -13,8 +13,10 @@ run_cmd() {
 
 run_cmd npm run check
 run_cmd npm run build
+run_cmd npm run verify:dist
 run_cmd npm test
 
 if run_cmd sh -c 'command -v bun >/dev/null 2>&1'; then
+  run_cmd npm run verify:dist:bun
   run_cmd npm run test:bun
 fi

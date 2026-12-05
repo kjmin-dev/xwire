@@ -7,8 +7,9 @@
     "outDir": "./dist",
     "noEmit": false,
     "declaration": true,
-    "declarationMap": true,
+    "declarationMap": false,
     "sourceMap": true,
+    "inlineSources": true,
     "isolatedDeclarations": true
   },
   "include": ["src/**/*.ts"]

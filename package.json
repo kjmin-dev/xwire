@@ -2,7 +2,24 @@
   "name": "@xwire/core",
   "version": "0.1.0",
   "description": "Zero-global scoped reactive core with rebaseable optimistic layers, type-safe optics, and open delta/sync protocols",
+  "keywords": [
+    "optics",
+    "optimistic-ui",
+    "react",
+    "reactive",
+    "signals",
+    "ssr",
+    "state-management",
+    "stm",
+    "store",
+    "typescript"
+  ],
+  "homepage": "https://github.com/kjmin-dev/xwire#readme",
+  "bugs": {
+    "url": "https://github.com/kjmin-dev/xwire/issues"
+  },
   "license": "MIT",
+  "author": "Kyoungjun Min",
   "repository": {
     "type": "git",
     "url": "https://github.com/kjmin-dev/xwire.git"
@@ -59,7 +76,9 @@
   "scripts": {
     "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
-    "build": "npm run clean && tsrs -p tsconfig.build.json",
+    "build": "npm run clean && tsrs -p tsconfig.build.json && node ./scripts/rewrite-dts-extensions.ts",
+    "verify:dist": "node ./scripts/verify-dist.ts",
+    "verify:dist:bun": "bun ./scripts/verify-dist.ts",
     "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.build.json --noEmit --fast",
     "typecheck:bench": "tsrs -p bench/tsconfig.json --noEmit --fast",
     "lint": "oxlint",
@@ -71,7 +90,7 @@
     "test:bun": "bun ./tests/run_tests.ts",
     "bench": "node --expose-gc ./bench/run_precision_bench.ts",
     "bench:bun": "bun ./bench/run_precision_bench.ts",
-    "prepublishOnly": "npm run check && npm run build && npm test"
+    "prepublishOnly": "npm run check && npm run build && npm run verify:dist && npm test"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
@@ -90,6 +109,6 @@
     }
   },
   "engines": {
-    "node": ">=26.0.0"
+    "node": ">=20.0.0"
   }
 }

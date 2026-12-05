@@ -18,5 +18,11 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "oxlint.config.ts", "oxfmt.config.ts"]
+  "include": [
+    "src/**/*.ts",
+    "tests/**/*.ts",
+    "scripts/**/*.ts",
+    "oxlint.config.ts",
+    "oxfmt.config.ts"
+  ]
 }

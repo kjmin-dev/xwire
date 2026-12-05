@@ -2,7 +2,7 @@
 
 **Zero-global scoped reactive core** with **forward-only GC-safe unwatched computeds**, **rebaseable optimistic layers + STM read-verify**, **type-safe optics**, **incremental Top-K collections**, and **React 19 Compiler-safe adapters**.
 
-Pure erasable TypeScript with zero runtime dependencies — runs natively on Node.js v26+, Bun 1.3+, and modern browsers.
+Pure erasable TypeScript with zero runtime dependencies — publishes ES2023 ESM for Node.js 20+, Bun, and modern browsers (development and native `.ts` test execution are pinned to Node.js v26+ and Bun 1.3+ in [`mise.toml`](mise.toml)).
 
 ---
 
@@ -194,8 +194,10 @@ npm run fmt
 npm run lint
 npm run typecheck
 
-# Build publishable ESM + isolated .d.ts declarations into dist/
+# Build publishable ESM + isolated .d.ts declarations into dist/ and verify package exports
 npm run build
+npm run verify:dist
+npm run verify:dist:bun
 
 # Run 16-gate test & WeakRef GC suite on Node.js v26 (V8) and Bun 1.3 (JSC)
 npm test
