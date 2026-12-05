@@ -80,7 +80,7 @@ fn settle_panic_rolls_back_atomically() {
     layer.update(x, |v| v + 5);
     assert_eq!(scope.get(x), 15);
 
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         layer.settle_with(|| {
             scope.set(x, 15);
             scope.set(y, 999);

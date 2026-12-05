@@ -66,3 +66,20 @@ flowchart TB
 3. **Zero-Flicker Atomic `settle()` (`@xwire/core/transactions`):** `layer.settle(serverUpdate)` snapshots committed values/versions of touched atoms + intercepts any writes inside `serverUpdate()` via `scope._inst`, strips the layer inside `batch()`, and restores every base atom atomically if `serverUpdate()` throws.
 4. **External Pull Bitflag (`F_EXTERNAL`):** Propagates bitwise during `linkDep` (`sub.flags |= dep.flags & F_EXTERNAL`) so unwatched `computed()` graphs reading `fromExternalSource()` or `col.topK(k)` always observe fresh external snapshots.
 5. **Deterministic Total-Order Collection Index (`@xwire/core/collections`):** `createCollection<T, K>` wraps user `compare(a, b)` with deterministic key tie-breaking (`_totalCmp`) over a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`), paired with `O(1)` Top-K boundary checks and `TopKSignal` (`AtomNode` subclass) so `col.topK(k)` is a first-class reactive signal.
+
+---
+
+## 5. Native Rust Workspace (`crates/`, `crosswire`) & Cross-Language Parity
+
+The pure-Rust workspace under `crates/` (`rustc 1.100.0`, Edition 2024, `#![forbid(unsafe_code)]`, `#![no_std]` + `alloc`, zero external runtime dependencies) mirrors the exact same 2-tier star topology:
+
+| Crate | TS Equivalent | Core Responsibility |
+| :--- | :--- | :--- |
+| `crosswire-core` | `src/core/` | Generational arena `Scope` (`Copy` 8-byte handles), forward-only unwatched links, 5 extension slots + `get_or_init_scope_ext`, deadlock-free `SyncScope` (`Send + Sync`, `std`) |
+| `crosswire-tx` | `src/transactions/` | `OptimisticLayer`, RAII `OptimisticGuard`, zero-flicker atomic `try_settle` (`DropGuard`), detached STM `Draft` |
+| `crosswire-collections` | `src/collections/` | Standalone 2-level Chunked B-Tree + `O(1)` Top-K boundary pruning (single-copy slot arena, zero `T: Clone`) |
+| `crosswire-protocol` | `src/protocol/` + `src/ssr/` | Zero-dep RFC-8259 JSON `WireValue`/`WireCodec`, out-of-order `hydrate`/`dehydrate`, `ExternalSource`, `SyncBridge`, `InspectorHook` |
+| `crosswire` | `src/index.ts` | Feature-gated umbrella facade + `ReactiveCollection` bridge |
+
+- **Cross-language conformance:** Shared vectors in [`spec/conformance.json`](../spec/conformance.json) validate identical optimistic rebase, Top-K ordering/pruning, and JSON wire round-trips across both TypeScript (`tests/conformance.test.ts`) and Rust (`crates/crosswire/tests/conformance.rs`).
+- **Rust engineering & lint guidelines:** See [`docs/RUST-1.100-GUIDELINES.md`](RUST-1.100-GUIDELINES.md).

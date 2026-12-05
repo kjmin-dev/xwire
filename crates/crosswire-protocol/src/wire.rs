@@ -1,5 +1,6 @@
+use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
@@ -18,9 +19,9 @@ pub enum WireValue {
     /// UTF-8 string.
     String(String),
     /// Ordered JSON array.
-    Array(Vec<WireValue>),
+    Array(Vec<Self>),
     /// Deterministic sorted-key JSON object.
-    Object(BTreeMap<String, WireValue>),
+    Object(BTreeMap<String, Self>),
 }
 
 /// Errors produced while decoding a [`WireValue`] into a typed Rust value.
@@ -47,8 +48,7 @@ impl fmt::Display for WireError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for WireError {}
+impl core::error::Error for WireError {}
 
 /// Errors produced by the built-in zero-dependency JSON parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,8 +65,7 @@ impl fmt::Display for JsonError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for JsonError {}
+impl core::error::Error for JsonError {}
 
 /// Bidirectional conversion between a Rust value `T` and [`WireValue`].
 pub trait WireCodec: Sized + 'static {
@@ -131,7 +130,10 @@ impl WireCodec for i32 {
 
 impl WireCodec for u64 {
     #[inline]
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "JSON numbers above i64::MAX must degrade to IEEE-754 f64 per RFC 8259"
+    )]
     fn to_wire(&self) -> WireValue {
         match i64::try_from(*self) {
             Ok(i) => WireValue::Int(i),
@@ -167,11 +169,14 @@ impl WireCodec for f64 {
         WireValue::Float(*self)
     }
     #[inline]
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "JSON integers decode into f64 per IEEE-754 wire semantics"
+    )]
     fn from_wire(value: &WireValue) -> Result<Self, WireError> {
         match value {
             WireValue::Float(v) => Ok(*v),
-            WireValue::Int(i) => Ok(*i as f64),
+            WireValue::Int(i) => Ok(*i as Self),
             _ => Err(WireError::TypeMismatch { expected: "f64" }),
         }
     }
@@ -240,7 +245,7 @@ impl From<f64> for WireValue {
 }
 impl From<&str> for WireValue {
     fn from(v: &str) -> Self {
-        Self::String(v.to_string())
+        Self::String(v.to_owned())
     }
 }
 impl From<String> for WireValue {
@@ -252,7 +257,7 @@ impl From<String> for WireValue {
 impl WireValue {
     /// Returns `&str` if this value is [`WireValue::String`].
     #[inline]
-    pub fn as_str(&self) -> Option<&str> {
+    pub const fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
@@ -261,7 +266,7 @@ impl WireValue {
 
     /// Returns `i64` if this value is [`WireValue::Int`].
     #[inline]
-    pub fn as_i64(&self) -> Option<i64> {
+    pub const fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(i) => Some(*i),
             _ => None,
@@ -270,7 +275,7 @@ impl WireValue {
 
     /// Returns `bool` if this value is [`WireValue::Bool`].
     #[inline]
-    pub fn as_bool(&self) -> Option<bool> {
+    pub const fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
@@ -279,7 +284,7 @@ impl WireValue {
 
     /// Returns `&[WireValue]` if this value is [`WireValue::Array`].
     #[inline]
-    pub fn as_array(&self) -> Option<&[WireValue]> {
+    pub const fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(v) => Some(v.as_slice()),
             _ => None,
@@ -288,7 +293,7 @@ impl WireValue {
 
     /// Returns `&BTreeMap<String, WireValue>` if this value is [`WireValue::Object`].
     #[inline]
-    pub fn as_object(&self) -> Option<&BTreeMap<String, WireValue>> {
+    pub const fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
         match self {
             Self::Object(m) => Some(m),
             _ => None,
@@ -388,7 +393,7 @@ impl JsonParser<'_> {
     fn err(&self, msg: &str) -> JsonError {
         JsonError {
             offset: self.pos,
-            message: msg.to_string(),
+            message: msg.to_owned(),
         }
     }
 

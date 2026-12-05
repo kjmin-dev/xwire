@@ -1,6 +1,7 @@
+use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use core::any::Any;
 use core::cell::RefCell;
 
@@ -45,7 +46,8 @@ impl WireRegistry {
             id,
             Rc::new(|wire: &WireValue| {
                 let typed = T::from_wire(wire)?;
-                Ok(Rc::new(typed) as AnyVal)
+                let val: AnyVal = Rc::new(typed);
+                Ok(val)
             }),
         );
     }
@@ -166,7 +168,7 @@ pub fn hydrate_json(scope: &Scope, json: &str) -> Result<(), JsonError> {
         }
         _ => Err(JsonError {
             offset: 0,
-            message: "hydrated state JSON must be an object".to_string(),
+            message: "hydrated state JSON must be an object".to_owned(),
         }),
     }
 }

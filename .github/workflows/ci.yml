@@ -105,8 +105,16 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
-      - name: Lint workspace (clippy pedantic)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Lint workspace (clippy all/pedantic/nursery/cargo + no_std)
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --no-default-features -- -D warnings
+          cargo clippy -p crosswire --no-default-features --features "core tx collections protocol" -- -D warnings
+
+      - name: Check rustdoc links and warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --all-features --no-deps
 
       - name: Run workspace unit, integration, conformance, and doc tests
         run: |

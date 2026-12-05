@@ -1,7 +1,7 @@
 //! Cross-crate integration tests verifying composition of `crosswire-core`, `crosswire-tx`,
 //! `crosswire-collections`, and `crosswire-protocol` through the 5 zero-cost extension slots.
 
-use std::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crosswire::prelude::*;

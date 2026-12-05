@@ -9,3 +9,22 @@ Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **open state 
 - **`ExternalSource<T>` & `from_external_source()`:** First-class `F_EXTERNAL` reactive signals with unwatched snapshot polling, lazy subscription attachment, stale post-unsubscribe callback protection, and STM read-verify support.
 - **`SyncAdapter` & `SyncBridge`:** Batched local `StatePatch` emission per scope flush, key filtering, remote echo suppression, and remote patch application that automatically rebases active `crosswire-tx` optimistic layers.
 - **`InspectorHook` & `attach_inspector()`:** Zero-cost multiplexed tracing (`WriteTraceEvent`, `ComputeTraceEvent`, `FlushTraceEvent`, `ErrorSource`).
+
+## Quick Start
+
+```rust
+use crosswire_core::Scope;
+use crosswire_protocol::{dehydrate_json, hydratable, hydrate_json};
+
+// Server scope: dehydrate keyed atoms into deterministic JSON
+let server = Scope::new();
+let server_count = hydratable(&server, "count", 42_i64);
+assert_eq!(server.get(server_count), 42);
+let json = dehydrate_json(&server);
+
+// Client scope: out-of-order hydration before atoms are registered
+let client = Scope::new();
+hydrate_json(&client, &json).unwrap();
+let client_count = hydratable(&client, "count", 0_i64);
+assert_eq!(client.get(client_count), 42);
+```

@@ -98,7 +98,7 @@ where
     Cmp: Fn(&T, &T) -> Ordering,
 {
     /// Creates an unfiltered incremental collection with a key extractor and comparator.
-    pub fn new(get_id: IdFn, compare: Cmp) -> Self {
+    pub const fn new(get_id: IdFn, compare: Cmp) -> Self {
         Self::from_parts(get_id, compare, AcceptAll)
     }
 }
@@ -111,8 +111,19 @@ where
     Flt: Fn(&T) -> bool,
 {
     /// Creates a filtered incremental collection.
-    pub fn with_filter(get_id: IdFn, compare: Cmp, filter: Flt) -> Self {
+    pub const fn with_filter(get_id: IdFn, compare: Cmp, filter: Flt) -> Self {
         Self::from_parts(get_id, compare, filter)
+    }
+}
+
+impl<T, K, IdFn, Cmp, Flt> core::fmt::Debug for Collection<T, K, IdFn, Cmp, Flt> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Collection")
+            .field("len", &self.by_id.len())
+            .field("indexed_len", &self.indexed_len)
+            .field("blocks", &self.blocks.len())
+            .field("version", &self.version)
+            .finish_non_exhaustive()
     }
 }
 
@@ -124,7 +135,7 @@ where
     Flt: ItemFilter<T>,
 {
     /// Creates an incremental collection with any [`ItemFilter<T>`] implementation.
-    pub fn from_parts(get_id: IdFn, compare: Cmp, filter: Flt) -> Self {
+    pub const fn from_parts(get_id: IdFn, compare: Cmp, filter: Flt) -> Self {
         Self {
             get_id,
             cmp: compare,
@@ -157,13 +168,13 @@ where
 
     /// Number of items currently passing the filter and present in the sorted block index.
     #[inline]
-    pub fn indexed_len(&self) -> usize {
+    pub const fn indexed_len(&self) -> usize {
         self.indexed_len
     }
 
     /// Monotonic mutation counter incremented on every effective state change.
     #[inline]
-    pub fn version(&self) -> u64 {
+    pub const fn version(&self) -> u64 {
         self.version
     }
 

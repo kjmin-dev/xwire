@@ -1,0 +1,7 @@
+msrv = "1.100"
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+disallowed-methods = [
+  { path = "std::process::exit", reason = "Library crates must never terminate the host process; return Result instead." },
+  { path = "std::process::abort", reason = "Library crates must never abort the host process; return Result instead." },
+]
