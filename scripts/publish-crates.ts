@@ -1,5 +1,6 @@
 // Publishes the five `crosswire*` workspace crates to crates.io in strict dependency order,
-// or runs an offline packaging + local-registry verification rehearsal with `--dry-run`.
+// preferring OIDC Trusted Publishing (`CRATES_OIDC_TOKEN` from `rust-lang/crates-io-auth-action`)
+// and falling back to `CARGO_REGISTRY_TOKEN` only when Trusted Publishing is not yet linked.
 //
 //   node ./scripts/publish-crates.ts [--dry-run]
 //
@@ -124,6 +125,10 @@ function verifyOfflineWorkspacePackaging(): void {
   }
 }
 
+function warn(message: string): void {
+  console.log(process.env.GITHUB_ACTIONS ? `::warning::${message}` : `Warning: ${message}`);
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
@@ -133,12 +138,27 @@ async function main(): Promise<void> {
   const dryRun = values['dry-run'];
   const version = await readWorkspaceVersion(ROOT_DIR);
 
-  const token = process.env.CARGO_REGISTRY_TOKEN;
-  if (!token) {
+  const oidcToken = process.env.CRATES_OIDC_TOKEN || undefined;
+  const fallbackToken = process.env.CARGO_REGISTRY_TOKEN || undefined;
+  const activeToken = oidcToken ?? fallbackToken;
+  if (!activeToken) {
     delete process.env.CARGO_REGISTRY_TOKEN;
   }
-  if (!dryRun && !token) {
-    throw new Error('CARGO_REGISTRY_TOKEN must be set to publish crates to crates.io.');
+
+  if (oidcToken) {
+    console.log('crates.io OIDC Trusted Publishing active (ephemeral token issued).');
+  } else if (fallbackToken) {
+    warn(
+      'crates.io is falling back to CARGO_REGISTRY_TOKEN because OIDC Trusted Publishing did not issue a token. Configure Trusted Publishing (kjmin-dev/xwire, release.yml) on all five crosswire* crates on crates.io.',
+    );
+  } else if (dryRun) {
+    warn(
+      '[dry-run] Neither crates.io OIDC Trusted Publishing nor CARGO_REGISTRY_TOKEN is active; live publish would fail until Trusted Publishing is linked.',
+    );
+  } else {
+    throw new Error(
+      'Cannot publish to crates.io: OIDC Trusted Publishing did not issue a token and CARGO_REGISTRY_TOKEN is not set.',
+    );
   }
 
   console.log(
@@ -161,6 +181,7 @@ async function main(): Promise<void> {
     return;
   }
 
+  const cargoAuthEnv = activeToken ? { CARGO_REGISTRY_TOKEN: activeToken } : undefined;
   for (const crateName of CRATES_IN_ORDER) {
     // oxlint-disable-next-line no-await-in-loop -- crates must publish strictly in dependency order
     if (await isPublished(crateName, version)) {
@@ -168,7 +189,7 @@ async function main(): Promise<void> {
       continue;
     }
     console.log(`Publishing ${crateName}@${version}...`);
-    runCargo(['publish', '--locked', '-p', crateName]);
+    runCargo(['publish', '--locked', '-p', crateName], cargoAuthEnv);
     // oxlint-disable-next-line no-await-in-loop -- wait for index before publishing dependent crates
     await waitForIndex(crateName, version);
   }
