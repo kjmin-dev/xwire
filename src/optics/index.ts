@@ -4,7 +4,7 @@ import {
   ComputedNode,
   ScopeImpl,
   defaultScope,
-  isDepNode,
+  resolveDepNode,
   resolveScope,
   type LiftedWritableSignal,
 } from '../core/internal.ts';
@@ -393,6 +393,17 @@ class FocusedSignal<T extends object, V>
     }
     return (r as LiftedWritableSignal<T>)._lift?.(liftUp);
   }
+
+  _rootSignal(): WritableSignal<any> {
+    const r = this._rt as LiftedWritableSignal<T>;
+    return typeof r._rootSignal === 'function' ? r._rootSignal() : r;
+  }
+
+  _readFromRoot(rootVal: unknown): V {
+    const r = this._rt as LiftedWritableSignal<T>;
+    const parentVal = typeof r._readFromRoot === 'function' ? r._readFromRoot(rootVal) : rootVal;
+    return getAt(parentVal, this._p) as V;
+  }
 }
 
 export function focus<T extends object, const P extends DeepPath<T>>(
@@ -426,7 +437,8 @@ export function focus<T extends object, V = unknown>(
     }
   }
 
-  const sc = isDepNode(root) ? root._scope : (defaultScope as ScopeImpl);
+  const dep = resolveDepNode(root);
+  const sc = dep !== undefined ? dep._scope : (defaultScope as ScopeImpl);
   const sig = new FocusedSignal<T, V>(sc, root, path);
   cache.set(key, sig);
   return sig;

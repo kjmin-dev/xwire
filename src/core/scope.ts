@@ -30,6 +30,7 @@ import type {
   Unsubscribe,
   UnwatchedHook,
   WatchedHook,
+  WritableSignal,
 } from './types.ts';
 
 export type DepNode = AtomNode<any> | ComputedNode<any>;
@@ -62,10 +63,19 @@ export interface AtomExtSlot<T = any> {
   write(atom: AtomNode<T>, next: T | ((prev: T) => T)): void;
 }
 
+export interface DraftStoreTarget<T = any> {
+  readonly _dep: AtomNode<number>;
+  _draftRead(base: 'committed' | 'effective'): T;
+  _draftVersion(base: 'committed' | 'effective'): number;
+  _draftCommit(next: T): void;
+}
+
 export interface DraftInterceptor {
   readAtom<T>(atom: AtomNode<T>): T;
   writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T)): void;
   readComputed<T>(comp: ComputedNode<T>): T;
+  readStore<T>(store: DraftStoreTarget<T>): T;
+  writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void;
 }
 
 export interface ScopeInstrumentation {
@@ -75,6 +85,7 @@ export interface ScopeInstrumentation {
     nextBase: unknown,
     prevBaseVer: number,
   ) => void;
+  onStoreWrite?: (store: DraftStoreTarget<any>, prevBase: unknown, nextBase: unknown) => void;
   onCompute?: (comp: ComputedNode<any>, changed: boolean, durationMs: number) => void;
   onFlush?: (effectCount: number) => void;
   onError?: (err: unknown, source: 'compute' | 'effect' | 'flushHook') => void;
@@ -616,8 +627,15 @@ function subscribeSignal<T>(
   listener: Subscriber<T>,
 ): Unsubscribe {
   if (scope._batchDepth < 0) return noop;
-  const target: DepNode =
-    sig instanceof BaseNode ? (sig as DepNode) : new ComputedNode<T>(scope, () => sig.get());
+  let target: DepNode;
+  if (sig instanceof BaseNode) {
+    target = sig as DepNode;
+  } else {
+    const dep = resolveDepNode(sig);
+    const sigScope = dep !== undefined ? dep._scope : scope;
+    if (sigScope._batchDepth < 0) return noop;
+    target = new ComputedNode<T>(sigScope, () => sig.get());
+  }
   const sc = target._scope;
   if (sc._batchDepth < 0) return noop;
 
@@ -742,6 +760,15 @@ export function isDepNode(sig: unknown): sig is DepNode {
   return sig instanceof BaseNode;
 }
 
+export function resolveDepNode(sig: unknown): DepNode | undefined {
+  if (sig instanceof BaseNode) return sig as DepNode;
+  if (typeof sig === 'object' && sig !== null) {
+    const dep = (sig as { _dep?: unknown })._dep;
+    if (dep instanceof BaseNode) return dep as DepNode;
+  }
+  return undefined;
+}
+
 export class ScopeImpl implements ReactiveScope {
   declare readonly mode: ScopeMode;
   declare _batchDepth: number;
@@ -753,7 +780,7 @@ export class ScopeImpl implements ReactiveScope {
   declare _hk: WeakMap<DepNode, HookEntry> | undefined;
   declare _draft: DraftInterceptor | undefined;
   declare _flushHooks: Set<() => void> | undefined;
-  declare _keyed: Map<string, AtomNode<any>> | undefined;
+  declare _keyed: Map<string, WritableSignal<any>> | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
   declare _inst: ScopeInstrumentation | undefined;
   declare _dp: number;
@@ -850,9 +877,11 @@ export function untracked<R>(fn: () => R, scope?: ReactiveScope): R {
 }
 
 export function onWatched(sig: ReadableSignal<any>, listener: WatchedHook): Unsubscribe {
-  return sig instanceof BaseNode ? addHook(sig as DepNode, listener, 0) : noop;
+  const dep = resolveDepNode(sig);
+  return dep !== undefined ? addHook(dep, listener, 0) : noop;
 }
 
 export function onUnwatched(sig: ReadableSignal<any>, listener: UnwatchedHook): Unsubscribe {
-  return sig instanceof BaseNode ? addHook(sig as DepNode, listener, 1) : noop;
+  const dep = resolveDepNode(sig);
+  return dep !== undefined ? addHook(dep, listener, 1) : noop;
 }

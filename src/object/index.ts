@@ -7,6 +7,7 @@ import {
   flushScope,
   propagate,
   resolveScope,
+  type DraftStoreTarget,
 } from '../core/internal.ts';
 import type { Atom, EqualityFn, ReactiveScope, Subscriber, Unsubscribe } from '../core/types.ts';
 
@@ -183,14 +184,53 @@ function getSelectorProxy<T extends Record<string, any>>(s: ObjectStoreImpl<T>):
   return px;
 }
 
+function hasActiveIntents<T extends Record<string, any>>(s: ObjectStoreImpl<T>): boolean {
+  const as = s._as;
+  for (let i = 0; i < as.length; i++) {
+    const ext = as[i]!._ext;
+    if (ext !== undefined && ext.intents !== undefined && ext.intents.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl<T>): T {
+  if (!hasActiveIntents(s)) {
+    s._sh = true;
+    return s._d;
+  }
+  const copy = { ...s._d } as Record<PropertyKey, unknown>;
+  const ks = s._ks;
+  const as = s._as;
+  for (let i = 0; i < as.length; i++) {
+    const a = as[i]!;
+    const ext = a._ext;
+    if (ext !== undefined && ext.intents !== undefined && ext.intents.length > 0) {
+      writeProp(copy, ks[i]!, ext.baseVal);
+    }
+  }
+  return copy as T;
+}
+
 function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next: T): void {
   const prev = s._d;
   if (Object.is(prev, next)) return;
+  const onSW = s._sc._inst?.onStoreWrite;
+  const prevSnap = onSW !== undefined ? readCommittedSnapshot(s) : undefined;
   s._d = next;
   s._sh = true;
+  s._cv++;
 
   const len = s._ks.length;
   if (len === 0) {
+    if (onSW !== undefined) {
+      s._sc.batch(() => {
+        bumpRoot(s);
+        onSW(s, prevSnap, next);
+      });
+      return;
+    }
     bumpRoot(s);
     return;
   }
@@ -227,14 +267,18 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
       s._sy = false;
     }
     bumpRoot(s);
+    if (onSW !== undefined) onSW(s, prevSnap, next);
   });
 }
 
-class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
+class ObjectStoreImpl<T extends Record<string, any>>
+  implements ObjectStore<T>, DraftStoreTarget<T>
+{
   declare _sc: ScopeImpl;
   declare _d: T;
   declare _sh: boolean;
   declare _rv: AtomNode<number>;
+  declare _cv: number;
   declare _ks: (string | symbol)[];
   declare _as: AtomNode<any>[];
   declare _ki: Map<string | symbol, number>;
@@ -249,6 +293,7 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
     this._d = initial;
     this._sh = true;
     this._rv = sc.atom(0);
+    this._cv = 0;
     this._ks = [];
     this._as = [];
     this._ki = new Map();
@@ -259,22 +304,63 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
     this._sy = false;
   }
 
+  get _dep(): AtomNode<number> {
+    return this._rv;
+  }
+
+  _draftRead(base: 'committed' | 'effective'): T {
+    if (base === 'committed') return readCommittedSnapshot(this);
+    this._sh = true;
+    return this._d;
+  }
+
+  _draftVersion(base: 'committed' | 'effective'): number {
+    return base === 'effective' ? this._rv._version : this._cv;
+  }
+
+  _draftCommit(next: T): void {
+    applyFullSet(this, next);
+  }
+
   get(): T {
+    const d = this._sc._draft;
+    if (d !== undefined) return d.readStore(this);
     this._rv.get();
     this._sh = true;
     return this._d;
   }
 
   set(next: T | ((prev: T) => T)): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      d.writeStore(this, next);
+      return;
+    }
     const val = typeof next === 'function' ? next(this._d) : next;
     applyFullSet(this, val);
   }
 
   setValue(value: T): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      d.writeStore(this, value, true);
+      return;
+    }
     applyFullSet(this, value);
   }
 
   setKey<K extends keyof T>(key: K, value: T[K]): void {
+    const d = this._sc._draft;
+    if (d !== undefined) {
+      const dk = normKey(key);
+      d.writeStore(this, (prev) => {
+        if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
+        const copy = { ...prev } as Record<PropertyKey, unknown>;
+        writeProp(copy, dk, value);
+        return copy as T;
+      });
+      return;
+    }
     const k = normKey(key);
     let atom: AtomNode<any> | undefined;
     if (this._la !== undefined && this._lk === k) {
@@ -292,14 +378,19 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
       const hadKey = Object.hasOwn(this._d, k);
       atom.setValue(value);
       if (!hadKey && value === undefined && !Object.hasOwn(this._d, k)) {
+        const onSW = this._sc._inst?.onStoreWrite;
+        const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
         if (this._sh) {
           this._d = { ...this._d };
           this._sh = false;
         }
         writeProp(this._d, k, undefined);
+        this._cv++;
+        const nextSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
         this._sc.batch(() => {
           emitAtom(atom, atom._val);
           bumpRoot(this);
+          if (onSW !== undefined) onSW(this, prevSnap, nextSnap);
         });
       }
       return;
@@ -308,20 +399,30 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
     const prev = (this._d as any)[k];
     const hadKey = Object.hasOwn(this._d, k);
     if (Object.is(prev, value) && hadKey) return;
+    const onSW = this._sc._inst?.onStoreWrite;
+    const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
     if (this._sh) {
       this._d = { ...this._d };
       this._sh = false;
     }
     writeProp(this._d, k, value);
+    this._cv++;
+    const nextSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
 
     if (atom !== undefined) {
       const rv = this._rv;
       const notifyPresence = !hadKey && Object.is(atom._val, value);
-      if (rv._subs !== undefined) {
+      if (rv._subs !== undefined || onSW !== undefined) {
         this._sc.batch(() => {
           if (notifyPresence) emitAtom(atom, value);
           else atom.setValue(value);
-          emitAtom(rv, rv._val + 1);
+          if (rv._subs !== undefined) {
+            emitAtom(rv, rv._val + 1);
+          } else {
+            rv._val++;
+            rv._version++;
+          }
+          if (onSW !== undefined) onSW(this, prevSnap, nextSnap);
         });
       } else {
         rv._val++;
@@ -332,6 +433,13 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
       return;
     }
 
+    if (onSW !== undefined) {
+      this._sc.batch(() => {
+        bumpRoot(this);
+        onSW(this, prevSnap, nextSnap);
+      });
+      return;
+    }
     bumpRoot(this);
   }
 
@@ -342,6 +450,18 @@ class ObjectStoreImpl<T extends Record<string, any>> implements ObjectStore<T> {
     if (ext.onValueChange === undefined) {
       ext.onValueChange = (a, nextEff) => {
         syncFieldChange(this, k, a, nextEff);
+      };
+    }
+    if (ext.onBaseChange === undefined) {
+      ext.onBaseChange = (_a, prevBase) => {
+        if (this._sy) return;
+        this._cv++;
+        const onSW = this._sc._inst?.onStoreWrite;
+        if (onSW === undefined) return;
+        const nextSnap = readCommittedSnapshot(this);
+        const prevSnap = { ...nextSnap } as Record<PropertyKey, unknown>;
+        writeProp(prevSnap, k, prevBase);
+        onSW(this, prevSnap, nextSnap);
       };
     }
     return atom;

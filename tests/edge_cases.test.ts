@@ -1,10 +1,25 @@
 import assert from 'node:assert/strict';
-import { createScope, type Atom } from '../src/index.ts';
+import {
+  createScope,
+  onUnwatched,
+  onWatched,
+  subscribe,
+  type Atom,
+  type WritableSignal,
+} from '../src/index.ts';
+import type { AtomNode, Link, ScopeImpl } from '../src/core/internal.ts';
+import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
 import { StmConflictError, createDraft, createOptimisticLayer } from '../src/transactions/index.ts';
 import { createAtomMap, focus, type DeepPath, type DeepValue } from '../src/optics/index.ts';
 import { createObjectStore } from '../src/object/index.ts';
 import { createDeepStore } from '../src/compat/index.ts';
 import { createCollection } from '../src/collections/index.ts';
+
+function subLinkCount(node: unknown): number {
+  let n = 0;
+  for (let l: Link | undefined = (node as AtomNode<unknown>)._subs; l; l = l.b) n++;
+  return n;
+}
 
 type AssertExact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
@@ -388,8 +403,301 @@ function testObjectAndCompatEdgeCases(): void {
   assert.strictEqual(rootNode._ch, undefined);
 }
 
+function testScopedStoreInteropDraftAndHydratable(): void {
+  // 1) Scoped ObjectStore & DeepStore with focus(), top-level subscribe(), onWatched/onUnwatched
+  const sc = createScope();
+  const obj = createObjectStore(sc, { user: { name: 'Ada' }, count: 1 });
+  const deep = createDeepStore(sc, { user: { name: 'Ada' }, count: 1 });
+
+  const objDep = (obj as unknown as { _dep: AtomNode<number> })._dep;
+  const deepDep = (deep as unknown as { _dep: AtomNode<number> })._dep;
+
+  const objHookEvents: string[] = [];
+  const deepHookEvents: string[] = [];
+  const uObjW = onWatched(obj, () => {
+    objHookEvents.push('watched');
+    return () => {
+      objHookEvents.push('cleanup');
+    };
+  });
+  const uObjU = onUnwatched(obj, () => {
+    objHookEvents.push('unwatched');
+  });
+  const uDeepW = onWatched(deep, () => {
+    deepHookEvents.push('watched');
+    return () => {
+      deepHookEvents.push('cleanup');
+    };
+  });
+  const uDeepU = onUnwatched(deep, () => {
+    deepHookEvents.push('unwatched');
+  });
+
+  const objLens = focus(obj, 'user', 'name');
+  const nestedObjLens = focus(focus(obj, 'user'), 'name');
+  const deepLens = focus(deep, 'user', 'name');
+  assert.strictEqual(objLens.get(), 'Ada');
+  assert.strictEqual(nestedObjLens.get(), 'Ada');
+  assert.strictEqual(deepLens.get(), 'Ada');
+
+  const objLensSeen: string[] = [];
+  const nestedObjLensSeen: string[] = [];
+  const objTopSeen: { user: { name: string }; count: number }[] = [];
+  const deepLensSeen: string[] = [];
+  const deepTopSeen: { user: { name: string }; count: number }[] = [];
+
+  const uObjLens = objLens.subscribe((v) => objLensSeen.push(v));
+  const uNestedObjLens = nestedObjLens.subscribe((v) => nestedObjLensSeen.push(v));
+  const uObjTop = subscribe(obj, (v) => objTopSeen.push(v));
+  const uDeepLens = deepLens.subscribe((v) => deepLensSeen.push(v));
+  const uDeepTop = subscribe(deep, (v) => deepTopSeen.push(v));
+
+  assert.deepStrictEqual(objHookEvents, ['watched']);
+  assert.deepStrictEqual(deepHookEvents, ['watched']);
+
+  // Unrelated field update triggers root subscribe but early-cuts off focus lens
+  obj.setKey('count', 2);
+  deep.setKey('count', 2);
+  assert.deepStrictEqual(objLensSeen, []);
+  assert.deepStrictEqual(nestedObjLensSeen, []);
+  assert.deepStrictEqual(deepLensSeen, []);
+  assert.strictEqual(objTopSeen.length, 1);
+  assert.strictEqual(objTopSeen[0]!.count, 2);
+  assert.strictEqual(deepTopSeen.length, 1);
+  assert.strictEqual(deepTopSeen[0]!.count, 2);
+
+  // Relevant update notifies focus lens + root subscribe with immutable prior snapshots
+  obj.setKey('user', { name: 'Grace' });
+  deep.setKey('user', { name: 'Grace' });
+  assert.strictEqual(objLens.get(), 'Grace');
+  assert.strictEqual(nestedObjLens.get(), 'Grace');
+  assert.strictEqual(deepLens.get(), 'Grace');
+  assert.deepStrictEqual(objLensSeen, ['Grace']);
+  assert.deepStrictEqual(nestedObjLensSeen, ['Grace']);
+  assert.deepStrictEqual(deepLensSeen, ['Grace']);
+  assert.strictEqual(objTopSeen[0]!.user.name, 'Ada'); // prior snapshot stayed immutable
+  assert.strictEqual(objTopSeen[1]!.user.name, 'Grace');
+
+  // Writeback through lens updates backing scoped store
+  objLens.set('Linus');
+  deepLens.set('Linus');
+  assert.strictEqual(obj.get().user.name, 'Linus');
+  assert.strictEqual(deep.get().user.name, 'Linus');
+  assert.deepStrictEqual(objLensSeen, ['Grace', 'Linus']);
+  assert.deepStrictEqual(nestedObjLensSeen, ['Grace', 'Linus']);
+  assert.deepStrictEqual(deepLensSeen, ['Grace', 'Linus']);
+
+  uObjLens();
+  uNestedObjLens();
+  uObjTop();
+  uDeepLens();
+  uDeepTop();
+  assert.strictEqual(subLinkCount(objDep), 0);
+  assert.strictEqual(subLinkCount(deepDep), 0);
+  assert.deepStrictEqual(objHookEvents, ['watched', 'cleanup', 'unwatched']);
+  assert.deepStrictEqual(deepHookEvents, ['watched', 'cleanup', 'unwatched']);
+  uObjW();
+  uObjU();
+  uDeepW();
+  uDeepU();
+
+  // Top-level subscribe() on SSR-scoped stores must remain strict no-ops
+  const ssrScope = createScope({ mode: 'ssr' });
+  const ssrObj = createObjectStore(ssrScope, { a: 1 });
+  const ssrDeep = createDeepStore(ssrScope, { a: 1 });
+  let ssrCalls = 0;
+  const uSsrObj = subscribe(ssrObj, () => {
+    ssrCalls++;
+  });
+  const uSsrDeep = subscribe(ssrDeep, () => {
+    ssrCalls++;
+  });
+  ssrObj.setKey('a', 2);
+  ssrDeep.setKey('a', 2);
+  assert.strictEqual(ssrCalls, 0);
+  assert.strictEqual(subLinkCount((ssrObj as unknown as { _dep: AtomNode<number> })._dep), 0);
+  assert.strictEqual(subLinkCount((ssrDeep as unknown as { _dep: AtomNode<number> })._dep), 0);
+  uSsrObj();
+  uSsrDeep();
+
+  // 2) createDraft() isolation, discard, commit, and STM verifyReads for ObjectStore & DeepStore
+  const draftObj = createObjectStore(sc, { user: { name: 'Ada' }, count: 10 });
+  const draftDeep = createDeepStore(sc, { user: { name: 'Ada' }, count: 10 });
+  const draftObjLens = focus(draftObj, 'user', 'name');
+  const draftDeepSel = draftDeep.select((s) => `${s.user.name}:${s.count}`);
+
+  // Discard isolates all store mutations (set, setKey, focus lens)
+  const d1 = createDraft(sc);
+  d1.set(draftObj, { user: { name: 'DraftObj' }, count: 99 });
+  d1.run(() => {
+    draftObj.setKey('count', 100);
+    draftDeep.setKey('count', 200);
+  });
+  d1.set(draftObjLens, 'LensDraft');
+  assert.deepStrictEqual(d1.get(draftObj), { user: { name: 'LensDraft' }, count: 100 });
+  assert.strictEqual(d1.get(draftObjLens), 'LensDraft');
+  assert.strictEqual(d1.get(draftDeep).count, 200);
+  assert.strictEqual(d1.get(draftDeepSel), 'Ada:200');
+  // Live stores remain completely untouched while draft is open
+  assert.deepStrictEqual(draftObj.get(), { user: { name: 'Ada' }, count: 10 });
+  assert.deepStrictEqual(draftDeep.get(), { user: { name: 'Ada' }, count: 10 });
+  d1.discard();
+  assert.deepStrictEqual(draftObj.get(), { user: { name: 'Ada' }, count: 10 });
+  assert.deepStrictEqual(draftDeep.get(), { user: { name: 'Ada' }, count: 10 });
+
+  // Commit applies atomically and notifies subscribers
+  const dObjNotifs: number[] = [];
+  const dDeepNotifs: number[] = [];
+  const uDObj = draftObj.subscribeField(
+    (s) => s.count,
+    (v) => dObjNotifs.push(v),
+  );
+  const uDDeep = draftDeep.subscribeField(
+    (s) => s.count,
+    (v) => dDeepNotifs.push(v),
+  );
+
+  const d2 = createDraft(sc);
+  assert.strictEqual(d2.get(draftObj).count, 10);
+  assert.strictEqual(d2.get(draftDeep).count, 10);
+  d2.run(() => {
+    draftObj.setKey('count', 11);
+    draftDeep.setKey('count', 12);
+  });
+  d2.commit({ verifyReads: true });
+  assert.strictEqual(draftObj.get().count, 11);
+  assert.strictEqual(draftDeep.get().count, 12);
+  assert.deepStrictEqual(dObjNotifs, [11]);
+  assert.deepStrictEqual(dDeepNotifs, [12]);
+
+  // STM verifyReads detects concurrent live mutation on ObjectStore and DeepStore
+  const d3 = createDraft(sc);
+  assert.strictEqual(d3.get(draftObj).count, 11);
+  d3.set(draftObj, { user: { name: 'Conflicted' }, count: 999 });
+  draftObj.setKey('count', 15);
+  assert.throws(() => d3.commit({ verifyReads: true }), StmConflictError);
+  assert.strictEqual(draftObj.get().count, 15);
+
+  const d4 = createDraft(sc);
+  assert.strictEqual(d4.get(draftDeepSel), 'Ada:12');
+  d4.set(draftDeep, { user: { name: 'Conflicted' }, count: 999 });
+  draftDeep.setKey('count', 25);
+  assert.throws(() => d4.commit({ verifyReads: true }), StmConflictError);
+  assert.strictEqual(draftDeep.get().count, 25);
+
+  // Committed vs effective Draft base with active OptimisticLayer on ObjectStore.field()
+  const countField = draftObj.field('count');
+  const optLayer = createOptimisticLayer(sc);
+  optLayer.update(countField, (n) => n + 100); // committed: 15, effective: 115
+  assert.strictEqual(draftObj.get().count, 115);
+
+  const dCommitted = createDraft(sc, { base: 'committed' });
+  const dEffective = createDraft(sc, { base: 'effective' });
+  assert.strictEqual(dCommitted.get(draftObj).count, 15);
+  assert.strictEqual(dEffective.get(draftObj).count, 115);
+
+  dCommitted.run(() => draftObj.setKey('user', { name: 'Grace' }));
+  dEffective.run(() => draftObj.setKey('user', { name: 'StaleEffective' }));
+
+  // Reverting ONLY the optimistic layer must conflict effective draft, NOT committed draft
+  optLayer.revert();
+  assert.strictEqual(draftObj.get().count, 15);
+  assert.throws(() => dEffective.commit({ verifyReads: true }), StmConflictError);
+  dCommitted.commit({ verifyReads: true });
+  assert.strictEqual(draftObj.get().user.name, 'Grace');
+  assert.strictEqual(draftObj.get().count, 15);
+
+  uDObj();
+  uDDeep();
+
+  // 3) hydratable(signal, key) with ObjectStore, DeepStore, focus(), and custom WritableSignal
+  const srv = createScope({ mode: 'ssr' });
+  const srvObj = hydratable(createObjectStore(srv, { theme: 'light', n: 1 }), 'obj');
+  const srvDeep = hydratable(createDeepStore(srv, { nested: { flag: false } }), 'deep');
+  const srvRoot = srv.atom({ profile: { name: 'Init' } });
+  const srvLens = hydratable(focus(srvRoot, 'profile', 'name'), 'userName');
+
+  let customSrvVal = 'srv-0';
+  const srvCustom: WritableSignal<string> = {
+    get: () => customSrvVal,
+    set: (next) => {
+      customSrvVal = typeof next === 'function' ? next(customSrvVal) : next;
+    },
+  };
+  hydratable(srvCustom, 'custom', { scope: srv });
+
+  srvObj.setKey('theme', 'dark');
+  srvDeep.setKey('nested', { flag: true });
+  srvLens.set('Ada');
+  srvCustom.set('srv-1');
+
+  const payload = dehydrate(srv);
+  assert.deepStrictEqual(payload, {
+    obj: { theme: 'dark', n: 1 },
+    deep: { nested: { flag: true } },
+    userName: 'Ada',
+    custom: 'srv-1',
+  });
+
+  // Out-of-order client hydration BEFORE registering stores/lenses
+  const cli = createScope();
+  hydrate(cli, payload);
+  assert.strictEqual((cli as ScopeImpl)._hydrated?.size, 4);
+
+  const cliObj = hydratable(createObjectStore(cli, { theme: 'light', n: 0 }), 'obj');
+  const cliDeep = hydratable(createDeepStore(cli, { nested: { flag: false } }), 'deep');
+  const cliRoot = cli.atom({ profile: { name: '' } });
+  const cliLens = hydratable(focus(cliRoot, 'profile', 'name'), 'userName');
+  let customCliVal = 'cli-0';
+  const cliCustom: WritableSignal<string> = {
+    get: () => customCliVal,
+    set: (next) => {
+      customCliVal = typeof next === 'function' ? next(customCliVal) : next;
+    },
+  };
+  hydratable(cliCustom, 'custom', { scope: cli });
+
+  assert.strictEqual((cli as ScopeImpl)._hydrated, undefined);
+  assert.deepStrictEqual(cliObj.get(), { theme: 'dark', n: 1 });
+  assert.deepStrictEqual(cliDeep.get(), { nested: { flag: true } });
+  assert.strictEqual(cliLens.get(), 'Ada');
+  assert.strictEqual(cliRoot.get().profile.name, 'Ada');
+  assert.strictEqual(cliCustom.get(), 'srv-1');
+
+  // dehydrate() excludes active optimistic overlays on both ObjectStore.field() and focus()
+  const cliLayer = createOptimisticLayer(cli);
+  cliLayer.update(cliObj.field('n'), (n) => n + 50);
+  cliLayer.update(cliLens, () => 'OptimisticName');
+  assert.strictEqual(cliObj.get().n, 51);
+  assert.strictEqual(cliLens.get(), 'OptimisticName');
+  assert.deepStrictEqual(dehydrate(cli), {
+    obj: { theme: 'dark', n: 1 },
+    deep: { nested: { flag: true } },
+    userName: 'Ada',
+    custom: 'srv-1',
+  });
+
+  // In-order hydrate() updates committed base and rebases active optimistic overlays
+  hydrate(cli, {
+    obj: { theme: 'solarized', n: 10 },
+    deep: { nested: { flag: false } },
+    userName: 'Grace',
+  });
+  assert.strictEqual(cliObj.get().theme, 'solarized');
+  assert.strictEqual(cliObj.get().n, 60); // 10 + 50 optimistic rebase
+  assert.strictEqual(cliDeep.get().nested.flag, false);
+  assert.strictEqual(cliLens.get(), 'OptimisticName'); // optimistic intent still layered
+  cliLayer.revert();
+  assert.strictEqual(cliObj.get().n, 10);
+  assert.strictEqual(cliLens.get(), 'Grace');
+
+  // Invalid non-signal still throws TypeError
+  assert.throws(() => hydratable({} as unknown as WritableSignal<number>, 'bad'), TypeError);
+}
+
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
   testObjectAndCompatEdgeCases();
+  testScopedStoreInteropDraftAndHydratable();
 }

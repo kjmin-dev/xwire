@@ -4,6 +4,8 @@ import { renderToString } from 'react-dom/server';
 import { Window } from 'happy-dom';
 import { createScope, defaultScope, type Atom, type ReactiveScope } from '../src/index.ts';
 import type { AtomNode, Link } from '../src/core/internal.ts';
+import { createObjectStore } from '../src/object/index.ts';
+import { createDeepStore } from '../src/compat/index.ts';
 import {
   ScopeProvider,
   SelectorStabilizer,
@@ -249,7 +251,28 @@ async function testClientHooksWithDom(): Promise<void> {
     assert.strictEqual(container.textContent, 'search-term:false');
     assert.ok(seenDeferred.some((entry) => entry.value === 'search-term'));
 
-    // 4) Unmounting cleans up ALL signal subscriptions (zero leaked links)
+    // 4) Scoped ObjectStore & DeepStore work with useSignal / useSelector even without ScopeProvider
+    const scopedObj = createObjectStore(sc1, { label: 'obj-1', extra: 0 });
+    const scopedDeep = createDeepStore(sc1, { nested: { label: 'deep-1' }, extra: 0 });
+
+    function ScopedStoresWithoutProviderView(): ReactElement {
+      const objSnap = useSignal(scopedObj);
+      const deepLabel = useSelector(scopedDeep, (s) => s.nested.label);
+      return createElement('span', { id: 'stores' }, `${objSnap.label}|${deepLabel}`);
+    }
+
+    await act(async () => {
+      root.render(createElement(ScopedStoresWithoutProviderView));
+    });
+    assert.strictEqual(container.textContent, 'obj-1|deep-1');
+
+    await act(async () => {
+      scopedObj.setKey('label', 'obj-2');
+      scopedDeep.setKey('nested', { label: 'deep-2' });
+    });
+    assert.strictEqual(container.textContent, 'obj-2|deep-2');
+
+    // 5) Unmounting cleans up ALL signal subscriptions (zero leaked links)
     await act(async () => {
       root.unmount();
     });
@@ -257,6 +280,8 @@ async function testClientHooksWithDom(): Promise<void> {
     assert.strictEqual(subLinkCount(doubled), 0);
     assert.strictEqual(subLinkCount(profile), 0);
     assert.strictEqual(subLinkCount(query), 0);
+    assert.strictEqual(subLinkCount((scopedObj as unknown as { _dep: AtomNode<number> })._dep), 0);
+    assert.strictEqual(subLinkCount((scopedDeep as unknown as { _dep: AtomNode<number> })._dep), 0);
   } finally {
     for (const key of domKeys) {
       const desc = savedDescriptors.get(key);

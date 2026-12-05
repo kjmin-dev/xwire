@@ -1,10 +1,10 @@
 import {
-  AtomNode,
   ScopeImpl,
-  getCommittedValue,
-  registerKeyedAtom,
+  readSignalCommitted,
+  registerKeyedSignal,
+  resolveDepNode,
   resolveScope,
-  writeAtomBase,
+  writeSignalBase,
 } from '../core/internal.ts';
 import type { Atom, AtomOptions, ReactiveScope, WritableSignal } from '../core/types.ts';
 
@@ -14,13 +14,21 @@ export interface HydratableOptions<T> extends Omit<AtomOptions<T>, 'key'> {
   scope?: ReactiveScope;
 }
 
+export interface HydratableSignalOptions {
+  scope?: ReactiveScope;
+}
+
 export function hydratable<T>(key: string, initial: T, options?: HydratableOptions<T>): Atom<T>;
-export function hydratable<T, S extends WritableSignal<T>>(signal: S, key: string): S;
+export function hydratable<S extends WritableSignal<any>>(
+  signal: S,
+  key: string,
+  options?: HydratableSignalOptions,
+): S;
 export function hydratable<T>(
-  keyOrSignal: string | WritableSignal<T>,
+  keyOrSignal: string | WritableSignal<any>,
   initialOrKey: T | string,
   options?: HydratableOptions<T>,
-): Atom<T> | WritableSignal<T> {
+): Atom<T> | WritableSignal<any> {
   if (typeof keyOrSignal === 'string') {
     const sc = resolveScope(options?.scope);
     const atomOpts: AtomOptions<T> =
@@ -35,11 +43,23 @@ export function hydratable<T>(
     return sc.atom(initialOrKey as T, atomOpts);
   }
   const key = initialOrKey as string;
-  if (keyOrSignal instanceof AtomNode) {
-    registerKeyedAtom(keyOrSignal._scope, key, keyOrSignal);
+  if (
+    typeof keyOrSignal === 'object' &&
+    keyOrSignal !== null &&
+    typeof keyOrSignal.get === 'function' &&
+    typeof keyOrSignal.set === 'function'
+  ) {
+    const dep = resolveDepNode(keyOrSignal);
+    const sc =
+      options?.scope !== undefined
+        ? resolveScope(options.scope)
+        : dep !== undefined
+          ? dep._scope
+          : resolveScope();
+    registerKeyedSignal(sc, key, keyOrSignal);
     return keyOrSignal;
   }
-  throw new TypeError('[@xwire/core/ssr] hydratable() expects a key string or an Atom');
+  throw new TypeError('[@xwire/core/ssr] hydratable() expects a key string or a WritableSignal');
 }
 
 export function dehydrate(scope?: ReactiveScope): HydratedState {
@@ -47,8 +67,8 @@ export function dehydrate(scope?: ReactiveScope): HydratedState {
   const out: HydratedState = {};
   const keyed = sc._keyed;
   if (keyed !== undefined) {
-    for (const [k, atom] of keyed) {
-      const val = getCommittedValue(atom);
+    for (const [k, sig] of keyed) {
+      const val = readSignalCommitted(sc, sig);
       if (k === '__proto__') {
         Object.defineProperty(out, k, {
           value: val,
@@ -81,13 +101,13 @@ export function hydrate(
       const k = keys[i]!;
       if (!Object.hasOwn(data, k)) continue;
       const val = data[k];
-      const atom = keyed?.get(k);
-      if (atom !== undefined) {
+      const sig = keyed?.get(k);
+      if (sig !== undefined) {
         const hyd = sc._hydrated;
         if (hyd !== undefined && hyd.delete(k) && hyd.size === 0) {
           sc._hydrated = undefined;
         }
-        writeAtomBase(atom, val);
+        writeSignalBase(sc, sig, val);
       } else {
         (sc._hydrated ??= new Map()).set(k, val);
       }
