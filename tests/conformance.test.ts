@@ -2,12 +2,17 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createScope } from '../src/index.ts';
 import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
-import { createOptimisticLayer, type OptimisticLayer } from '../src/transactions/index.ts';
+import {
+  StmConflictError,
+  createDraft,
+  createOptimisticLayer,
+  type OptimisticLayer,
+} from '../src/transactions/index.ts';
 import { createCollection } from '../src/collections/index.ts';
 import type { StatePatch } from '../src/protocol/index.ts';
 
 interface OptimisticOp {
-  op: 'layer_add' | 'server_set' | 'layer_revert' | 'layer_settle' | 'assert';
+  op: 'layer_add' | 'server_set' | 'layer_revert' | 'layer_settle' | 'layer_settle_fail' | 'assert';
   layer?: string;
   delta?: number;
   mul?: number;
@@ -20,6 +25,18 @@ interface OptimisticCase {
   name: string;
   initial: number;
   ops: OptimisticOp[];
+}
+
+interface StmDraftCase {
+  name: string;
+  initial: number;
+  optimisticDelta: number;
+  expectedCommittedRead: number;
+  expectedEffectiveRead: number;
+  draftWriteDelta: number;
+  concurrentServerWrite: number;
+  expectedAfterConflictEffective: number;
+  expectedAfterCleanCommitEffective: number;
 }
 
 interface CollectionRow {
@@ -47,10 +64,12 @@ interface CollectionCase {
 interface ConformanceSpec {
   version: number;
   optimisticRebaseCases: OptimisticCase[];
+  stmDraftCases: StmDraftCase[];
   collectionTopKCases: CollectionCase[];
   wireFixtures: {
     hydratedJson: string;
     statePatchesJson: string;
+    nestedEscapedJson: string;
   };
 }
 
@@ -86,13 +105,67 @@ export function test20CrossLanguageConformanceSpec(): void {
       } else if (op.op === 'layer_settle') {
         const sv = op.serverValue!;
         layers.get(op.layer!)!.settle(() => a.set(sv));
+      } else if (op.op === 'layer_settle_fail') {
+        const sv = op.serverValue!;
+        assert.throws(() => {
+          layers.get(op.layer!)!.settle(() => {
+            a.set(sv);
+            throw new Error('simulated server failure');
+          });
+        }, /simulated server failure/);
       } else if (op.op === 'assert') {
         assert.strictEqual(a.get(), op.expected, `conformance optimistic case '${tc.name}'`);
       }
     }
   }
 
-  // 2. Deterministic Filtered + Sorted Top-K Collection vectors
+  // 2. STM Draft Base Modes & Read-Set Conflict Detection vectors
+  for (const tc of spec.stmDraftCases) {
+    const scope = createScope();
+    const a = scope.atom(tc.initial);
+    const layer = createOptimisticLayer(scope);
+    layer.update(a, (v) => v + tc.optimisticDelta);
+
+    const committedDraft = createDraft(scope, { base: 'committed' });
+    const effectiveDraft = createDraft(scope, { base: 'effective' });
+    assert.strictEqual(
+      committedDraft.get(a),
+      tc.expectedCommittedRead,
+      `conformance stm '${tc.name}' committed read`,
+    );
+    assert.strictEqual(
+      effectiveDraft.get(a),
+      tc.expectedEffectiveRead,
+      `conformance stm '${tc.name}' effective read`,
+    );
+    effectiveDraft.discard();
+
+    committedDraft.set(a, committedDraft.get(a) + tc.draftWriteDelta);
+    // Concurrent server write invalidates committedDraft's read-set
+    a.set(tc.concurrentServerWrite);
+    assert.throws(
+      () => committedDraft.commit({ verifyReads: true }),
+      StmConflictError,
+      `conformance stm '${tc.name}' conflict`,
+    );
+    assert.strictEqual(
+      a.get(),
+      tc.expectedAfterConflictEffective,
+      `conformance stm '${tc.name}' effective value after conflict`,
+    );
+
+    // Clean verified commit succeeds and rebases active optimistic layer on top
+    const cleanDraft = createDraft(scope, { base: 'committed' });
+    cleanDraft.set(a, cleanDraft.get(a) + tc.draftWriteDelta);
+    cleanDraft.commit({ verifyReads: true });
+    assert.strictEqual(
+      a.get(),
+      tc.expectedAfterCleanCommitEffective,
+      `conformance stm '${tc.name}' effective value after clean commit`,
+    );
+  }
+
+  // 3. Deterministic Filtered + Sorted Top-K Collection vectors
   for (const tc of spec.collectionTopKCases) {
     const scope = createScope();
     const col = createCollection<CollectionRow, number>({
@@ -146,4 +219,18 @@ export function test20CrossLanguageConformanceSpec(): void {
   assert.strictEqual(patches[0]!.value, 99);
   assert.strictEqual(patches[1]!.key, 'user');
   assert.strictEqual(patches[1]!.value, 'Grace');
+
+  // Nested escaped & unicode JSON wire round-trip parity
+  const nestedScope = createScope();
+  hydrate(nestedScope, JSON.parse(spec.wireFixtures.nestedEscapedJson) as Record<string, unknown>);
+  const arr = hydratable<unknown[]>('arr', [], { scope: nestedScope });
+  const meta = hydratable<Record<string, unknown>>('meta', {}, { scope: nestedScope });
+  const unicode = hydratable('unicode', '', { scope: nestedScope });
+  assert.deepStrictEqual(arr.get(), [0, -7, true, false, null, 'line\n"q"']);
+  assert.deepStrictEqual(meta.get(), { empty: {}, ok: true });
+  assert.strictEqual(unicode.get(), '한글/Ω');
+  const nestedOut = dehydrate(nestedScope);
+  const nestedNorm: Record<string, unknown> = {};
+  for (const k of Object.keys(nestedOut).toSorted()) nestedNorm[k] = nestedOut[k];
+  assert.strictEqual(JSON.stringify(nestedNorm), spec.wireFixtures.nestedEscapedJson);
 }
