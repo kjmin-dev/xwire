@@ -75,8 +75,17 @@ interface ConformanceSpec {
 }
 
 export function test20CrossLanguageConformanceSpec(): void {
-  const specUrl = new URL('../spec/conformance.json', import.meta.url);
-  const spec = JSON.parse(readFileSync(specUrl, 'utf8')) as ConformanceSpec;
+  const specRaw = readFileSync(new URL('../spec/conformance.json', import.meta.url), 'utf8');
+  const crateCopyRaw = readFileSync(
+    new URL('../crates/crosswire/tests/conformance.json', import.meta.url),
+    'utf8',
+  );
+  assert.strictEqual(
+    crateCopyRaw.replace(/\r\n/g, '\n'),
+    specRaw.replace(/\r\n/g, '\n'),
+    'crates/crosswire/tests/conformance.json drifted from spec/conformance.json',
+  );
+  const spec = JSON.parse(specRaw) as ConformanceSpec;
 
   // 1. Optimistic Rebase & Surgical Rollback vectors
   for (const tc of spec.optimisticRebaseCases) {

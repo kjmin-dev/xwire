@@ -14,9 +14,11 @@ run_cmd() {
 run_cmd npm run check
 if [ -d bench/node_modules ]; then
   run_cmd npm run typecheck:bench
+  run_cmd node ./bench/run_precision_bench.ts --check-bundles
 fi
 run_cmd npm run build
 run_cmd npm run verify:dist
+run_cmd npm run verify:dist:runtime
 run_cmd npm test
 
 if run_cmd sh -c 'command -v bun >/dev/null 2>&1'; then
@@ -31,5 +33,9 @@ if [ -f crates/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo test --workspace --all-targets --all-features
     cargo test --workspace --doc
+    if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -qx 'wasm32-unknown-unknown'; then
+      cargo check --workspace --target wasm32-unknown-unknown --no-default-features
+      cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
+    fi
   )
 fi
