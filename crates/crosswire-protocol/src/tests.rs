@@ -311,3 +311,49 @@ fn inspector_traces_writes_computes_and_flushes() {
     scope.set(a, 6);
     assert_eq!(write_keys.borrow().len(), 1);
 }
+
+#[test]
+fn disposing_a_watched_external_source_unsubscribes_once() {
+    let scope = Scope::new();
+    let source = MockSource::new(1);
+    let external = from_external_source(&scope, source.clone());
+    let sub = scope.subscribe(external, |_| {});
+    assert_eq!(source.sub_calls.get(), 1);
+    assert!(scope.dispose(external));
+    drop(sub);
+    assert_eq!(source.unsub_calls.get(), 1);
+    assert!(source.listeners.borrow().is_empty());
+}
+
+#[test]
+fn unsigned_codec_reads_legacy_values_and_rejects_overflow() {
+    use crate::WireCodec;
+    assert_eq!(
+        u64::from_wire(&WireValue::Int(i64::MAX)),
+        Ok(i64::MAX as u64)
+    );
+    assert_eq!(
+        u64::from_wire(&WireValue::Float(2f64.powi(63))),
+        Ok(1u64 << 63)
+    );
+    for invalid in [
+        WireValue::Float(2f64.powi(64)),
+        WireValue::Float(1.5),
+        WireValue::Int(-1),
+        WireValue::String("18446744073709551616".into()),
+    ] {
+        assert!(u64::from_wire(&invalid).is_err());
+    }
+}
+
+#[test]
+fn registering_a_foreign_handle_preserves_pending_hydration() {
+    let scope = Scope::new();
+    let other = Scope::new();
+    let foreign = other.atom(1);
+    hydrate_json(&scope, r#"{"value":12}"#).unwrap();
+    crate::register_hydratable(&scope, foreign, "value");
+    let own = hydratable(&scope, "value", 0);
+    assert_eq!(scope.get(own), 12);
+    assert_eq!(other.get(foreign), 1);
+}

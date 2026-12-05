@@ -159,3 +159,23 @@ fn scope_drops_without_rc_reference_cycles_across_all_layers() {
         "atom value, computed closure, and ExternalSource must all drop with Scope"
     );
 }
+
+#[test]
+fn collection_edits_can_read_reenter_and_migrate_keys() {
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |item: &(i32, i32)| item.0, Ord::cmp);
+    col.upsert((1, 1));
+    assert!(col.update(&1, |current| {
+        assert_eq!(col.get(&1), Some(*current));
+        col.upsert((3, 3));
+        (2, 2)
+    }));
+    assert!(!col.contains_key(&1));
+    assert!(!col.mutate(&2, |item| {
+        assert!(col.contains_key(&2));
+        col.delete(&2);
+        col.upsert((2, 4));
+        item.1 = 9;
+    }));
+    assert_eq!(col.get_top_k(2), [(2, 4), (3, 3)]);
+}

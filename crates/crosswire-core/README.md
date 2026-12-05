@@ -1,13 +1,13 @@
 # `crosswire-core`
 
-Zero-global, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **scoped push-pull reactive arena** with 8-byte `Copy` signal handles, forward-only unwatched links, early cutoff, cycle detection, panic-safe batch flushing, and an opt-in multi-threaded **`SyncScope` (`Send + Sync`)**.
+Zero-global, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **scoped push-pull reactive arena** with scope-bound `Copy` signal handles, forward-only unwatched links, early cutoff, cycle detection, panic-safe batch flushing, and an opt-in multi-threaded **`SyncScope` (`Send + Sync`)**.
 
 Part of the [`crosswire`](../crosswire/README.md) Rust workspace (native companion to [`@xwire/core`](../../README.md)).
 
 ## Key Properties
 
 - **Zero global / TLS state:** Every graph lives inside an explicit `Scope` (or `SyncScope`). Ideal for multi-tenant servers, isolated SSR scopes, TUI loops, and deterministic tests.
-- **`Copy` 8-byte handles (`Atom<T>`, `Computed<T>`, `Signal<T>`):** Capture signals freely in `move` closures without `.clone()` boilerplate.
+- **`Copy` scope-bound handles (`Atom<T>`, `Computed<T>`, `Signal<T>`):** Capture signals freely in `move` closures without `.clone()` boilerplate.
 - **Zero-copy reads:** Read values via `.with(sig, |v| ...)` or `.get_rc(sig)` / `.get_arc(sig)` without requiring `T: Clone`, and with **zero borrows/locks held during user callbacks** (re-entrancy & deadlock safe).
 - **Forward-only unwatched links + monotonic cycle stamps:** Unwatched computeds do not retain upstream subscriber edges, promote lazily on `subscribe()`, cascade unwatch upstream on teardown, and deduplicate nested diamond re-reads (`C1 -> a -> C2(a) -> a`).
 - **RAII `Subscription` guards & panic-safe flushing:** Subscriptions clean up automatically on `Drop`, and a panicking subscriber never poisons remaining queued effects or `batch_depth`.

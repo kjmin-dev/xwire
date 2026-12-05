@@ -143,6 +143,7 @@
     }
   ],
   "wireFixtures": {
+    "unsignedJson": "{\"firstString\":\"9007199254740992\",\"max\":\"18446744073709551615\",\"safe\":9007199254740991,\"upper\":\"9223372036854775808\"}",
     "hydratedJson": "{\"count\":42,\"enabled\":true,\"user\":\"Ada\"}",
     "statePatchesJson": "[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1\",\"value\":99},{\"key\":\"user\",\"origin\":\"remote\",\"txId\":\"srv_1\",\"value\":\"Grace\"}]",
     "nestedEscapedJson": "{\"arr\":[0,-7,true,false,null,\"line\\n\\\"q\\\"\"],\"meta\":{\"empty\":{},\"ok\":true},\"unicode\":\"한글/Ω\"}"

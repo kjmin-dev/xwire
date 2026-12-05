@@ -185,6 +185,12 @@ where
         self.entries[slot as usize].as_ref().map(|e| &e.value)
     }
 
+    /// Returns the item and its revision for detecting replacements during a detached edit.
+    pub fn get_with_revision(&self, id: &K) -> Option<(&T, u64)> {
+        let entry = self.entry(*self.by_id.get(id)?);
+        Some((&entry.value, entry.rev))
+    }
+
     /// Returns `true` if `id` is present in the collection.
     #[inline]
     pub fn contains_key(&self, id: &K) -> bool {

@@ -242,22 +242,39 @@ where
         self.notify_views();
     }
 
-    /// Updates an existing item by key.
+    /// Updates a snapshot of the item. Returns false if the key was absent or
+    /// the callback replaced or deleted it before the edit could be applied.
     pub fn update(&self, id: &K, updater: impl FnOnce(&T) -> T) -> bool {
-        let ok = self.inner.borrow_mut().update(id, updater);
-        if ok {
-            self.notify_views();
-        }
-        ok
+        self.edit(id, |current| updater(&current))
     }
 
-    /// Mutates an existing item in place by key.
+    /// Mutates a detached copy with the same conflict semantics as [`Self::update`].
     pub fn mutate(&self, id: &K, mutator: impl FnOnce(&mut T)) -> bool {
-        let ok = self.inner.borrow_mut().mutate(id, mutator);
-        if ok {
-            self.notify_views();
+        self.edit(id, |mut current| {
+            mutator(&mut current);
+            current
+        })
+    }
+
+    fn edit(&self, id: &K, edit: impl FnOnce(T) -> T) -> bool {
+        let Some((current, revision)) = self
+            .inner
+            .borrow()
+            .get_with_revision(id)
+            .map(|(item, revision)| (item.clone(), revision))
+        else {
+            return false;
+        };
+        let next = edit(current);
+        {
+            let mut collection = self.inner.borrow_mut();
+            if collection.get_with_revision(id).map(|(_, rev)| rev) != Some(revision) {
+                return false;
+            }
+            collection.update(id, |_| next);
         }
-        ok
+        self.notify_views();
+        true
     }
 
     /// Deletes an item by key.

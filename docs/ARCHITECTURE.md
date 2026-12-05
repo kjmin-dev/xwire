@@ -75,7 +75,7 @@ The pure-Rust workspace under `crates/` (`rustc 1.100.0`, Edition 2024, `#![forb
 
 | Crate | TS Equivalent | Core Responsibility |
 | :--- | :--- | :--- |
-| `crosswire-core` | `src/core/` | Generational arena `Scope` (`Copy` 8-byte handles), forward-only unwatched links, 5 extension slots + `get_or_init_scope_ext`, deadlock-free `SyncScope` (`Send + Sync`, `std`) |
+| `crosswire-core` | `src/core/` | Generational arena `Scope` (`Copy` scope-bound handles), forward-only unwatched links, 5 extension slots + `get_or_init_scope_ext`, deadlock-free `SyncScope` (`Send + Sync`, `std`) |
 | `crosswire-tx` | `src/transactions/` | `OptimisticLayer`, RAII `OptimisticGuard`, zero-flicker atomic `try_settle` (`DropGuard`), detached STM `Draft` |
 | `crosswire-collections` | `src/collections/` | Standalone 2-level Chunked B-Tree + `O(1)` Top-K boundary pruning (single-copy slot arena, zero `T: Clone`) |
 | `crosswire-protocol` | `src/protocol/` + `src/ssr/` | Zero-dep RFC-8259 JSON `WireValue`/`WireCodec`, out-of-order `hydrate`/`dehydrate`, `ExternalSource`, `SyncBridge`, `InspectorHook` |
