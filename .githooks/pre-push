@@ -1,0 +1,20 @@
+#!/usr/bin/env sh
+set -eu
+
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+run_cmd() {
+  if command -v mise >/dev/null 2>&1; then
+    mise exec -- "$@"
+  else
+    "$@"
+  fi
+}
+
+run_cmd npm run check
+run_cmd npm run build
+run_cmd npm test
+
+if run_cmd sh -c 'command -v bun >/dev/null 2>&1'; then
+  run_cmd npm run test:bun
+fi

@@ -3,26 +3,83 @@
   "version": "0.1.0",
   "description": "Zero-global scoped reactive core with rebaseable optimistic layers, type-safe optics, and open delta/sync protocols",
   "license": "MIT",
-  "publishConfig": {
-    "access": "public"
-  },
   "repository": {
     "type": "git",
     "url": "https://github.com/kjmin-dev/xwire.git"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts",
-    "./ssr": "./src/ssr/index.ts",
-    "./transactions": "./src/transactions/index.ts",
-    "./optics": "./src/optics/index.ts",
-    "./object": "./src/object/index.ts",
-    "./compat": "./src/compat/index.ts",
-    "./protocol": "./src/protocol/index.ts",
-    "./collections": "./src/collections/index.ts",
-    "./react": "./src/react/index.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ssr": {
+      "types": "./dist/ssr/index.d.ts",
+      "default": "./dist/ssr/index.js"
+    },
+    "./transactions": {
+      "types": "./dist/transactions/index.d.ts",
+      "default": "./dist/transactions/index.js"
+    },
+    "./optics": {
+      "types": "./dist/optics/index.d.ts",
+      "default": "./dist/optics/index.js"
+    },
+    "./object": {
+      "types": "./dist/object/index.d.ts",
+      "default": "./dist/object/index.js"
+    },
+    "./compat": {
+      "types": "./dist/compat/index.d.ts",
+      "default": "./dist/compat/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol/index.d.ts",
+      "default": "./dist/protocol/index.js"
+    },
+    "./collections": {
+      "types": "./dist/collections/index.d.ts",
+      "default": "./dist/collections/index.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "default": "./dist/react/index.js"
+    },
     "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "build": "npm run clean && tsrs -p tsconfig.build.json",
+    "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.build.json --noEmit --fast",
+    "typecheck:bench": "tsrs -p bench/tsconfig.json --noEmit --fast",
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "check": "npm run fmt:check && npm run lint && npm run typecheck",
+    "test": "node --expose-gc ./tests/run_tests.ts",
+    "test:bun": "bun ./tests/run_tests.ts",
+    "bench": "node --expose-gc ./bench/run_precision_bench.ts",
+    "bench:bun": "bun ./bench/run_precision_bench.ts",
+    "prepublishOnly": "npm run check && npm run build && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "react": "^19.3.1",
+    "tsrs": "7.1.0-beta.tsrs9"
   },
   "peerDependencies": {
     "react": ">=18.0.0"
@@ -32,10 +89,7 @@
       "optional": true
     }
   },
-  "scripts": {
-    "test": "node --expose-gc ./tests/run_tests.ts",
-    "test:bun": "bun ./tests/run_tests.ts",
-    "bench": "node --expose-gc ./bench/run_precision_bench.ts",
-    "bench:bun": "bun ./bench/run_precision_bench.ts"
+  "engines": {
+    "node": ">=26.0.0"
   }
 }

@@ -85,10 +85,10 @@ export interface FlushTraceEvent {
 }
 
 export interface InspectorHook {
-  onWrite?(event: WriteTraceEvent): void;
-  onCompute?(event: ComputeTraceEvent): void;
-  onFlush?(event: FlushTraceEvent): void;
-  onError?(error: unknown, source: 'compute' | 'effect' | 'flushHook'): void;
+  onWrite?: (event: WriteTraceEvent) => void;
+  onCompute?: (event: ComputeTraceEvent) => void;
+  onFlush?: (event: FlushTraceEvent) => void;
+  onError?: (error: unknown, source: 'compute' | 'effect' | 'flushHook') => void;
 }
 
 class ExternalSourceNode<TView> extends AtomNode<TView> {
@@ -104,7 +104,7 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
     super(scope, undefined as unknown as TView, {
       equals,
       onWatched: () => {
-        if (scope.mode === 'ssr') return;
+        if (scope.mode === 'ssr') return undefined;
         let active = true;
         this._lv = true;
         const snap = source.getSnapshot();
@@ -379,7 +379,7 @@ export function createSyncBridge(
       patches.push({ key, value, origin: 'local', txId });
     }
     pending.clear();
-    adapter.push(patches);
+    void adapter.push(patches);
   };
 
   const unsubInst = registerInstrumentation(sc, {

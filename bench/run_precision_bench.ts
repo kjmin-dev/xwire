@@ -1227,7 +1227,7 @@ function testGate15SparseObjectStoreLazyKeys(
     }
     try {
       const countAt5 = inspectObjectStoreFieldAtomCount(store);
-      assert(countAt5 !== null, 'Could not inspect internal field atom count');
+      if (countAt5 === null) throw new Error('Could not inspect internal field atom count');
       assert(countAt5 <= 5, `Eager key allocation detected: ${countAt5} field atoms for 5 subs`);
 
       for (let i = 0; i < 3; i++) unsubs[i]!();

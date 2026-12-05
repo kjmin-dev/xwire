@@ -14,11 +14,7 @@ export interface HydratableOptions<T> extends Omit<AtomOptions<T>, 'key'> {
   scope?: ReactiveScope;
 }
 
-export function hydratable<T>(
-  key: string,
-  initial: T,
-  options?: HydratableOptions<T>,
-): Atom<T>;
+export function hydratable<T>(key: string, initial: T, options?: HydratableOptions<T>): Atom<T>;
 export function hydratable<T, S extends WritableSignal<T>>(signal: S, key: string): S;
 export function hydratable<T>(
   keyOrSignal: string | WritableSignal<T>,
@@ -76,7 +72,7 @@ export function hydrate(
 ): void {
   const isScope = scopeOrData instanceof ScopeImpl;
   const sc = isScope ? scopeOrData : resolveScope();
-  const data = isScope ? maybeData : scopeOrData;
+  const data = isScope ? maybeData : (scopeOrData as HydratedState);
   if (data == null) return;
   sc.batch(() => {
     const keys = Object.keys(data);

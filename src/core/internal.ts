@@ -96,7 +96,7 @@ export function ensureAtomExt<T>(atom: AtomNode<T>): SharedAtomExt<T> {
 }
 
 export function getCommittedValue<T>(atom: AtomNode<T>): T {
-  return atom._ext !== undefined ? (atom._ext.baseVal as T) : atom._val;
+  return atom._ext !== undefined ? atom._ext.baseVal : atom._val;
 }
 
 export function getCommittedVersion(atom: AtomNode<any>): number {
@@ -136,11 +136,7 @@ export function writeAtomBase<T>(atom: AtomNode<T>, nextBase: T): void {
   }
 }
 
-export function restoreAtomBase<T>(
-  atom: AtomNode<T>,
-  prevBase: T,
-  prevBaseVer: number,
-): void {
+export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: number): void {
   const ext = atom._ext as SharedAtomExt<T> | undefined;
   if (ext !== undefined) {
     ext.baseVal = prevBase;

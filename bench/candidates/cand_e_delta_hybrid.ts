@@ -1252,7 +1252,7 @@ class DeltaScope implements BenchScope {
     else sub.deps = undefined;
 
     while (stale !== undefined) {
-      const next = stale.nextDep;
+      const next: Link | undefined = stale.nextDep;
       const dep = stale.dep;
       const prevSub = stale.prevSub;
       const nextSub = stale.nextSub;

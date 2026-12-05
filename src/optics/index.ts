@@ -43,9 +43,9 @@ type BuiltinLeaf =
   | RegExp
   | Error
   | Map<any, any>
-  | Set<any, any>
+  | Set<any>
   | WeakMap<any, any>
-  | WeakSet<any, any>
+  | WeakSet<any>
   | Promise<any>
   | ArrayBuffer
   | ArrayBufferView
@@ -62,22 +62,17 @@ type DeepPathNonNull<U, D extends number> = U extends BuiltinLeaf
       ? {
           [K in ParseIndex<TupleIndices<U>>]:
             | readonly [K]
-            | (PrevDepth[D] extends never
-                ? never
-                : readonly [K, ...DeepPath<U[K], PrevDepth[D]>]);
+            | (PrevDepth[D] extends never ? never : readonly [K, ...DeepPath<U[K], PrevDepth[D]>]);
         }[ParseIndex<TupleIndices<U>>]
-      :
-          | readonly [number]
-          | (PrevDepth[D] extends never
-              ? never
-              : readonly [number, ...DeepPath<U[number], PrevDepth[D]>])
+      : | readonly [number]
+        | (PrevDepth[D] extends never
+            ? never
+            : readonly [number, ...DeepPath<U[number], PrevDepth[D]>])
     : U extends object
       ? {
           [K in keyof U & (string | number)]:
             | readonly [K]
-            | (PrevDepth[D] extends never
-                ? never
-                : readonly [K, ...DeepPath<U[K], PrevDepth[D]>]);
+            | (PrevDepth[D] extends never ? never : readonly [K, ...DeepPath<U[K], PrevDepth[D]>]);
         }[keyof U & (string | number)]
       : never;
 
@@ -315,12 +310,7 @@ function setProp(obj: Record<string | number, unknown>, key: string | number, va
   }
 }
 
-function setRec(
-  cur: any,
-  path: readonly (string | number)[],
-  idx: number,
-  val: unknown,
-): any {
+function setRec(cur: any, path: readonly (string | number)[], idx: number, val: unknown): any {
   const key = path[idx]!;
   const isLast = idx === path.length - 1;
 
@@ -344,10 +334,7 @@ function setRec(
     if (Object.is(curChild, nextChild) && Object.hasOwn(cur, key)) {
       return cur;
     }
-    const copy = Object.assign(
-      Object.getPrototypeOf(cur) === null ? Object.create(null) : {},
-      cur,
-    );
+    const copy = Object.assign(Object.getPrototypeOf(cur) === null ? Object.create(null) : {}, cur);
     setProp(copy, key, nextChild);
     return copy;
   }
@@ -404,11 +391,7 @@ class FocusedSignal<T extends object, V>
     if (r instanceof AtomNode) {
       return { atom: r, updater: liftUp };
     }
-    const lift = (r as LiftedWritableSignal<T>)._lift;
-    if (typeof lift === 'function') {
-      return lift.call(r, liftUp);
-    }
-    return undefined;
+    return (r as LiftedWritableSignal<T>)._lift?.(liftUp);
   }
 }
 

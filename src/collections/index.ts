@@ -337,20 +337,18 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
   declare _w: boolean;
 
   constructor(col: CollectionImpl<T, K>, k: number, fl: ((item: T) => boolean) | undefined) {
-    let self!: TopKSignal<T, K>;
-    super(col._sc, EMPTY as readonly T[], {
+    super(col._sc, EMPTY, {
       onWatched: () => {
-        self._w = true;
-        col._wv.add(self);
-        if (self._d || self._rv !== col._ver) syncSilent(col, self);
+        this._w = true;
+        col._wv.add(this);
+        if (this._d || this._rv !== col._ver) syncSilent(col, this);
       },
       onUnwatched: () => {
-        self._w = false;
-        self._d = false;
-        col._wv.delete(self);
+        this._w = false;
+        this._d = false;
+        col._wv.delete(this);
       },
     });
-    self = this;
     this.flags |= F_EXTERNAL;
     this._c = col;
     this._k = k;
@@ -543,9 +541,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const prev = by.get(id);
     if (prev === undefined) return false;
     const next =
-      typeof patchOrUpdater === 'function'
-        ? (patchOrUpdater as (p: T) => T)(prev)
-        : ({ ...prev, ...patchOrUpdater } as T);
+      typeof patchOrUpdater === 'function' ? patchOrUpdater(prev) : { ...prev, ...patchOrUpdater };
     if (Object.is(prev, next)) return true;
     const nextId = this._gid(next);
     const fl = this._fl;

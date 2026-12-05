@@ -21,11 +21,7 @@ export class SelectorStabilizer<T, S> {
     this._co = undefined as S;
   }
 
-  getSnapshot(
-    input: T,
-    selector: (value: T) => S,
-    equals: EqualityFn<S> = this._eq,
-  ): S {
+  getSnapshot(input: T, selector: (value: T) => S, equals: EqualityFn<S> = this._eq): S {
     if (this._hs && this._ss === selector && Object.is(this._si, input)) {
       return this._so;
     }
@@ -45,11 +41,7 @@ export class SelectorStabilizer<T, S> {
     return stable;
   }
 
-  syncCommitted(
-    selector: (value: T) => S,
-    output: S,
-    equals?: EqualityFn<S>,
-  ): void {
+  syncCommitted(selector: (value: T) => S, output: S, equals?: EqualityFn<S>): void {
     this._hc = true;
     this._cs = selector;
     this._co = output;

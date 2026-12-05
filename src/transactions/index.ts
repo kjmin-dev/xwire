@@ -84,12 +84,11 @@ function resolveTarget<T>(
   if (sig instanceof AtomNode) {
     return { atom: sig, updater };
   }
-  const lift = (sig as LiftedWritableSignal<T>)._lift;
-  if (typeof lift === 'function') {
-    const lifted = lift.call(sig, updater);
-    if (lifted !== undefined) return lifted;
-  }
-  throw new TypeError('[@xwire/core/transactions] Target signal does not support optimistic layers');
+  const lifted = (sig as LiftedWritableSignal<T>)._lift?.(updater);
+  if (lifted !== undefined) return lifted;
+  throw new TypeError(
+    '[@xwire/core/transactions] Target signal does not support optimistic layers',
+  );
 }
 
 function stripLayerIntents(
@@ -128,11 +127,9 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
     }
   }
   const eq = atom._eq;
-  const sameAsPreSettle =
-    eq === undefined ? Object.is(prevEff, nextEff) : eq(prevEff, nextEff);
+  const sameAsPreSettle = eq === undefined ? Object.is(prevEff, nextEff) : eq(prevEff, nextEff);
   if (sameAsPreSettle) {
-    const sameAsCur =
-      eq === undefined ? Object.is(atom._val, nextEff) : eq(atom._val, nextEff);
+    const sameAsCur = eq === undefined ? Object.is(atom._val, nextEff) : eq(atom._val, nextEff);
     atom._version = prevEffVer;
     if (!sameAsCur) {
       atom._val = nextEff;
@@ -383,9 +380,9 @@ export function runOptimistic<R>(
       return;
     }
 
-    Promise.resolve(ret).then(
+    void Promise.resolve(ret).then(
       (val) => {
-        if (done) return;
+        if (done) return undefined;
         done = true;
         cleanup();
         try {
@@ -398,6 +395,7 @@ export function runOptimistic<R>(
         } catch (err) {
           reject(err);
         }
+        return undefined;
       },
       (err) => {
         if (done) return;
@@ -456,8 +454,7 @@ class DraftImpl implements Draft, DraftInterceptor {
 
   writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T)): void {
     assertOpen(this);
-    const val =
-      typeof next === 'function' ? (next as (prev: T) => T)(this.readAtom(atom)) : next;
+    const val = typeof next === 'function' ? (next as (prev: T) => T)(this.readAtom(atom)) : next;
     this._w.set(atom, val);
   }
 

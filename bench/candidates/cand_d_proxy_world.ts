@@ -408,7 +408,7 @@ class PathTrieNode {
       ) {
         break;
       }
-      const parent = node.parent;
+      const parent: PathTrieNode = node.parent;
       const children = parent.children;
       if (children !== undefined) {
         children.delete(node.key!);
@@ -628,9 +628,10 @@ class ProxyObjectStore<T extends Record<string, any>> implements ObjectStoreHand
           ? targetObj.slice()
           : Object.assign(Object.create(Object.getPrototypeOf(targetObj)), targetObj)
         : targetObj;
-      proxy = new Proxy(proxyTarget, trieNode);
-      cache.set(targetObj, proxy);
-      proxyMetaMap.set(proxy, new ProxyMeta(targetObj, trieNode));
+      const created: object = new Proxy(proxyTarget, trieNode);
+      proxy = created;
+      cache.set(targetObj, created);
+      proxyMetaMap.set(created, new ProxyMeta(targetObj, trieNode));
     }
     return proxy;
   }
