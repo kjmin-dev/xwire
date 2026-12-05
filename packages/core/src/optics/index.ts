@@ -5,6 +5,7 @@ import {
   ScopeImpl,
   defaultScope,
   defineProp,
+  registerScopeCleanup,
   resolveDepNode,
   resolveScope,
   type LiftedWritableSignal,
@@ -196,6 +197,11 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     this._tm = undefined;
     this._lk = UNSET;
     this._la = undefined;
+    if (this._tl > 0) {
+      registerScopeCleanup(sc, () => {
+        this.clear();
+      });
+    }
   }
 
   get size(): number {

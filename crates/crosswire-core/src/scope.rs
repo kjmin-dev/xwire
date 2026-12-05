@@ -10,7 +10,7 @@ use core::mem::DropGuard;
 use crate::flags::{
     F_ATOM_EXT, F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_EXTERNAL,
     F_HAS_HOOKS, F_HAS_VALUE, F_IS_ATOM, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED,
-    F_RECURSED_CHECK, F_UNWATCHED, F_WATCHING,
+    F_RECURSED_CHECK, F_UNWATCHED, F_USER_EFFECT, F_WATCHING,
 };
 use crate::internal::{
     AnyVal, AtomExt, DraftInterceptor, LayerIntentRecord, ScopeInstrumentation, WriteCaptureFn,
@@ -1449,6 +1449,84 @@ impl Scope {
         }))
     }
 
+    /// Registers an auto-tracking side effect that runs eagerly once and re-runs whenever any
+    /// signal read through [`EvalContext`] changes.
+    ///
+    /// Any returned [`CleanupFn`] runs before the next re-execution and upon disposal. In
+    /// [`ScopeMode::Ssr`], returns a no-op subscription without invoking `f`.
+    pub fn effect(
+        &self,
+        f: impl Fn(&EvalContext<'_>) -> Option<CleanupFn> + 'static,
+    ) -> Subscription {
+        if self.inner.borrow().batch_depth < 0 {
+            return Subscription::noop();
+        }
+        let cleanup_slot: Rc<RefCell<Option<CleanupFn>>> = Rc::new(RefCell::new(None));
+        let active = Rc::new(core::cell::Cell::new(true));
+        let run_ver = Rc::new(core::cell::Cell::new(0u64));
+
+        let cl_runner = Rc::clone(&cleanup_slot);
+        let act_runner = Rc::clone(&active);
+        let ver_runner = Rc::clone(&run_ver);
+        let runner = self.computed_with(
+            move |cx, _| {
+                if let Some(prev_cleanup) = cl_runner.borrow_mut().take() {
+                    cx.untracked(|_| prev_cleanup());
+                }
+                if !act_runner.get() {
+                    return ver_runner.get();
+                }
+                if let Some(next_cleanup) = f(cx) {
+                    if act_runner.get() {
+                        *cl_runner.borrow_mut() = Some(next_cleanup);
+                    } else {
+                        cx.untracked(|_| next_cleanup());
+                    }
+                }
+                ver_runner.update(|v| v + 1);
+                ver_runner.get()
+            },
+            ComputedOptions::new().equals(|a, b| a == b),
+        );
+        if let Some(n) = self.inner.borrow_mut().node_mut(runner.id) {
+            n.flags |= F_USER_EFFECT;
+        }
+
+        let sub = {
+            let weak_fail = self.downgrade();
+            let fail_guard = DropGuard::new(
+                (Rc::clone(&active), Rc::clone(&cleanup_slot)),
+                |(act, cl)| {
+                    act.set(false);
+                    if let Some(sc) = weak_fail.upgrade() {
+                        let _ = sc.dispose(runner);
+                    }
+                    if let Some(c) = cl.borrow_mut().take() {
+                        run_unwatch_callback(c);
+                    }
+                },
+            );
+            let sub = self.subscribe(runner, |_| {});
+            drop(DropGuard::dismiss(fail_guard));
+            sub
+        };
+
+        let weak_sc = self.downgrade();
+        let sub_cell = RefCell::new(Some(sub));
+        Subscription::new(Box::new(move || {
+            active.set(false);
+            if let Some(mut s) = sub_cell.borrow_mut().take() {
+                s.unsubscribe();
+            }
+            if let Some(sc) = weak_sc.upgrade() {
+                let _ = sc.dispose(runner);
+            }
+            if let Some(c) = cleanup_slot.borrow_mut().take() {
+                run_unwatch_callback(c);
+            }
+        }))
+    }
+
     /// Registers an `on_watched` hook on `sig` invoked when it transitions `0 -> 1` active
     /// subscribers, returning an RAII [`HookGuard`].
     pub fn on_watched<T: 'static>(
@@ -1833,7 +1911,9 @@ impl Scope {
             ver
         };
 
-        self.notify_compute_instrumentation(id, &next_val, changed, new_version);
+        if (pf & F_USER_EFFECT) == 0 {
+            self.notify_compute_instrumentation(id, &next_val, changed, new_version);
+        }
         Ok(())
     }
 
@@ -2273,7 +2353,8 @@ impl Scope {
                     target_flags,
                 } => {
                     if (target_flags & (F_DIRTY | F_PENDING)) != 0 {
-                        self.inner.borrow_mut().drain_phase = 0;
+                        let is_user_eff = (target_flags & F_USER_EFFECT) != 0;
+                        self.inner.borrow_mut().drain_phase = if is_user_eff { 2 } else { 0 };
                         if let Err(err) = self.pull(target, target_flags) {
                             self.inner.borrow_mut().drain_phase = 2;
                             self.notify_error_instrumentation(
@@ -2282,7 +2363,11 @@ impl Scope {
                                     CoreError::Disposed => "disposed",
                                     CoreError::TypeMismatch => "type_mismatch",
                                 },
-                                ErrorSource::Compute,
+                                if is_user_eff {
+                                    ErrorSource::Effect
+                                } else {
+                                    ErrorSource::Compute
+                                },
                             );
                             continue;
                         }

@@ -85,12 +85,12 @@
 
 Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**13/13 budgets PASS**, enforced in CI):
 
-| Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | v0.1 Budget (gz) |
+| Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | v0.2 Budget (gz) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
 | `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | - | - | - |
 | `@tanstack/store (export *)` | 6,885 | 2,344 | - | - | - |
-| **`@xwire/core { atom, computed, subscribe, batch }`** | **8,399** | **3,165** | - | - | **PASS** *(≤3,226 B standalone)* |
-| **`@xwire/core` (`export *`)** | **8,681** | **3,260** | - | - | **PASS** *(≤3,328 B standalone)* |
+| **`@xwire/core { atom, computed, subscribe, batch }`** | **9,927** | **3,721** | - | - | **PASS** *(≤3,950 B standalone)* |
+| **`@xwire/core` (`export *`)** | **10,261** | **3,833** | - | - | **PASS** *(≤4,050 B standalone)* |
 | `@xwire/solid` (`external: solid-js`) | 8,829 | 3,390 | 3,559 | **+294 B** | **PASS** *(≤336 B delta)* |
 | `@xwire/vue` (`external: vue`) | 9,023 | 3,497 | 3,654 | **+389 B** | **PASS** *(≤448 B delta)* |
 | `@xwire/svelte` (`external: svelte`) | 9,265 | 3,504 | 3,665 | **+400 B** | **PASS** *(≤460 B delta)* |

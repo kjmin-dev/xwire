@@ -13,6 +13,7 @@ pub(crate) const F_QUEUED: u16 = 1 << 11;
 pub(crate) const F_DISPOSED: u16 = 1 << 12;
 pub(crate) const F_HAS_HOOKS: u16 = 1 << 13;
 pub(crate) const F_EXTERNAL: u16 = 1 << 14;
+pub(crate) const F_USER_EFFECT: u16 = 1 << 15;
 
 pub(crate) const F_ATOM_INIT: u16 = F_IS_ATOM | F_MUTABLE | F_HAS_VALUE;
 pub(crate) const F_COMP_INIT: u16 = F_IS_COMPUTED | F_UNWATCHED | F_DIRTY;

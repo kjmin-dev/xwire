@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   createScope,
+  effect,
   onUnwatched,
   onWatched,
   subscribe,
@@ -28,7 +29,7 @@ import {
 import { createObjectStore } from '../packages/core/src/object/index.ts';
 import { createDeepStore } from '../packages/core/src/compat/index.ts';
 import { createCollection } from '../packages/core/src/collections/index.ts';
-import { attachInspector } from '../packages/core/src/protocol/index.ts';
+import { attachInspector, createSyncBridge } from '../packages/core/src/protocol/index.ts';
 
 function subLinkCount(node: unknown): number {
   let n = 0;
@@ -1022,6 +1023,260 @@ function testP0CoreAndSubpathDefectRegressions(): void {
   }
 }
 
+function testP1LifecycleEffectsAndGuards(): void {
+  // 1. effect() & scope.effect(): eager execution, dynamic deps, LIFO cleanups, batch coalescing,
+  //    early cutoff, self-disposal, SSR no-op, and instrumentation classification ('effect', no onCompute)
+  {
+    const sc = createScope();
+    const flag = sc.atom(true);
+    const a = sc.atom(1);
+    const b = sc.atom(10);
+    const parity = sc.computed(() => a.get() % 2);
+    const events: string[] = [];
+    const computes: unknown[] = [];
+    const errors: Array<{ source: string; msg: string }> = [];
+    const stopInsp = attachInspector(sc, {
+      onCompute(e) {
+        computes.push(e.target);
+      },
+      onError(err, source) {
+        errors.push({ source, msg: err instanceof Error ? err.message : String(err) });
+      },
+    });
+
+    const stopEff = effect(
+      (onCleanup) => {
+        const useA = flag.get();
+        const v = useA ? parity.get() : b.get();
+        events.push(`run:${useA ? 'A' : 'B'}:${v}`);
+        onCleanup(() => events.push(`c1:${v}`));
+        onCleanup(() => events.push(`c2:${v}`));
+        return () => events.push(`ret:${v}`);
+      },
+      { scope: sc },
+    );
+
+    assert.deepStrictEqual(events, ['run:A:1']);
+    // Only `parity` computed should have triggered onCompute (NOT the internal effect runner)
+    assert.strictEqual(computes.length, 1);
+    assert.strictEqual(computes[0], parity);
+
+    // Early cutoff: a=1 -> a=3 keeps parity=1, so effect must NOT re-run
+    a.set(3);
+    assert.deepStrictEqual(events, ['run:A:1']);
+
+    // Batch coalescing + LIFO cleanup order (returned cleanup runs first, then c2, then c1)
+    sc.batch(() => {
+      a.set(4);
+      a.set(6);
+    });
+    assert.deepStrictEqual(events, ['run:A:1', 'ret:1', 'c2:1', 'c1:1', 'run:A:0']);
+
+    // Dynamic dependency switch: switch to `b`; mutating `a` must no longer re-run effect
+    flag.set(false);
+    assert.deepStrictEqual(events.slice(-4), ['ret:0', 'c2:0', 'c1:0', 'run:B:10']);
+    assert.strictEqual(subLinkCount(a), 0);
+    a.set(7);
+    assert.strictEqual(events[events.length - 1], 'run:B:10');
+
+    // Manual dispose runs final cleanups in LIFO order and is idempotent
+    stopEff();
+    stopEff();
+    assert.deepStrictEqual(events.slice(-3), ['ret:10', 'c2:10', 'c1:10']);
+    b.set(20);
+    assert.strictEqual(events[events.length - 1], 'c1:10');
+
+    // Self-disposal inside effect run + immediate cleanup execution
+    const trig = sc.atom(0);
+    const selfLog: string[] = [];
+    let stopSelf!: () => void;
+    stopSelf = sc.effect((onCleanup) => {
+      const v = trig.get();
+      selfLog.push(`self:${v}`);
+      if (v === 1) {
+        stopSelf();
+        onCleanup(() => selfLog.push('immediate-after-stop'));
+      }
+      return () => selfLog.push(`ret:${v}`);
+    });
+    trig.set(1);
+    trig.set(2);
+    assert.deepStrictEqual(selfLog, ['self:0', 'ret:0', 'self:1', 'immediate-after-stop', 'ret:1']);
+
+    // Effect error classification is 'effect' (not 'compute')
+    const boom = sc.atom(false);
+    const stopBoom = sc.effect(() => {
+      if (boom.get()) throw new Error('user-effect-boom');
+    });
+    assert.throws(() => boom.set(true), /user-effect-boom/);
+    assert.deepStrictEqual(errors, [{ source: 'effect', msg: 'user-effect-boom' }]);
+    stopBoom();
+    stopInsp();
+
+    // SSR mode effect is a silent no-op
+    const ssr = createScope({ mode: 'ssr' });
+    let ssrRuns = 0;
+    const stopSsr = ssr.effect(() => {
+      ssrRuns++;
+    });
+    assert.strictEqual(ssrRuns, 0);
+    stopSsr();
+  }
+
+  // 2. scope.dispose() tears down subscriptions, hooks, effects, AtomMap TTLs, SyncBridge, and Inspector
+  {
+    const sc = createScope();
+    const scImpl = sc as ScopeImpl;
+    const a = hydratable('dispose-k', 1, { scope: sc });
+    const log: string[] = [];
+    const rmW = onWatched(a, () => {
+      log.push('watched');
+      return () => log.push('watch-cleanup');
+    });
+    const rmU = onUnwatched(a, () => log.push('unwatched'));
+    const subSeen: number[] = [];
+    sc.subscribe(a, (v) => subSeen.push(v));
+    sc.effect((onCleanup) => {
+      const v = a.get();
+      log.push(`eff:${v}`);
+      onCleanup(() => log.push(`eff-clean:${v}`));
+    });
+
+    // AtomMap with TTL, SyncBridge, and Inspector should all detach on scope.dispose()
+    const map = createAtomMap(sc, () => 0, { ttl: 60_000 });
+    map.set('k', 42);
+    let bridgeUnsubCount = 0;
+    createSyncBridge(sc, {
+      push: () => {},
+      subscribe: () => () => {
+        bridgeUnsubCount++;
+      },
+    });
+    attachInspector(sc, {
+      onWrite: () => {},
+    });
+    assert.ok(scImpl._inst !== undefined);
+    assert.strictEqual(sc.disposed, false);
+
+    sc.dispose();
+    sc.dispose(); // idempotent
+    assert.strictEqual(sc.disposed, true);
+    assert.strictEqual(scImpl._inst, undefined);
+    assert.strictEqual(bridgeUnsubCount, 1);
+    assert.strictEqual(subLinkCount(a), 0);
+    assert.ok(log.includes('eff-clean:1'));
+    assert.ok(log.includes('watch-cleanup'));
+    assert.ok(log.includes('unwatched'));
+
+    // Subsequent writes and subscriptions after dispose are silent no-ops
+    let postSubCalls = 0;
+    const postStop = sc.subscribe(a, () => postSubCalls++);
+    let postEffCalls = 0;
+    const postEffStop = sc.effect(() => {
+      postEffCalls++;
+    });
+    a.set(99);
+    assert.deepStrictEqual(subSeen, []);
+    assert.strictEqual(postSubCalls, 0);
+    assert.strictEqual(postEffCalls, 0);
+    postStop();
+    postEffStop();
+    rmW();
+    rmU();
+
+    // Disposing scope during initial effect run must not leave orphan subscription
+    const sc2 = createScope();
+    const x = sc2.atom(1);
+    const cleaned: string[] = [];
+    sc2.effect((onCleanup) => {
+      void x.get();
+      onCleanup(() => cleaned.push('ran'));
+      sc2.dispose();
+    });
+    assert.strictEqual(sc2.disposed, true);
+    assert.strictEqual(subLinkCount(x), 0);
+    assert.deepStrictEqual(cleaned, ['ran']);
+  }
+
+  // 3. Cross-scope safety guards for OptimisticLayer, Draft, and SyncBridge
+  {
+    const scA = createScope();
+    const scB = createScope();
+    const atomB = scB.atom(1);
+    const compB = scB.computed(() => atomB.get() * 2);
+    const storeB = createObjectStore(scB, { k: 1 });
+
+    const layerA = createOptimisticLayer(scA);
+    assert.throws(() => layerA.update(atomB, (v) => v + 1), /different scope/);
+
+    const draftA = createDraft(scA);
+    assert.throws(() => draftA.get(atomB), /different scope/);
+    assert.throws(() => draftA.set(atomB, 2), /different scope/);
+    assert.throws(() => draftA.get(compB), /different scope/);
+    assert.throws(() => draftA.get(storeB), /different scope/);
+    assert.throws(() => draftA.set(storeB, { k: 2 }), /different scope/);
+    draftA.discard();
+
+    assert.throws(
+      () =>
+        createSyncBridge(
+          scA,
+          { push: () => {}, subscribe: () => () => {} },
+          { atoms: { foreign: atomB } },
+        ),
+      /different scope/,
+    );
+  }
+
+  // 4. Nested scope flush error attribution must not leak across scopes
+  {
+    const outer = createScope();
+    const inner = createScope();
+    const outerA = outer.atom(0);
+    const innerA = inner.atom(0);
+    const outerErrors: string[] = [];
+    const innerErrors: string[] = [];
+
+    const stopOuterInsp = attachInspector(outer, {
+      onError(_err, source) {
+        outerErrors.push(source);
+      },
+    });
+    const stopInnerInsp = attachInspector(inner, {
+      onError(_err, source) {
+        innerErrors.push(source);
+      },
+    });
+
+    const stopInnerSub = inner.subscribe(innerA, () => {});
+    const stopOuterSub = outer.subscribe(outerA, (v) => {
+      if (v === 1) {
+        // Trigger a flushHook error in inner scope inside outer's effect
+        try {
+          inner.batch(() => {
+            scheduleFlushHook(inner as ScopeImpl, () => {
+              throw new Error('inner-hook-boom');
+            });
+            innerA.set(1);
+          });
+        } catch {
+          // swallow inner error
+        }
+        throw new Error('outer-effect-boom');
+      }
+    });
+
+    assert.throws(() => outerA.set(1), /outer-effect-boom/);
+    assert.deepStrictEqual(innerErrors, ['flushHook']);
+    assert.deepStrictEqual(outerErrors, ['effect']);
+
+    stopOuterSub();
+    stopInnerSub();
+    stopOuterInsp();
+    stopInnerInsp();
+  }
+}
+
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
@@ -1029,4 +1284,5 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testScopedStoreInteropDraftAndHydratable();
   testThrowingErrorReporterIsolation();
   testP0CoreAndSubpathDefectRegressions();
+  testP1LifecycleEffectsAndGuards();
 }

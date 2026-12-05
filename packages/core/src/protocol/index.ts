@@ -8,6 +8,8 @@ import {
   isDraftStoreTarget,
   isLiftedSignal,
   linkDep,
+  registerScopeCleanup,
+  resolveDepNode,
   resolveScope,
   runUntracked,
   scheduleFlushHook,
@@ -250,9 +252,10 @@ function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Un
   syncHub(sc, hub);
 
   let active = true;
-  return () => {
+  const detach = (): void => {
     if (!active) return;
     active = false;
+    unregScope();
     const cur = _hubs.get(sc);
     if (cur === undefined) return;
     for (let k = 0; k < HOOK_KEYS.length; k++) {
@@ -265,6 +268,8 @@ function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Un
     }
     syncHub(sc, cur);
   };
+  const unregScope = registerScopeCleanup(sc, detach);
+  return detach;
 }
 
 export function attachInspector(scope: ReactiveScope, inspector: InspectorHook): Unsubscribe;
@@ -370,6 +375,10 @@ export function createSyncBridge(
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i]!;
       const sig = opts.atoms[k]!;
+      const dep = resolveDepNode(sig);
+      if (dep !== undefined && dep._scope !== sc) {
+        throw new Error('[@xwire/core/protocol] Signal belongs to a different scope');
+      }
       explicitByKey.set(k, sig);
       if (sig instanceof AtomNode) {
         explicitByAtom.set(sig, k);
@@ -482,6 +491,17 @@ export function createSyncBridge(
     }
   });
 
+  const disposeBridge = (): void => {
+    if (disposed) return;
+    disposed = true;
+    unregScope();
+    pending.clear();
+    sc._flushHooks?.delete(flushPending);
+    unsubInst();
+    unsubRemote();
+  };
+  const unregScope = registerScopeCleanup(sc, disposeBridge);
+
   return {
     get pendingCount(): number {
       return pending.size;
@@ -491,13 +511,6 @@ export function createSyncBridge(
       sc._flushHooks?.delete(flushPending);
       flushPending();
     },
-    dispose(): void {
-      if (disposed) return;
-      disposed = true;
-      pending.clear();
-      sc._flushHooks?.delete(flushPending);
-      unsubInst();
-      unsubRemote();
-    },
+    dispose: disposeBridge,
   };
 }

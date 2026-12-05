@@ -17,7 +17,10 @@ mod types;
 
 pub use scope::{EvalContext, Scope, WeakScope};
 #[cfg(feature = "sync")]
-pub use sync::{SyncAtom, SyncComputed, SyncEvalContext, SyncScope, SyncSignal, SyncSubscription};
+pub use sync::{
+    SyncAtom, SyncAtomOptions, SyncCleanupFn, SyncComputed, SyncComputedOptions, SyncEvalContext,
+    SyncHookGuard, SyncScope, SyncSignal, SyncSubscription, WeakSyncScope,
+};
 pub use types::{
     Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
     NodeId, ScopeMode, Signal, Subscription,

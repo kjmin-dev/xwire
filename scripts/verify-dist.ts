@@ -399,7 +399,7 @@ function runConsumerSuite(
 
 function verifyConsumerTypecheck(): void {
   const coreOnlySource = `
-import { atom, batch, computed, createScope, type Atom, type Computed } from '@xwire/core';
+import { atom, batch, computed, createScope, effect, type Atom, type Computed, type EffectFn } from '@xwire/core';
 import { dehydrate, hydratable, hydrate } from '@xwire/core/ssr';
 import { createDraft, createOptimisticLayer, runOptimistic, StmConflictError } from '@xwire/core/transactions';
 import { createAtomMap, focus, type DeepPath, type DeepValue } from '@xwire/core/optics';
@@ -411,6 +411,13 @@ import { createCollection } from '@xwire/core/collections';
 const scope = createScope();
 const count: Atom<number> = atom(1, { scope });
 const doubled: Computed<number> = computed(() => count.get() * 2, { scope });
+const effectFn: EffectFn = (onCleanup) => {
+  void doubled.get();
+  onCleanup(() => {});
+};
+const stopEff = effect(effectFn, { scope });
+stopEff();
+const isDisposed: boolean = scope.disposed;
 batch(() => count.set(2), scope);
 
 const h = hydratable('k', 'v', { scope });
@@ -457,6 +464,7 @@ export {
   doubled,
   ext,
   h,
+  isDisposed,
   map,
   nameLens,
   namePath,

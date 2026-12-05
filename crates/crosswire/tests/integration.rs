@@ -127,6 +127,12 @@ fn scope_drops_without_rc_reference_cycles_across_all_layers() {
             cx.get(a) * 2
         });
         scope.subscribe(comp, |_| {}).detach();
+        scope
+            .effect(move |cx| {
+                let _ = cx.get(comp);
+                None
+            })
+            .detach();
 
         attach_inspector(
             &scope,

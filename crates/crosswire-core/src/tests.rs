@@ -1110,3 +1110,298 @@ fn sync_scope_error_recovery_over_deep_diamond_stays_linear() {
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     assert!(start.elapsed().as_millis() < 200);
 }
+
+#[test]
+fn scope_effect_auto_tracks_cleans_up_and_drops_without_cycles() {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+
+    let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let weak = {
+        let scope = Scope::new();
+        let flag = scope.atom(true);
+        let a = scope.atom(1i32);
+        let b = scope.atom(10i32);
+
+        let log_eff = Rc::clone(&log);
+        let mut sub = scope.effect(move |cx| {
+            let val = if cx.get(flag) { cx.get(a) } else { cx.get(b) };
+            log_eff.borrow_mut().push(alloc::format!("run:{val}"));
+            let log_clean = Rc::clone(&log_eff);
+            Some(Box::new(move || {
+                log_clean.borrow_mut().push(alloc::format!("clean:{val}"));
+            }))
+        });
+
+        assert_eq!(*log.borrow(), ["run:1"]);
+        scope.batch(|| {
+            a.id();
+            scope.set(a, 2);
+            scope.set(a, 3);
+        });
+        assert_eq!(*log.borrow(), ["run:1", "clean:1", "run:3"]);
+
+        // Switch dependency to `b`
+        scope.set(flag, false);
+        assert_eq!(
+            *log.borrow(),
+            ["run:1", "clean:1", "run:3", "clean:3", "run:10"]
+        );
+        // Changing `a` must not re-run effect
+        scope.set(a, 99);
+        assert_eq!(log.borrow().len(), 5);
+
+        sub.unsubscribe();
+        assert_eq!(
+            *log.borrow(),
+            ["run:1", "clean:1", "run:3", "clean:3", "run:10", "clean:10"]
+        );
+
+        // SSR scope effect is a no-op
+        let ssr = Scope::ssr();
+        let ssr_runs = Rc::new(Cell::new(0usize));
+        let sr = Rc::clone(&ssr_runs);
+        let _ssr_sub = ssr.effect(move |_| {
+            sr.set(sr.get() + 1);
+            None
+        });
+        assert_eq!(ssr_runs.get(), 0);
+
+        // Detached effect must not leak the Scope via an Rc cycle
+        scope
+            .effect(move |cx| {
+                let _ = cx.get(b);
+                None
+            })
+            .detach();
+        scope.downgrade()
+    };
+
+    assert!(
+        weak.upgrade().is_none(),
+        "Scope leaked with detached effect"
+    );
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_parity_lifecycle_options_effect_dispose_and_weak_drop() {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::{ErrorSource, SyncAtomOptions, SyncComputedOptions, SyncScope};
+
+    struct Custom(i32);
+
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let weak = {
+        let scope = SyncScope::new();
+        let w = scope.downgrade();
+
+        let ev_w = Arc::clone(&events);
+        let ev_u = Arc::clone(&events);
+        let a = scope.atom_with_eq(
+            10i32,
+            SyncAtomOptions::new()
+                .on_watched(move || {
+                    ev_w.lock().unwrap().push(String::from("a:watched"));
+                    let ev_c = Arc::clone(&ev_w);
+                    Some(Box::new(move || {
+                        ev_c.lock().unwrap().push(String::from("a:cleanup"));
+                    }))
+                })
+                .on_unwatched(move || {
+                    ev_u.lock().unwrap().push(String::from("a:unwatched"));
+                }),
+        );
+
+        // Non-PartialEq type with custom equality via atom_with
+        let custom = scope.atom_with(
+            Custom(1),
+            SyncAtomOptions::new().equals(|x: &Custom, y: &Custom| x.0 == y.0),
+        );
+        let custom_hits = Arc::new(AtomicUsize::new(0));
+        let ch = Arc::clone(&custom_hits);
+        let custom_sub = scope.subscribe(custom, move |_| {
+            ch.fetch_add(1, Ordering::SeqCst);
+        });
+        scope.set(custom, Custom(1)); // equal -> suppressed
+        scope.set(custom, Custom(2)); // changed -> notifies
+        assert_eq!(custom_hits.load(Ordering::SeqCst), 1);
+        drop(custom_sub);
+
+        // computed_with_prev + computed_with + try_with + mutate + untracked
+        let sum = scope.computed_with_prev(move |cx, prev| cx.get(a) + prev.copied().unwrap_or(0));
+        assert_eq!(scope.try_with(sum, |v| *v).unwrap(), 10);
+        scope.mutate(a, |v| *v += 5);
+        assert_eq!(scope.get(sum), 25);
+        assert_eq!(scope.untracked(|| scope.get(a)), 15);
+
+        let ev_cw = Arc::clone(&events);
+        let doubled = scope.computed_with(
+            move |cx, _| cx.get(a) * 2,
+            SyncComputedOptions::new()
+                .equals(|x, y| x == y)
+                .on_watched(move || {
+                    ev_cw.lock().unwrap().push(String::from("d:watched"));
+                    None
+                }),
+        );
+
+        // Effect auto-tracking + cleanup + disposal
+        let ev_eff = Arc::clone(&events);
+        let mut eff_sub = scope.effect(move |cx| {
+            let v = cx.get(doubled);
+            ev_eff.lock().unwrap().push(alloc::format!("eff:{v}"));
+            let ev_cl = Arc::clone(&ev_eff);
+            Some(Box::new(move || {
+                ev_cl.lock().unwrap().push(alloc::format!("eff-clean:{v}"));
+            }))
+        });
+
+        scope.set(a, 20);
+        // Kept dependency `a` must NOT flicker unwatched/watched across recompute
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.as_str() == "a:watched")
+                .count(),
+            1
+        );
+
+        eff_sub.unsubscribe();
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.contains(&String::from("eff:30")));
+        assert!(evs.contains(&String::from("eff-clean:30")));
+        assert!(evs.contains(&String::from("eff:40")));
+        assert!(evs.contains(&String::from("eff-clean:40")));
+        assert!(evs.contains(&String::from("a:cleanup")));
+        assert!(evs.contains(&String::from("a:unwatched")));
+
+        // on_error reports panic source (Compute vs Effect)
+        let err_sources: Arc<Mutex<Vec<(String, ErrorSource)>>> = Arc::new(Mutex::new(Vec::new()));
+        let es = Arc::clone(&err_sources);
+        let _err_guard = scope.on_error(move |msg, src| {
+            es.lock().unwrap().push((String::from(msg), src));
+        });
+        let boom_flag = scope.atom(false);
+        let boom_eff = scope.effect(move |cx| {
+            assert!(!cx.get(boom_flag), "sync-eff-boom");
+            None
+        });
+        assert!(
+            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                scope.set(boom_flag, true);
+            }))
+            .is_err()
+        );
+        drop(boom_eff);
+        let recorded = err_sources.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            [(String::from("sync-eff-boom"), ErrorSource::Effect)]
+        );
+
+        // dispose() frees slots and prevents reads
+        let temp = scope.atom(1i32);
+        let before = scope.live_node_count();
+        assert!(scope.dispose(temp));
+        assert!(!scope.dispose(temp));
+        assert_eq!(scope.live_node_count(), before - 1);
+        assert_eq!(scope.try_get(temp), Err(CoreError::Disposed));
+
+        // Detached effect + hooks must not create Arc cycles preventing SyncScope drop
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_c = Arc::clone(&flag);
+        scope
+            .effect(move |cx| {
+                let _ = cx.get(a);
+                flag_c.store(true, Ordering::SeqCst);
+                None
+            })
+            .detach();
+        scope.on_watched(a, || None).detach();
+        scope.on_unwatched(a, || {}).detach();
+
+        assert!(w.upgrade().is_some());
+        w
+    };
+
+    assert!(
+        weak.upgrade().is_none(),
+        "SyncScope leaked via an internal Arc reference cycle"
+    );
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_per_thread_batch_does_not_block_unrelated_threads() {
+    use core::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use crate::SyncScope;
+
+    let scope = SyncScope::new();
+    let a = scope.atom(0i32);
+    let b = scope.atom(0i32);
+    let shared_comp = scope.computed(move |cx| cx.get(a) + cx.get(b));
+
+    let seen_a = Arc::new(AtomicI32::new(-1));
+    let seen_b = Arc::new(AtomicI32::new(-1));
+    let seen_shared = Arc::new(AtomicI32::new(-1));
+    let sa = Arc::clone(&seen_a);
+    let sb = Arc::clone(&seen_b);
+    let ss = Arc::clone(&seen_shared);
+
+    let _sub_a = scope.subscribe(a, move |&v| {
+        sa.store(v, Ordering::SeqCst);
+    });
+    let _sub_b = scope.subscribe(b, move |&v| {
+        sb.store(v, Ordering::SeqCst);
+    });
+    let _sub_shared = scope.subscribe(shared_comp, move |&v| {
+        ss.store(v, Ordering::SeqCst);
+    });
+
+    let entered_batch = Arc::new(Barrier::new(2));
+    let release_batch = Arc::new(Barrier::new(2));
+
+    let sc_t = scope.clone();
+    let eb_t = Arc::clone(&entered_batch);
+    let rb_t = Arc::clone(&release_batch);
+    let holder = thread::spawn(move || {
+        sc_t.batch(|| {
+            sc_t.set(a, 10);
+            // Signal main thread that Thread A is inside an open batch having dirtied `a` & `shared_comp`
+            eb_t.wait();
+            // Wait until main thread proves its unbatched write flushed immediately
+            rb_t.wait();
+            sc_t.set(a, 20);
+        });
+    });
+
+    entered_batch.wait();
+    // Thread A's batched `a` subscriber must NOT have flushed yet
+    assert_eq!(seen_a.load(Ordering::SeqCst), -1);
+
+    // Main thread writes `b` OUTSIDE any batch — must flush immediately without waiting on Thread A!
+    scope.set(b, 5);
+    assert_eq!(seen_b.load(Ordering::SeqCst), 5);
+    // Even `shared_comp` (already dirtied by Thread A's batch) must flush immediately for Thread B!
+    assert_eq!(seen_shared.load(Ordering::SeqCst), 15);
+    // Thread A's private `a` subscriber is still deferred in Thread A's batch
+    assert_eq!(seen_a.load(Ordering::SeqCst), -1);
+
+    release_batch.wait();
+    holder.join().unwrap();
+
+    // After Thread A exits its batch, both `a` and `shared_comp` reflect the final coalesced values
+    assert_eq!(seen_a.load(Ordering::SeqCst), 20);
+    assert_eq!(seen_shared.load(Ordering::SeqCst), 25);
+}
