@@ -21,17 +21,21 @@ function collectDeclarationFiles(dir: string, out: string[]): void {
   }
 }
 
-function rewriteDeclarationSpecifiers(content: string): string {
-  return content.replace(
+function rewriteDeclarationSpecifiers(content: string): { updated: string; replacements: number } {
+  let replacements = 0;
+  const updated = content.replace(
     RELATIVE_TS_SPECIFIER_RE,
     (_match, prefix: string, quote: string, basePath: string, modKind: string | undefined) => {
+      replacements++;
       const jsExt = modKind === 'm' ? '.mjs' : modKind === 'c' ? '.cjs' : '.js';
       return `${prefix}${quote}${basePath}${jsExt}${quote}`;
     },
   );
+  return { updated, replacements };
 }
 
 function main(): void {
+  const checkOnly = process.argv.includes('--check');
   if (!fs.existsSync(DIST_DIR)) {
     throw new Error(`dist directory not found at ${DIST_DIR}`);
   }
@@ -40,17 +44,41 @@ function main(): void {
   collectDeclarationFiles(DIST_DIR, dtsFiles);
 
   let rewrittenCount = 0;
+  let totalReplacements = 0;
   for (const filePath of dtsFiles) {
     const original = fs.readFileSync(filePath, 'utf8');
-    const updated = rewriteDeclarationSpecifiers(original);
-    if (updated !== original) {
-      fs.writeFileSync(filePath, updated, 'utf8');
+    const { updated, replacements } = rewriteDeclarationSpecifiers(original);
+    if (replacements > 0) {
+      if (!checkOnly) {
+        fs.writeFileSync(filePath, updated, 'utf8');
+      }
       rewrittenCount++;
+      totalReplacements += replacements;
     }
   }
 
+  if (checkOnly) {
+    if (rewrittenCount > 0) {
+      console.error(
+        `Found ${totalReplacements} raw relative .ts specifier(s) in ${rewrittenCount}/${dtsFiles.length} declaration files under dist/.`,
+      );
+      process.exit(1);
+    }
+    console.log(
+      `Verified 0 raw relative .ts specifiers across ${dtsFiles.length} declaration files under dist/.`,
+    );
+    return;
+  }
+
+  if (rewrittenCount === 0) {
+    console.log(
+      `0/${dtsFiles.length} declaration files under dist/ needed .ts specifier rewriting (compiler emitted .js specifiers natively; verify retirement of scripts/rewrite-dts-extensions.ts).`,
+    );
+    return;
+  }
+
   console.log(
-    `Rewrote relative .ts specifiers in ${rewrittenCount}/${dtsFiles.length} declaration files under dist/.`,
+    `Rewrote ${totalReplacements} relative .ts specifier(s) in ${rewrittenCount}/${dtsFiles.length} declaration files under dist/.`,
   );
 }
 
