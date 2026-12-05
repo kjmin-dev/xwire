@@ -5,8 +5,8 @@ import {
   ScopeImpl,
   SharedAtomExt,
   emitCapturedWrite,
+  endBatch,
   ensureAtomExt,
-  flushScope,
   getCommittedValue,
   getCommittedVersion,
   isDraftStoreTarget,
@@ -156,15 +156,6 @@ function abortReason(sig: AbortSignal): unknown {
   return typeof DOMException === 'function'
     ? new DOMException('The operation was aborted.', 'AbortError')
     : new Error('Aborted');
-}
-
-function endBatch(sc: ScopeImpl): void {
-  if (
-    !--sc._batchDepth &&
-    (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
-  ) {
-    flushScope(sc);
-  }
 }
 
 function recordExtraUndo(
@@ -423,64 +414,64 @@ export function runOptimistic<R>(
 
   return new Promise<R>((resolve, reject) => {
     const cleanup = (): void => {
-      if (outer !== undefined) outer.removeEventListener('abort', onAbort);
+      outer?.removeEventListener('abort', onAbort);
+    };
+    const fail = (err: unknown): void => {
+      if (done) return;
+      done = true;
+      cleanup();
+      layer.revert();
+      reject(err);
     };
     const onAbort = (): void => {
       if (done) return;
-      done = true;
       aborted = true;
       const reason = abortReason(outer!);
-      layer.revert();
       if (ac !== undefined && !ac.signal.aborted) ac.abort(reason);
-      reject(reason);
+      fail(reason);
     };
-    if (outer !== undefined) {
-      outer.addEventListener('abort', onAbort, { once: true });
-    }
+    outer?.addEventListener('abort', onAbort, { once: true });
 
     let ret: Promise<R> | R;
     try {
       ret = fn(tx);
     } catch (err) {
-      if (!done) {
-        done = true;
-        cleanup();
-        layer.revert();
-        reject(err);
-      }
+      fail(err);
       return;
     }
 
-    void Promise.resolve(ret).then(
-      (val) => {
-        if (done) return undefined;
-        done = true;
-        cleanup();
-        try {
-          if (layer.active) {
-            const onSettle = opts?.settle;
-            if (onSettle !== undefined) layer.settle(() => onSettle(val));
-            else layer.settle();
-          }
-          resolve(val);
-        } catch (err) {
-          reject(err);
+    void Promise.resolve(ret).then((val) => {
+      if (done) return undefined;
+      done = true;
+      cleanup();
+      try {
+        if (layer.active) {
+          const onSettle = opts?.settle;
+          if (onSettle !== undefined) layer.settle(() => onSettle(val));
+          else layer.settle();
         }
-        return undefined;
-      },
-      (err) => {
-        if (done) return;
-        done = true;
-        cleanup();
-        layer.revert();
+        resolve(val);
+      } catch (err) {
         reject(err);
-      },
-    );
+      }
+      return undefined;
+    }, fail);
   });
 }
 
 function assertOpen(d: DraftImpl): void {
   if (d._cl) throw new Error('[@xwire/core] Closed draft');
+}
+
+function refreshExternal(atom: AtomNode<any>): void {
+  const sc = atom._scope;
+  const prevD = sc._draft;
+  sc._draft = undefined;
+  try {
+    runUntracked(sc, () => atom.get());
+  } finally {
+    sc._draft = prevD;
+  }
 }
 
 class DraftImpl implements Draft, DraftInterceptor {
@@ -509,16 +500,7 @@ class DraftImpl implements Draft, DraftInterceptor {
   readAtom<T>(atom: AtomNode<T>): T {
     assertOpen(this);
     if (this._w.has(atom)) return this._w.get(atom) as T;
-    if (atom.flags & F_EXTERNAL) {
-      const sc = atom._scope;
-      const prevD = sc._draft;
-      sc._draft = undefined;
-      try {
-        runUntracked(sc, () => atom.get());
-      } finally {
-        sc._draft = prevD;
-      }
-    }
+    if (atom.flags & F_EXTERNAL) refreshExternal(atom);
     if (this.base === 'effective') {
       if (!this._rv.has(atom)) this._rv.set(atom, atom._version);
       return atom._val;
@@ -612,35 +594,17 @@ class DraftImpl implements Draft, DraftInterceptor {
     assertOpen(this);
     if (options?.verifyReads) {
       const useEff = this.base === 'effective';
-      const sc = this._sc;
       for (const [atom, ver] of this._rv) {
-        if (atom.flags & F_EXTERNAL) {
-          const prevD = sc._draft;
-          sc._draft = undefined;
-          try {
-            runUntracked(sc, () => atom.get());
-          } finally {
-            sc._draft = prevD;
-          }
-        }
-        const curVer = useEff ? atom._version : getCommittedVersion(atom);
-        if (curVer !== ver) {
-          this._cl = true;
-          this._w.clear();
-          this._sw?.clear();
-          this._rv.clear();
-          this._srv?.clear();
+        if (atom.flags & F_EXTERNAL) refreshExternal(atom);
+        if ((useEff ? atom._version : getCommittedVersion(atom)) !== ver) {
+          this.discard();
           throw new StmConflictError();
         }
       }
       if (this._srv !== undefined) {
         for (const [store, ver] of this._srv) {
           if (store._draftVersion(this.base) !== ver) {
-            this._cl = true;
-            this._w.clear();
-            this._sw?.clear();
-            this._rv.clear();
-            this._srv.clear();
+            this.discard();
             throw new StmConflictError();
           }
         }

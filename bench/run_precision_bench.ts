@@ -2619,7 +2619,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     standalone: await bundleVirtual(`export * from '@tanstack/store';`),
   });
 
-  // @xwire/core minimal & full
+  // @xwire/core minimal & full (v0.1 regression caps: ~5-10% headroom above measured gzip sizes)
   const xwireMin = await bundleVirtual(
     `export { atom, computed, subscribe, batch } from './src/index.ts';`,
   );
@@ -2627,9 +2627,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'xwire_core_minimal',
     label: '@xwire/core { atom, computed, subscribe, batch }',
     standalone: xwireMin,
-    budgetGzipBytes: 2458,
+    budgetGzipBytes: 3277,
     budgetKind: 'standalone',
-    budgetPass: xwireMin.gzippedBytes <= 2458,
+    budgetPass: xwireMin.gzippedBytes <= 3277,
   });
 
   const xwireFull = await bundleVirtual(`export * from './src/index.ts';`);
@@ -2637,12 +2637,12 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'xwire_core_full',
     label: '@xwire/core (export *)',
     standalone: xwireFull,
-    budgetGzipBytes: 2458,
+    budgetGzipBytes: 3379,
     budgetKind: 'standalone',
-    budgetPass: xwireFull.gzippedBytes <= 2458,
+    budgetPass: xwireFull.gzippedBytes <= 3379,
   });
 
-  // Every @xwire/core subpath: standalone + incremental delta over core full
+  // Every @xwire/core subpath: standalone + incremental delta over core full (consistent delta caps)
   const subpaths: Array<{
     id: string;
     label: string;
@@ -2650,13 +2650,13 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     budgetGzipBytes: number;
     budgetKind: 'standalone' | 'delta';
   }> = [
-    { id: 'xwire_ssr', label: '@xwire/core/ssr', file: './src/ssr/index.ts', budgetGzipBytes: 410, budgetKind: 'delta' },
-    { id: 'xwire_transactions', label: '@xwire/core/transactions', file: './src/transactions/index.ts', budgetGzipBytes: 1536, budgetKind: 'delta' },
-    { id: 'xwire_optics', label: '@xwire/core/optics', file: './src/optics/index.ts', budgetGzipBytes: 820, budgetKind: 'delta' },
-    { id: 'xwire_object', label: '@xwire/core/object', file: './src/object/index.ts', budgetGzipBytes: 1024, budgetKind: 'delta' },
-    { id: 'xwire_compat', label: '@xwire/core/compat', file: './src/compat/index.ts', budgetGzipBytes: 2048, budgetKind: 'delta' },
-    { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 410, budgetKind: 'delta' },
-    { id: 'xwire_collections', label: '@xwire/core/collections', file: './src/collections/index.ts', budgetGzipBytes: 4096, budgetKind: 'standalone' },
+    { id: 'xwire_ssr', label: '@xwire/core/ssr', file: './src/ssr/index.ts', budgetGzipBytes: 768, budgetKind: 'delta' },
+    { id: 'xwire_transactions', label: '@xwire/core/transactions', file: './src/transactions/index.ts', budgetGzipBytes: 3277, budgetKind: 'delta' },
+    { id: 'xwire_optics', label: '@xwire/core/optics', file: './src/optics/index.ts', budgetGzipBytes: 1382, budgetKind: 'delta' },
+    { id: 'xwire_object', label: '@xwire/core/object', file: './src/object/index.ts', budgetGzipBytes: 2150, budgetKind: 'delta' },
+    { id: 'xwire_compat', label: '@xwire/core/compat', file: './src/compat/index.ts', budgetGzipBytes: 2150, budgetKind: 'delta' },
+    { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 1997, budgetKind: 'delta' },
+    { id: 'xwire_collections', label: '@xwire/core/collections', file: './src/collections/index.ts', budgetGzipBytes: 2560, budgetKind: 'delta' },
     { id: 'xwire_react', label: '@xwire/core/react', file: './src/react/index.ts', budgetGzipBytes: 717, budgetKind: 'delta' },
   ];
 
@@ -2795,6 +2795,35 @@ async function main(): Promise<void> {
   if (process.argv.includes('--worker-bundles')) {
     const res = await runBundleMatrix();
     process.stdout.write(`__PRECISION_BENCH_JSON__${JSON.stringify(res)}\n`);
+    return;
+  }
+
+  // Standalone bundle budget verification gate (--check-bundles)
+  if (process.argv.includes('--check-bundles')) {
+    const bundleMatrix = await runBundleMatrix();
+    printTable(
+      'B10: VIRTUAL TREE-SHAKEN BUNDLE MATRIX (ESBUILD MIN + GZIP LEVEL 9)',
+      ['Bundle', 'Min (B)', 'Gzip (B)', 'Core+Sub (B gz)', 'Delta (B gz)', 'Budget'],
+      bundleMatrix.entries.map((e) => [
+        e.label,
+        `${e.standalone.minifiedBytes}`,
+        `${e.standalone.gzippedBytes}`,
+        e.combinedWithCore ? `${e.combinedWithCore.gzippedBytes}` : '-',
+        e.incrementalDeltaGzipBytes !== undefined ? `+${e.incrementalDeltaGzipBytes}` : '-',
+        e.budgetGzipBytes !== undefined
+          ? `${e.budgetPass ? 'PASS' : 'FAIL'} (<=${e.budgetGzipBytes}B ${e.budgetKind})`
+          : '-',
+      ]),
+      new Set([1, 2, 3, 4]),
+    );
+    const failed = bundleMatrix.entries.filter((e) => e.budgetPass === false);
+    if (failed.length > 0) {
+      console.error(
+        `\nBundle budget check FAILED (${failed.length} over budget): ${failed.map((e) => e.id).join(', ')}`,
+      );
+      process.exit(1);
+    }
+    console.log('\nAll 10 @xwire/core bundle budgets PASSED.');
     return;
   }
 

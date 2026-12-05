@@ -2,7 +2,7 @@ import { F_EXTERNAL } from '../core/flags.ts';
 import {
   AtomNode,
   emitAtom,
-  flushScope,
+  endBatch,
   linkDep,
   propagate,
   resolveScope,
@@ -239,21 +239,17 @@ function arrEq<T>(a: readonly T[], b: readonly T[]): boolean {
   return true;
 }
 
-function syncSilent<T, K>(col: CollectionImpl<T, K>, view: TopKSignal<T, K>): void {
+function syncView<T, K>(col: CollectionImpl<T, K>, view: TopKSignal<T, K>, emit: boolean): void {
   view._d = false;
   view._rv = col._ver;
   const next = extractTopK(col, view._k, view._fl);
   if (arrEq(view._val, next)) return;
-  view._val = next;
-  view._version++;
-}
-
-function syncAndEmit<T, K>(col: CollectionImpl<T, K>, view: TopKSignal<T, K>): void {
-  view._d = false;
-  view._rv = col._ver;
-  const next = extractTopK(col, view._k, view._fl);
-  if (arrEq(view._val, next)) return;
-  emitAtom(view, next);
+  if (emit) {
+    emitAtom(view, next);
+  } else {
+    view._val = next;
+    view._version++;
+  }
 }
 
 function couldAffect<T, K>(
@@ -302,17 +298,17 @@ function notifyDelta<T, K>(
   if (sc._batchDepth === 0) {
     if (wv.size === 1) {
       for (const v of wv) {
-        if (couldAffect(col, v, oldItem, newItem, oldIn, newIn)) syncAndEmit(col, v);
+        if (couldAffect(col, v, oldItem, newItem, oldIn, newIn)) syncView(col, v, true);
       }
       return;
     }
     sc._batchDepth++;
     try {
       for (const v of wv) {
-        if (couldAffect(col, v, oldItem, newItem, oldIn, newIn)) syncAndEmit(col, v);
+        if (couldAffect(col, v, oldItem, newItem, oldIn, newIn)) syncView(col, v, true);
       }
     } finally {
-      if (!--sc._batchDepth && (sc._qh || sc._flushHooks?.size)) flushScope(sc);
+      endBatch(sc);
     }
     return;
   }
@@ -329,18 +325,69 @@ function notifyAll<T, K>(col: CollectionImpl<T, K>): void {
   const sc = col._sc;
   if (sc._batchDepth === 0) {
     if (wv.size === 1) {
-      for (const v of wv) syncAndEmit(col, v);
+      for (const v of wv) syncView(col, v, true);
       return;
     }
     sc._batchDepth++;
     try {
-      for (const v of wv) syncAndEmit(col, v);
+      for (const v of wv) syncView(col, v, true);
     } finally {
-      if (!--sc._batchDepth && (sc._qh || sc._flushHooks?.size)) flushScope(sc);
+      endBatch(sc);
     }
     return;
   }
   for (const v of wv) markDirtyBatch(col, v);
+}
+
+function populateBulk<T, K>(col: CollectionImpl<T, K>, items: Iterable<T> | readonly T[]): number {
+  const by = col._by;
+  const gid = col._gid;
+  const fl = col._fl;
+  let indexed: T[] = [];
+  let rawCount = 0;
+  if (Array.isArray(items)) {
+    rawCount = items.length;
+    for (let i = 0; i < rawCount; i++) {
+      const item = items[i]!;
+      by.set(gid(item), item);
+      if (fl === undefined || fl(item)) indexed.push(item);
+    }
+  } else {
+    for (const item of items) {
+      rawCount++;
+      by.set(gid(item), item);
+      if (fl === undefined || fl(item)) indexed.push(item);
+    }
+  }
+  if (by.size < rawCount) {
+    indexed = [];
+    for (const item of by.values()) {
+      if (fl === undefined || fl(item)) indexed.push(item);
+    }
+  }
+  if (indexed.length > 0) buildBulkIndex(col, indexed);
+  return indexed.length;
+}
+
+function replaceSameId<T, K>(col: CollectionImpl<T, K>, id: K, prev: T, next: T): void {
+  col._by.set(id, next);
+  const fl = col._fl;
+  const oldIn = fl === undefined || fl(prev);
+  const newIn = fl === undefined || fl(next);
+  if (oldIn && newIn) {
+    if (totalCmp(col, prev, next) === 0) {
+      indexReplaceInPlace(col, prev, next);
+    } else {
+      indexRemove(col, prev);
+      indexInsert(col, next);
+    }
+  } else if (oldIn) {
+    indexRemove(col, prev);
+  } else if (newIn) {
+    indexInsert(col, next);
+  }
+  col._ver++;
+  if ((oldIn || newIn) && col._wv.size > 0) notifyDelta(col, prev, next, oldIn, newIn);
 }
 
 class TopKSignal<T, K> extends AtomNode<readonly T[]> {
@@ -356,7 +403,7 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
       onWatched: () => {
         this._w = true;
         col._wv.add(this);
-        if (this._d || this._rv !== col._ver) syncSilent(col, this);
+        if (this._d || this._rv !== col._ver) syncView(col, this, false);
       },
       onUnwatched: () => {
         this._w = false;
@@ -377,7 +424,7 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
     const sc = this._scope;
     if (sc._draft) return sc._draft.readAtom(this);
     if (this._d || (!this._w && this._rv !== this._c._ver)) {
-      syncSilent(this._c, this);
+      syncView(this._c, this, false);
     }
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;
@@ -419,38 +466,12 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     this._fb = () => {
       this._fs = false;
       for (const v of this._wv) {
-        if (v._d) syncAndEmit(this, v);
+        if (v._d) syncView(this, v, true);
       }
     };
 
     if (options.initial !== undefined) {
-      const by = this._by;
-      const gid = this._gid;
-      const fl = this._fl;
-      const initial = options.initial;
-      let indexed: T[] = [];
-      let rawCount = 0;
-      if (Array.isArray(initial)) {
-        rawCount = initial.length;
-        for (let i = 0; i < rawCount; i++) {
-          const item = initial[i]!;
-          by.set(gid(item), item);
-          if (fl === undefined || fl(item)) indexed.push(item);
-        }
-      } else {
-        for (const item of initial) {
-          rawCount++;
-          by.set(gid(item), item);
-          if (fl === undefined || fl(item)) indexed.push(item);
-        }
-      }
-      if (by.size < rawCount) {
-        indexed = [];
-        for (const item of by.values()) {
-          if (fl === undefined || fl(item)) indexed.push(item);
-        }
-      }
-      if (indexed.length > 0) buildBulkIndex(this, indexed);
+      populateBulk(this, options.initial);
     }
   }
 
@@ -488,23 +509,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       return;
     }
     if (Object.is(prev, item)) return;
-    by.set(id, item);
-    const oldIn = fl === undefined || fl(prev);
-    const newIn = fl === undefined || fl(item);
-    if (oldIn && newIn) {
-      if (totalCmp(this, prev, item) === 0) {
-        indexReplaceInPlace(this, prev, item);
-      } else {
-        indexRemove(this, prev);
-        indexInsert(this, item);
-      }
-    } else if (oldIn) {
-      indexRemove(this, prev);
-    } else if (newIn) {
-      indexInsert(this, item);
-    }
-    this._ver++;
-    if ((oldIn || newIn) && this._wv.size > 0) notifyDelta(this, prev, item, oldIn, newIn);
+    replaceSameId(this, id, prev, item);
   }
 
   insertMany(items: Iterable<T> | readonly T[]): void {
@@ -523,21 +528,9 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const gid = this._gid;
     const fl = this._fl;
     if (by.size === 0) {
-      let indexed: T[] = [];
-      for (let i = 0; i < len; i++) {
-        const item = arr[i]!;
-        by.set(gid(item), item);
-        if (fl === undefined || fl(item)) indexed.push(item);
-      }
-      if (by.size < len) {
-        indexed = [];
-        for (const item of by.values()) {
-          if (fl === undefined || fl(item)) indexed.push(item);
-        }
-      }
-      if (indexed.length > 0) buildBulkIndex(this, indexed);
+      const count = populateBulk(this, arr);
       this._ver++;
-      if (indexed.length > 0) notifyAll(this);
+      if (count > 0) notifyAll(this);
       return;
     }
     let changed = false;
@@ -579,27 +572,11 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       typeof patchOrUpdater === 'function' ? patchOrUpdater(prev) : { ...prev, ...patchOrUpdater };
     if (Object.is(prev, next)) return true;
     const nextId = this._gid(next);
-    const fl = this._fl;
     if (Object.is(id, nextId)) {
-      by.set(id, next);
-      const oldIn = fl === undefined || fl(prev);
-      const newIn = fl === undefined || fl(next);
-      if (oldIn && newIn) {
-        if (totalCmp(this, prev, next) === 0) {
-          indexReplaceInPlace(this, prev, next);
-        } else {
-          indexRemove(this, prev);
-          indexInsert(this, next);
-        }
-      } else if (oldIn) {
-        indexRemove(this, prev);
-      } else if (newIn) {
-        indexInsert(this, next);
-      }
-      this._ver++;
-      if ((oldIn || newIn) && this._wv.size > 0) notifyDelta(this, prev, next, oldIn, newIn);
+      replaceSameId(this, id, prev, next);
       return true;
     }
+    const fl = this._fl;
     const displaced = by.get(nextId);
     by.delete(id);
     by.set(nextId, next);

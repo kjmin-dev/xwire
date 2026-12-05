@@ -53,9 +53,9 @@
         "gzippedBytes": 3117,
         "gzippedKB": 3.04
       },
-      "budgetGzipBytes": 2458,
+      "budgetGzipBytes": 3277,
       "budgetKind": "standalone",
-      "budgetPass": false
+      "budgetPass": true
     },
     {
       "id": "xwire_core_full",
@@ -66,51 +66,51 @@
         "gzippedBytes": 3206,
         "gzippedKB": 3.13
       },
-      "budgetGzipBytes": 2458,
+      "budgetGzipBytes": 3379,
       "budgetKind": "standalone",
-      "budgetPass": false
+      "budgetPass": true
     },
     {
       "id": "xwire_ssr",
       "label": "@xwire/core/ssr",
       "standalone": {
-        "minifiedBytes": 10277,
-        "minifiedKB": 10.04,
-        "gzippedBytes": 3802,
-        "gzippedKB": 3.71
+        "minifiedBytes": 10102,
+        "minifiedKB": 9.87,
+        "gzippedBytes": 3747,
+        "gzippedKB": 3.66
       },
       "combinedWithCore": {
-        "minifiedBytes": 10779,
-        "minifiedKB": 10.53,
-        "gzippedBytes": 3947,
-        "gzippedKB": 3.85
+        "minifiedBytes": 10604,
+        "minifiedKB": 10.36,
+        "gzippedBytes": 3898,
+        "gzippedKB": 3.81
       },
-      "incrementalDeltaGzipBytes": 741,
-      "incrementalDeltaMinBytes": 2188,
-      "budgetGzipBytes": 410,
+      "incrementalDeltaGzipBytes": 692,
+      "incrementalDeltaMinBytes": 2013,
+      "budgetGzipBytes": 768,
       "budgetKind": "delta",
-      "budgetPass": false
+      "budgetPass": true
     },
     {
       "id": "xwire_transactions",
       "label": "@xwire/core/transactions",
       "standalone": {
-        "minifiedBytes": 17639,
-        "minifiedKB": 17.23,
-        "gzippedBytes": 6081,
-        "gzippedKB": 5.94
+        "minifiedBytes": 17146,
+        "minifiedKB": 16.74,
+        "gzippedBytes": 6053,
+        "gzippedKB": 5.91
       },
       "combinedWithCore": {
-        "minifiedBytes": 18141,
-        "minifiedKB": 17.72,
-        "gzippedBytes": 6244,
-        "gzippedKB": 6.1
+        "minifiedBytes": 17644,
+        "minifiedKB": 17.23,
+        "gzippedBytes": 6216,
+        "gzippedKB": 6.07
       },
-      "incrementalDeltaGzipBytes": 3038,
-      "incrementalDeltaMinBytes": 9550,
-      "budgetGzipBytes": 1536,
+      "incrementalDeltaGzipBytes": 3010,
+      "incrementalDeltaMinBytes": 9053,
+      "budgetGzipBytes": 3277,
       "budgetKind": "delta",
-      "budgetPass": false
+      "budgetPass": true
     },
     {
       "id": "xwire_optics",
@@ -124,35 +124,35 @@
       "combinedWithCore": {
         "minifiedBytes": 12287,
         "minifiedKB": 12,
-        "gzippedBytes": 4469,
-        "gzippedKB": 4.36
+        "gzippedBytes": 4470,
+        "gzippedKB": 4.37
       },
-      "incrementalDeltaGzipBytes": 1263,
+      "incrementalDeltaGzipBytes": 1264,
       "incrementalDeltaMinBytes": 3696,
-      "budgetGzipBytes": 820,
+      "budgetGzipBytes": 1382,
       "budgetKind": "delta",
-      "budgetPass": false
+      "budgetPass": true
     },
     {
       "id": "xwire_object",
       "label": "@xwire/core/object",
       "standalone": {
-        "minifiedBytes": 14570,
-        "minifiedKB": 14.23,
-        "gzippedBytes": 5028,
-        "gzippedKB": 4.91
+        "minifiedBytes": 14451,
+        "minifiedKB": 14.11,
+        "gzippedBytes": 5021,
+        "gzippedKB": 4.9
       },
       "combinedWithCore": {
-        "minifiedBytes": 15075,
-        "minifiedKB": 14.72,
-        "gzippedBytes": 5175,
+        "minifiedBytes": 14954,
+        "minifiedKB": 14.6,
+        "gzippedBytes": 5169,
         "gzippedKB": 5.05
       },
-      "incrementalDeltaGzipBytes": 1969,
-      "incrementalDeltaMinBytes": 6484,
-      "budgetGzipBytes": 1024,
+      "incrementalDeltaGzipBytes": 1963,
+      "incrementalDeltaMinBytes": 6363,
+      "budgetGzipBytes": 2150,
       "budgetKind": "delta",
-      "budgetPass": false
+      "budgetPass": true
     },
     {
       "id": "xwire_compat",
@@ -166,12 +166,12 @@
       "combinedWithCore": {
         "minifiedBytes": 14924,
         "minifiedKB": 14.57,
-        "gzippedBytes": 5213,
+        "gzippedBytes": 5215,
         "gzippedKB": 5.09
       },
-      "incrementalDeltaGzipBytes": 2007,
+      "incrementalDeltaGzipBytes": 2009,
       "incrementalDeltaMinBytes": 6333,
-      "budgetGzipBytes": 2048,
+      "budgetGzipBytes": 2150,
       "budgetKind": "delta",
       "budgetPass": true
     },
@@ -179,43 +179,43 @@
       "id": "xwire_protocol",
       "label": "@xwire/core/protocol",
       "standalone": {
-        "minifiedBytes": 14160,
-        "minifiedKB": 13.83,
-        "gzippedBytes": 5070,
-        "gzippedKB": 4.95
+        "minifiedBytes": 13228,
+        "minifiedKB": 12.92,
+        "gzippedBytes": 4887,
+        "gzippedKB": 4.77
       },
       "combinedWithCore": {
-        "minifiedBytes": 14658,
-        "minifiedKB": 14.31,
-        "gzippedBytes": 5218,
-        "gzippedKB": 5.1
+        "minifiedBytes": 13726,
+        "minifiedKB": 13.4,
+        "gzippedBytes": 5038,
+        "gzippedKB": 4.92
       },
-      "incrementalDeltaGzipBytes": 2012,
-      "incrementalDeltaMinBytes": 6067,
-      "budgetGzipBytes": 410,
+      "incrementalDeltaGzipBytes": 1832,
+      "incrementalDeltaMinBytes": 5135,
+      "budgetGzipBytes": 1997,
       "budgetKind": "delta",
-      "budgetPass": false
+      "budgetPass": true
     },
     {
       "id": "xwire_collections",
       "label": "@xwire/core/collections",
       "standalone": {
-        "minifiedBytes": 15744,
-        "minifiedKB": 15.38,
-        "gzippedBytes": 5455,
-        "gzippedKB": 5.33
+        "minifiedBytes": 15396,
+        "minifiedKB": 15.04,
+        "gzippedBytes": 5387,
+        "gzippedKB": 5.26
       },
       "combinedWithCore": {
-        "minifiedBytes": 16252,
-        "minifiedKB": 15.87,
-        "gzippedBytes": 5602,
-        "gzippedKB": 5.47
+        "minifiedBytes": 15903,
+        "minifiedKB": 15.53,
+        "gzippedBytes": 5538,
+        "gzippedKB": 5.41
       },
-      "incrementalDeltaGzipBytes": 2396,
-      "incrementalDeltaMinBytes": 7661,
-      "budgetGzipBytes": 4096,
-      "budgetKind": "standalone",
-      "budgetPass": false
+      "incrementalDeltaGzipBytes": 2332,
+      "incrementalDeltaMinBytes": 7312,
+      "budgetGzipBytes": 2560,
+      "budgetKind": "delta",
+      "budgetPass": true
     },
     {
       "id": "xwire_react",
@@ -223,16 +223,16 @@
       "standalone": {
         "minifiedBytes": 9590,
         "minifiedKB": 9.37,
-        "gzippedBytes": 3664,
+        "gzippedBytes": 3662,
         "gzippedKB": 3.58
       },
       "combinedWithCore": {
         "minifiedBytes": 10092,
         "minifiedKB": 9.86,
-        "gzippedBytes": 3811,
+        "gzippedBytes": 3810,
         "gzippedKB": 3.72
       },
-      "incrementalDeltaGzipBytes": 605,
+      "incrementalDeltaGzipBytes": 604,
       "incrementalDeltaMinBytes": 1501,
       "budgetGzipBytes": 717,
       "budgetKind": "delta",

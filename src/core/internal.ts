@@ -62,13 +62,45 @@ export interface LiftedWritableSignal<T = any> extends WritableSignal<T> {
 
 export function isDraftStoreTarget<T = any>(sig: unknown): sig is DraftStoreTarget<T> {
   return (
-    typeof sig === 'object' &&
-    sig !== null &&
+    sig != null &&
     typeof (sig as DraftStoreTarget<T>)._draftRead === 'function' &&
-    typeof (sig as DraftStoreTarget<T>)._draftVersion === 'function' &&
-    typeof (sig as DraftStoreTarget<T>)._draftCommit === 'function' &&
     (sig as DraftStoreTarget<T>)._dep instanceof AtomNode
   );
+}
+
+export interface LiftedRootSignal<T = any> extends LiftedWritableSignal<T> {
+  _rootSignal(): WritableSignal<any>;
+  _readFromRoot(rootVal: unknown): T;
+}
+
+export function isLiftedSignal<T = any>(sig: unknown): sig is LiftedRootSignal<T> {
+  return (
+    sig != null &&
+    typeof (sig as LiftedWritableSignal<T>)._rootSignal === 'function' &&
+    typeof (sig as LiftedWritableSignal<T>)._readFromRoot === 'function'
+  );
+}
+
+export function defineProp(obj: Record<PropertyKey, any>, key: PropertyKey, val: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = val;
+  }
+}
+
+export function endBatch(sc: ScopeImpl): void {
+  if (
+    !--sc._batchDepth &&
+    (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
+  ) {
+    flushScope(sc);
+  }
 }
 
 export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
@@ -99,29 +131,23 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
     const sc = atom._scope;
     sc._inst?.onWrite?.(atom, prevBase, nextBase, prevVer);
     const onBase = this.onBaseChange;
-    if (onBase === undefined) {
-      if (this.intents === undefined || this.intents.length === 0) {
-        applyAtomEffectiveValue(atom, nextBase);
-        return;
-      }
-      recomputeAtomEffectiveValue(atom, this);
-      return;
-    }
-    sc._batchDepth++;
-    try {
+    const sync = (): void => {
       if (this.intents === undefined || this.intents.length === 0) {
         applyAtomEffectiveValue(atom, nextBase);
       } else {
         recomputeAtomEffectiveValue(atom, this);
       }
+    };
+    if (onBase === undefined) {
+      sync();
+      return;
+    }
+    sc._batchDepth++;
+    try {
+      sync();
       onBase(atom, prevBase, nextBase);
     } finally {
-      if (
-        !--sc._batchDepth &&
-        (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
-      ) {
-        flushScope(sc);
-      }
+      endBatch(sc);
     }
   }
 }
@@ -212,10 +238,8 @@ export function scheduleFlushHook(scope: ScopeImpl, fn: () => void): void {
 export function readSignalCommitted<T>(scope: ScopeImpl, sig: WritableSignal<T>): T {
   if (sig instanceof AtomNode) return getCommittedValue(sig);
   if (isDraftStoreTarget<T>(sig)) return sig._draftRead('committed');
-  const lifted = sig as LiftedWritableSignal<T>;
-  if (typeof lifted._rootSignal === 'function' && typeof lifted._readFromRoot === 'function') {
-    const rootSig = lifted._rootSignal();
-    return lifted._readFromRoot(readSignalCommitted(scope, rootSig));
+  if (isLiftedSignal<T>(sig)) {
+    return sig._readFromRoot(readSignalCommitted(scope, sig._rootSignal()));
   }
   return runUntracked(scope, () => sig.get());
 }
@@ -259,10 +283,6 @@ export function registerKeyedSignal<T>(
     writeSignalBase(scope, sig, val);
   }
   (scope._keyed ??= new Map()).set(key, sig);
-}
-
-export function registerKeyedAtom<T>(scope: ScopeImpl, key: string, atom: AtomNode<T>): void {
-  registerKeyedSignal(scope, key, atom);
 }
 
 export function resolveScope(scope?: ReactiveScope): ScopeImpl {

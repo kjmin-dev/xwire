@@ -2,6 +2,7 @@ import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
   ScopeImpl,
+  defineProp,
   emitAtom,
   resolveScope,
   type DraftStoreTarget,
@@ -58,19 +59,6 @@ function isPlainOrArray(val: unknown): val is Record<PropertyKey, unknown> | unk
   if (Array.isArray(val)) return true;
   const proto = Object.getPrototypeOf(val);
   return proto === Object.prototype || proto === null;
-}
-
-function setProp(obj: Record<PropertyKey, unknown>, key: PropertyKey, val: unknown): void {
-  if (key === '__proto__') {
-    Object.defineProperty(obj, key, {
-      value: val,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  } else {
-    obj[key] = val;
-  }
 }
 
 function markTraversed(ctx: SelectCtx, node: PathTrieNode): void {
@@ -247,7 +235,7 @@ function populateClone(
   const keys = Object.keys(src);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
-    setProp(out, k, unwrapAny(src[k], visiting, clones, cyc));
+    defineProp(out, k, unwrapAny(src[k], visiting, clones, cyc));
   }
   const syms = Object.getOwnPropertySymbols(src);
   for (let i = 0; i < syms.length; i++) {
@@ -296,15 +284,15 @@ function unwrapContainer(
       const item = val[k];
       const next = unwrapAny(item, visiting, clones, cyc);
       if (copy !== undefined) {
-        setProp(copy as Record<PropertyKey, unknown>, k, next);
+        defineProp(copy as Record<PropertyKey, unknown>, k, next);
       } else if (!Object.is(item, next)) {
         const out: Record<PropertyKey, unknown> =
           Object.getPrototypeOf(val) === null ? Object.create(null) : {};
         for (let j = 0; j < i; j++) {
           const pk = keys[j]!;
-          setProp(out, pk, val[pk]);
+          defineProp(out, pk, val[pk]);
         }
-        setProp(out, k, next);
+        defineProp(out, k, next);
         copy = out;
       }
     }
@@ -321,7 +309,7 @@ function unwrapContainer(
           Object.getPrototypeOf(val) === null ? Object.create(null) : {};
         for (let j = 0; j < keys.length; j++) {
           const pk = keys[j]!;
-          setProp(out, pk, val[pk]);
+          defineProp(out, pk, val[pk]);
         }
         for (let j = 0; j < i; j++) {
           const ps = syms[j]!;
@@ -478,7 +466,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
       d.writeStore(this, (prev) => {
         if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
         const copy = { ...prev } as Record<PropertyKey, unknown>;
-        setProp(copy, dk, value);
+        defineProp(copy, dk, value);
         return copy as T;
       });
       return;
@@ -490,7 +478,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     if (hadKey && Object.is(prevVal, value)) return;
 
     const next = { ...prev } as Record<PropertyKey, unknown>;
-    setProp(next, k, value);
+    defineProp(next, k, value);
     this._d = next as T;
 
     const rt = this._rt;

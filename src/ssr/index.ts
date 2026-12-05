@@ -1,7 +1,8 @@
 import {
   AtomNode,
   ScopeImpl,
-  flushScope,
+  defineProp,
+  endBatch,
   readSignalCommitted,
   registerKeyedSignal,
   resolveDepNode,
@@ -33,32 +34,21 @@ export function hydratable<T>(
 ): Atom<T> | WritableSignal<any> {
   if (typeof keyOrSignal === 'string') {
     const sc = resolveScope(options?.scope);
-    const atomOpts: AtomOptions<T> =
-      options === undefined
-        ? { key: keyOrSignal }
-        : {
-            equals: options.equals,
-            onWatched: options.onWatched,
-            onUnwatched: options.onUnwatched,
-            key: keyOrSignal,
-          };
-    return sc.atom(initialOrKey as T, atomOpts);
+    return sc.atom(
+      initialOrKey as T,
+      options === undefined ? { key: keyOrSignal } : { ...options, key: keyOrSignal },
+    );
   }
-  const key = initialOrKey as string;
   if (
-    typeof keyOrSignal === 'object' &&
-    keyOrSignal !== null &&
+    keyOrSignal != null &&
     typeof keyOrSignal.get === 'function' &&
     typeof keyOrSignal.set === 'function'
   ) {
-    const dep = resolveDepNode(keyOrSignal);
     const sc =
       options?.scope !== undefined
         ? resolveScope(options.scope)
-        : dep !== undefined
-          ? dep._scope
-          : resolveScope();
-    registerKeyedSignal(sc, key, keyOrSignal);
+        : (resolveDepNode(keyOrSignal)?._scope ?? resolveScope());
+    registerKeyedSignal(sc, initialOrKey as string, keyOrSignal);
     return keyOrSignal;
   }
   throw new TypeError('[@xwire/core/ssr] hydratable() expects a key string or a WritableSignal');
@@ -70,22 +60,15 @@ export function dehydrate(scope?: ReactiveScope): HydratedState {
   const keyed = sc._keyed;
   if (keyed !== undefined) {
     for (const [k, sig] of keyed) {
-      const val =
+      defineProp(
+        out,
+        k,
         sig instanceof AtomNode
           ? sig._ext !== undefined
             ? sig._ext.baseVal
             : sig._val
-          : readSignalCommitted(sc, sig);
-      if (k === '__proto__') {
-        Object.defineProperty(out, k, {
-          value: val,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      } else {
-        out[k] = val;
-      }
+          : readSignalCommitted(sc, sig),
+      );
     }
   }
   return out;
@@ -127,11 +110,6 @@ export function hydrate(
     }
   } finally {
     sc._draft = prevD;
-    if (
-      !--sc._batchDepth &&
-      (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
-    ) {
-      flushScope(sc);
-    }
+    endBatch(sc);
   }
 }
