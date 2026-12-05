@@ -6,6 +6,7 @@ import {
   SharedAtomExt,
   emitCapturedWrite,
   ensureAtomExt,
+  flushScope,
   getCommittedValue,
   getCommittedVersion,
   isDraftStoreTarget,
@@ -23,6 +24,7 @@ import {
   type LayerIntentRecord,
   type LiftedWritableSignal,
   type WriteCaptureFn,
+  type WriteCaptureHandle,
 } from '../core/internal.ts';
 import type { ReactiveScope, ReadableSignal, WritableSignal } from '../core/types.ts';
 
@@ -156,17 +158,63 @@ function abortReason(sig: AbortSignal): unknown {
     : new Error('Aborted');
 }
 
+function endBatch(sc: ScopeImpl): void {
+  if (
+    !--sc._batchDepth &&
+    (sc._qh !== undefined || (sc._flushHooks !== undefined && sc._flushHooks.size > 0))
+  ) {
+    flushScope(sc);
+  }
+}
+
+function recordExtraUndo(
+  map: Map<AtomNode<any>, UndoEntry>,
+  atom: AtomNode<any>,
+  prevBase: unknown,
+  prevBaseVer: number,
+): void {
+  if (!map.has(atom)) {
+    const hasExt = atom._ext !== undefined;
+    map.set(atom, [
+      prevBase,
+      prevBaseVer,
+      hasExt ? atom._val : prevBase,
+      hasExt ? atom._version : prevBaseVer,
+    ]);
+  }
+}
+
+function finishSettleAtom(atom: AtomNode<any>): void {
+  const ext = atom._ext as SharedAtomExt<any> | undefined;
+  if (ext !== undefined) {
+    if (ext.intents !== undefined && ext.intents.length === 0) {
+      ext.intents = undefined;
+    }
+    recomputeAtomEffectiveValue(atom, ext);
+  }
+}
+
+function revertAtom(atom: AtomNode<any>, layer: OptimisticLayerImpl): void {
+  const ext = atom._ext as SharedAtomExt<any> | undefined;
+  if (ext !== undefined) {
+    stripLayerIntents(ext, layer, false);
+    recomputeAtomEffectiveValue(atom, ext);
+  }
+}
+
 class OptimisticLayerImpl implements OptimisticLayer {
   declare readonly _seq: number;
   declare _sc: ScopeImpl;
   declare _a: boolean;
-  declare _t: Set<AtomNode<any>>;
+  declare _t0: AtomNode<any> | undefined;
+  declare _ts: Set<AtomNode<any>> | undefined;
 
   constructor(scope: ScopeImpl) {
     this._seq = ++_layerSeq;
     this._sc = scope;
     this._a = true;
-    this._t = new Set();
+    this._t0 = undefined;
+    this._ts = undefined;
   }
 
   get active(): boolean {
@@ -196,100 +244,127 @@ class OptimisticLayerImpl implements OptimisticLayer {
       if (intents.length === 0) ext.intents = undefined;
       throw err;
     }
-    this._t.add(atom);
+    const t0 = this._t0;
+    if (t0 === undefined) {
+      this._t0 = atom;
+    } else if (t0 !== atom) {
+      (this._ts ??= new Set([t0])).add(atom);
+    }
   }
 
   revert(): void {
     if (!this._a) return;
     this._a = false;
-    const touched = this._t;
-    if (touched.size === 0) return;
-    this._sc.batch(() => {
-      try {
-        for (const atom of touched) {
-          const ext = atom._ext as SharedAtomExt<any> | undefined;
-          if (ext !== undefined) {
-            stripLayerIntents(ext, this, false);
-            recomputeAtomEffectiveValue(atom, ext);
-          }
+    const t0 = this._t0;
+    if (t0 === undefined) return;
+    this._t0 = undefined;
+    const ts = this._ts;
+    this._ts = undefined;
+    const sc = this._sc;
+    sc._batchDepth++;
+    try {
+      if (ts === undefined) {
+        revertAtom(t0, this);
+      } else {
+        try {
+          for (const atom of ts) revertAtom(atom, this);
+        } finally {
+          ts.clear();
         }
-      } finally {
-        touched.clear();
       }
-    });
+    } finally {
+      endBatch(sc);
+    }
   }
 
   settle(serverUpdate?: () => void): void {
     if (!this._a) return;
     this._a = false;
-    const touched = this._t;
+    const t0 = this._t0;
+    const ts = this._ts;
+    this._t0 = undefined;
+    this._ts = undefined;
     const sc = this._sc;
-    sc.batch(() => {
-      const undo = new Map<AtomNode<any>, UndoEntry>();
-      for (const atom of touched) {
-        undo.set(atom, [
-          getCommittedValue(atom),
-          getCommittedVersion(atom),
-          atom._val,
-          atom._version,
-        ]);
-        const ext = atom._ext as SharedAtomExt<any> | undefined;
-        if (ext !== undefined) stripLayerIntents(ext, this, true);
+    sc._batchDepth++;
+    try {
+      let u0Base: unknown;
+      let u0BaseVer = 0;
+      let u0Eff: unknown;
+      let u0EffVer = 0;
+      let undo: Map<AtomNode<any>, UndoEntry> | undefined;
+
+      if (ts === undefined) {
+        if (t0 !== undefined) {
+          u0Base = getCommittedValue(t0);
+          u0BaseVer = getCommittedVersion(t0);
+          u0Eff = t0._val;
+          u0EffVer = t0._version;
+          const ext = t0._ext as SharedAtomExt<any> | undefined;
+          if (ext !== undefined) stripLayerIntents(ext, this, true);
+        }
+      } else {
+        undo = new Map();
+        for (const atom of ts) {
+          undo.set(atom, [
+            getCommittedValue(atom),
+            getCommittedVersion(atom),
+            atom._val,
+            atom._version,
+          ]);
+          const ext = atom._ext as SharedAtomExt<any> | undefined;
+          if (ext !== undefined) stripLayerIntents(ext, this, true);
+        }
       }
 
       if (serverUpdate !== undefined) {
         let bufferedWrites: WriteRecord[] | undefined;
+        let mux!: WriteCaptureHandle;
         const capture: WriteCaptureFn = (atom, prevBase, nextBase, prevBaseVer) => {
-          if (!undo.has(atom)) {
-            const hasExt = atom._ext !== undefined;
-            undo.set(atom, [
-              prevBase,
-              prevBaseVer,
-              hasExt ? atom._val : prevBase,
-              hasExt ? atom._version : prevBaseVer,
-            ]);
+          if (ts !== undefined || atom !== t0) {
+            recordExtraUndo((undo ??= new Map()), atom, prevBase, prevBaseVer);
           }
-          if (shouldForwardCapturedWrite(sc)) {
+          if (shouldForwardCapturedWrite(mux)) {
             (bufferedWrites ??= []).push([atom, prevBase, nextBase, prevBaseVer]);
           }
         };
-        pushWriteCapture(sc, capture);
+        mux = pushWriteCapture(sc, capture);
         let failed = false;
         try {
           serverUpdate();
         } catch (err) {
           failed = true;
-          popWriteCapture(sc, capture);
-          for (const [atom, entry] of undo) {
-            rollbackAtom(atom, entry);
+          popWriteCapture(sc, mux, capture);
+          if (ts === undefined && t0 !== undefined) {
+            rollbackAtom(t0, [u0Base, u0BaseVer, u0Eff, u0EffVer]);
           }
-          touched.clear();
+          if (undo !== undefined) {
+            for (const [atom, entry] of undo) rollbackAtom(atom, entry);
+          }
+          ts?.clear();
           throw err;
         } finally {
-          if (!failed) popWriteCapture(sc, capture);
+          if (!failed) popWriteCapture(sc, mux, capture);
         }
         if (bufferedWrites !== undefined) {
           for (let i = 0; i < bufferedWrites.length; i++) {
             const r = bufferedWrites[i]!;
-            emitCapturedWrite(sc, r[0], r[1], r[2], r[3]);
+            emitCapturedWrite(mux, r[0], r[1], r[2], r[3]);
           }
         }
       }
 
-      try {
-        for (const atom of touched) {
-          const ext = atom._ext as SharedAtomExt<any> | undefined;
-          if (ext !== undefined) {
-            if (ext.intents !== undefined && ext.intents.length === 0) {
-              ext.intents = undefined;
-            }
-            recomputeAtomEffectiveValue(atom, ext);
-          }
+      if (ts === undefined) {
+        if (t0 !== undefined) finishSettleAtom(t0);
+      } else {
+        try {
+          for (const atom of ts) finishSettleAtom(atom);
+        } finally {
+          ts.clear();
         }
-      } finally {
-        touched.clear();
       }
-    });
+    } finally {
+      endBatch(sc);
+    }
   }
 }
 

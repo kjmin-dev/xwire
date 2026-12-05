@@ -78,22 +78,30 @@ function totalCmp<T, K>(col: CollectionImpl<T, K>, a: T, b: T): number {
 
 function findBlock<T, K>(col: CollectionImpl<T, K>, item: T): number {
   const hs = col._hs;
+  const cmp = col._cmp;
   let lo = 0;
   let hi = hs.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (totalCmp(col, hs[mid]!, item) <= 0) lo = mid + 1;
+    const h = hs[mid]!;
+    const d = cmp(h, item);
+    const c = d < 0 ? -1 : d > 0 ? 1 : cmpKeys(col, col._gid(h), col._gid(item));
+    if (c <= 0) lo = mid + 1;
     else hi = mid - 1;
   }
   return hi < 0 ? 0 : hi;
 }
 
 function lowerBound<T, K>(col: CollectionImpl<T, K>, blk: readonly T[], item: T): number {
+  const cmp = col._cmp;
   let lo = 0;
   let hi = blk.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (totalCmp(col, blk[mid]!, item) < 0) lo = mid + 1;
+    const b = blk[mid]!;
+    const d = cmp(b, item);
+    const c = d < 0 ? -1 : d > 0 ? 1 : cmpKeys(col, col._gid(b), col._gid(item));
+    if (c < 0) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -172,7 +180,14 @@ function indexRemove<T, K>(col: CollectionImpl<T, K>, item: T): void {
 }
 
 function buildBulkIndex<T, K>(col: CollectionImpl<T, K>, items: T[]): void {
-  items.sort((a, b) => totalCmp(col, a, b));
+  const cmp = col._cmp;
+  const gid = col._gid;
+  items.sort((a, b) => {
+    const d = cmp(a, b);
+    if (d < 0) return -1;
+    if (d > 0) return 1;
+    return cmpKeys(col, gid(a), gid(b));
+  });
   const bs = col._bs;
   const hs = col._hs;
   for (let i = 0; i < items.length; i += BLOCK_TARGET) {
@@ -412,14 +427,30 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       const by = this._by;
       const gid = this._gid;
       const fl = this._fl;
-      for (const item of options.initial) by.set(gid(item), item);
-      if (by.size > 0) {
-        const indexed: T[] = [];
+      const initial = options.initial;
+      let indexed: T[] = [];
+      let rawCount = 0;
+      if (Array.isArray(initial)) {
+        rawCount = initial.length;
+        for (let i = 0; i < rawCount; i++) {
+          const item = initial[i]!;
+          by.set(gid(item), item);
+          if (fl === undefined || fl(item)) indexed.push(item);
+        }
+      } else {
+        for (const item of initial) {
+          rawCount++;
+          by.set(gid(item), item);
+          if (fl === undefined || fl(item)) indexed.push(item);
+        }
+      }
+      if (by.size < rawCount) {
+        indexed = [];
         for (const item of by.values()) {
           if (fl === undefined || fl(item)) indexed.push(item);
         }
-        if (indexed.length > 0) buildBulkIndex(this, indexed);
       }
+      if (indexed.length > 0) buildBulkIndex(this, indexed);
     }
   }
 
@@ -492,13 +523,17 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const gid = this._gid;
     const fl = this._fl;
     if (by.size === 0) {
+      let indexed: T[] = [];
       for (let i = 0; i < len; i++) {
         const item = arr[i]!;
         by.set(gid(item), item);
-      }
-      const indexed: T[] = [];
-      for (const item of by.values()) {
         if (fl === undefined || fl(item)) indexed.push(item);
+      }
+      if (by.size < len) {
+        indexed = [];
+        for (const item of by.values()) {
+          if (fl === undefined || fl(item)) indexed.push(item);
+        }
       }
       if (indexed.length > 0) buildBulkIndex(this, indexed);
       this._ver++;

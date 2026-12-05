@@ -99,8 +99,11 @@ const F_CHECK_MASK = F_UNWATCHED | F_DIRTY | F_PENDING;
 const F_ATOM_EXT = F_IS_ATOM | F_EXTERNAL;
 
 const noop = (): void => {};
+const NO_ERR = {};
 
 let _syncEvalScope: ScopeImpl | undefined;
+let _flushHookScope: ScopeImpl | undefined;
+let _lastComputeErr: unknown = NO_ERR;
 
 function mkLink(d: DepNode, s: SubNode, v: number, p?: Link, n?: Link): Link {
   return { d, s, v, p, n, a: undefined, b: undefined };
@@ -314,7 +317,10 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
     next = node._f((pf & F_HAS_VALUE) !== 0 ? node._val : undefined);
   } catch (err) {
     node._r = undefined;
-    if (inst !== undefined && inst.onError !== undefined) inst.onError(err, 'compute');
+    if (inst !== undefined && inst.onError !== undefined) {
+      inst.onError(err, 'compute');
+      if (scope._batchDepth > 0) _lastComputeErr = err;
+    }
     throw err;
   } finally {
     scope._sub = prevSub;
@@ -480,18 +486,23 @@ function pull(root: ComputedNode<any>, f: number, scope: ScopeImpl): void {
   }
 }
 
+function drainHooks(scope: ScopeImpl, hooks: Set<() => void>): void {
+  const prevHookScope = _flushHookScope;
+  _flushHookScope = scope;
+  for (const fn of hooks) {
+    hooks.delete(fn);
+    fn();
+  }
+  _flushHookScope = prevHookScope;
+}
+
 // Zero-try happy-path drain for V8 TurboFan inlining (recovers ~20-25ns on B1)
 function _drain(scope: ScopeImpl): number {
   let count = 0;
   for (;;) {
     const hooks = scope._flushHooks;
     if (hooks !== undefined && hooks.size > 0) {
-      for (const fn of hooks) {
-        hooks.delete(fn);
-        scope._dp = 1;
-        fn();
-        scope._dp = 2;
-      }
+      drainHooks(scope, hooks);
       continue;
     }
     const eff = scope._qh;
@@ -503,11 +514,7 @@ function _drain(scope: ScopeImpl): number {
       const link = eff._d;
       const tgt = link.d;
       const tf = tgt.flags;
-      if ((tf & (F_DIRTY | F_PENDING)) !== 0) {
-        scope._dp = 0;
-        pull(tgt as ComputedNode<any>, tf, scope);
-        scope._dp = 2;
-      }
+      if ((tf & (F_DIRTY | F_PENDING)) !== 0) pull(tgt as ComputedNode<any>, tf, scope);
       if ((eff.flags & F_DISPOSED) === 0 && link.v !== tgt._version) {
         link.v = tgt._version;
         count++;
@@ -518,11 +525,11 @@ function _drain(scope: ScopeImpl): number {
 }
 
 function reportDrainErr(scope: ScopeImpl, err: unknown): void {
-  const dp = scope._dp;
-  scope._dp = 2;
-  if (dp === 0) return;
-  const onErr = scope._inst?.onError;
-  if (onErr !== undefined) onErr(err, dp === 1 ? 'flushHook' : 'effect');
+  const isHook = _flushHookScope === scope;
+  if (isHook) _flushHookScope = undefined;
+  const wasComp = _lastComputeErr === err;
+  _lastComputeErr = NO_ERR;
+  if (!wasComp) scope._inst?.onError?.(err, isHook ? 'flushHook' : 'effect');
 }
 
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
@@ -544,21 +551,44 @@ function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
 export function flushScope(scope: ScopeImpl): void {
   scope._batchDepth++;
   const prevSub = scope._sub;
-  const prevDp = scope._dp;
   scope._sub = undefined;
-  scope._dp = 2;
   let count = 0;
   try {
-    count = _drain(scope);
+    const eff = scope._qh;
+    const hooks = scope._flushHooks;
+    if (eff !== undefined && eff._q === undefined && (hooks === undefined || hooks.size === 0)) {
+      scope._qh = scope._qt = undefined;
+      if (((eff.flags &= ~F_QUEUED) & F_DISPOSED) === 0) {
+        const link = eff._d;
+        const tgt = link.d;
+        const tf = tgt.flags;
+        if ((tf & (F_DIRTY | F_PENDING)) !== 0) pull(tgt as ComputedNode<any>, tf, scope);
+        if ((eff.flags & F_DISPOSED) === 0 && link.v !== tgt._version) {
+          link.v = tgt._version;
+          count = 1;
+          eff._f(tgt._val);
+        }
+      }
+      if (
+        scope._qh !== undefined ||
+        (scope._flushHooks !== undefined && scope._flushHooks.size > 0)
+      ) {
+        count += _drain(scope);
+      }
+    } else {
+      count = _drain(scope);
+    }
   } catch (err) {
     count += _drainErr(scope, err);
     throw err;
   } finally {
     scope._sub = prevSub;
-    scope._dp = prevDp;
     scope._batchDepth--;
     const inst = scope._inst;
-    if (inst !== undefined && inst.onFlush !== undefined) inst.onFlush(count);
+    if (inst !== undefined) {
+      _lastComputeErr = NO_ERR;
+      if (inst.onFlush !== undefined) inst.onFlush(count);
+    }
   }
 }
 
@@ -762,11 +792,8 @@ export function isDepNode(sig: unknown): sig is DepNode {
 
 export function resolveDepNode(sig: unknown): DepNode | undefined {
   if (sig instanceof BaseNode) return sig as DepNode;
-  if (typeof sig === 'object' && sig !== null) {
-    const dep = (sig as { _dep?: unknown })._dep;
-    if (dep instanceof BaseNode) return dep as DepNode;
-  }
-  return undefined;
+  const dep = sig != null ? (sig as { _dep?: unknown })._dep : undefined;
+  return dep instanceof BaseNode ? (dep as DepNode) : undefined;
 }
 
 export class ScopeImpl implements ReactiveScope {
@@ -783,7 +810,6 @@ export class ScopeImpl implements ReactiveScope {
   declare _keyed: Map<string, WritableSignal<any>> | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
   declare _inst: ScopeInstrumentation | undefined;
-  declare _dp: number;
 
   constructor(options?: ScopeOptions) {
     const isSsr = options?.mode === 'ssr';
@@ -800,7 +826,6 @@ export class ScopeImpl implements ReactiveScope {
     this._keyed = undefined;
     this._hydrated = undefined;
     this._inst = undefined;
-    this._dp = 2;
   }
 
   atom<T>(initial: T, options?: AtomOptions<T>): AtomNode<T> {
