@@ -4,5 +4,5 @@
   "compilerOptions": {
     "noUncheckedIndexedAccess": false
   },
-  "include": ["./**/*.ts", "../src/**/*.ts"]
+  "include": ["./**/*.ts", "../packages/*/src/**/*.ts"]
 }

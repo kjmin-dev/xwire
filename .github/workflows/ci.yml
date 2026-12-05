@@ -49,17 +49,17 @@ jobs:
           npm run verify:dist:bun
           npm run verify:dist:runtime
 
-      - name: Run 21-suite test, fuzz & conformance suite (Node / V8)
+      - name: Run 24-suite test, fuzz, adapter & conformance suite (Node / V8)
         run: npm test
 
-      - name: Run 21-suite test, fuzz & conformance suite (Bun / JSC)
+      - name: Run 24-suite test, fuzz, adapter & conformance suite (Bun / JSC)
         run: npm run test:bun
 
-      - name: Upload built dist artifact
+      - name: Upload built dist artifacts
         uses: actions/upload-artifact@v7
         with:
           name: dist
-          path: dist
+          path: packages/*/dist
           retention-days: 1
 
   compat-node:
@@ -77,16 +77,16 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
 
-      - name: Download built dist artifact
+      - name: Download built dist artifacts
         uses: actions/download-artifact@v8
         with:
           name: dist
-          path: dist
+          path: packages
 
       - name: Install runtime peer dependencies
         run: npm ci --ignore-scripts
 
-      - name: Verify built ESM subpaths on Node ${{ matrix.node-version }}
+      - name: Verify built ESM packages on Node ${{ matrix.node-version }}
         run: npm run verify:dist:runtime
 
   verify-rust:

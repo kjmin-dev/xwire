@@ -1,0 +1,164 @@
+import { getContext, setContext } from 'svelte';
+import { createSubscriber } from 'svelte/reactivity';
+import type { Readable, Writable } from 'svelte/store';
+import {
+  defaultScope,
+  type EqualityFn,
+  type ReactiveScope,
+  type ReadableSignal,
+  type WritableSignal,
+} from '@xwire/core';
+
+/** A static value, or a getter read on every access to switch sources reactively. */
+export type MaybeGetter<T> = T | (() => T);
+
+/** Reactive read-only view of an xwire signal; read `current` inside markup, `$derived` or `$effect`. */
+export interface SignalRef<T> {
+  readonly current: T;
+}
+
+/** Reactive two-way view of a writable xwire signal, suitable for `bind:value={ref.current}`. */
+export interface AtomRef<T> {
+  current: T;
+}
+
+const SCOPE_KEY: unique symbol = /* @__PURE__ */ Symbol('xwire.scope');
+
+/** Provides `scope` to every descendant of the current component (call during component init). */
+export function provideScope(scope: ReactiveScope): void {
+  setContext(SCOPE_KEY, scope);
+}
+
+export function useStoreScope(override?: ReactiveScope): ReactiveScope {
+  if (override !== undefined) return override;
+  try {
+    return getContext<ReactiveScope | undefined>(SCOPE_KEY) ?? defaultScope;
+  } catch {
+    // Outside component initialisation there is no context to read.
+    return defaultScope;
+  }
+}
+
+/**
+ * Returns a reader that resolves the active signal and registers the calling effect with a
+ * `createSubscriber` bound to it. The xwire subscription starts with the first tracking reader,
+ * stops after the last one is destroyed, and never starts during server rendering.
+ */
+function tracker<T, Sig extends ReadableSignal<T>>(
+  source: MaybeGetter<Sig>,
+  scope: ReactiveScope,
+  shouldNotify?: (next: T) => boolean,
+): () => Sig {
+  let active: Sig | undefined;
+  let subscribe: (() => void) | undefined;
+  return () => {
+    const signal = typeof source === 'function' ? source() : source;
+    if (subscribe === undefined || signal !== active) {
+      active = signal;
+      subscribe = createSubscriber((update) =>
+        scope.subscribe(
+          signal,
+          shouldNotify === undefined
+            ? update
+            : (next) => {
+                if (shouldNotify(next)) update();
+              },
+        ),
+      );
+    }
+    subscribe();
+    return signal;
+  };
+}
+
+/**
+ * Tracks an xwire signal from Svelte 5 runes code. `current` reads through to `signal.get()`.
+ * Pass a getter (`() => atom`) to switch sources reactively.
+ */
+export function useSignal<T>(
+  signal: MaybeGetter<ReadableSignal<T>>,
+  scope?: ReactiveScope,
+): SignalRef<T> {
+  const read = tracker<T, ReadableSignal<T>>(signal, useStoreScope(scope));
+  return {
+    get current(): T {
+      return read().get();
+    },
+  };
+}
+
+export const useAtomValue: typeof useSignal = useSignal;
+
+/** Two-way view over a writable xwire signal; assigning `current` writes the signal. */
+export function useAtom<T>(
+  signal: MaybeGetter<WritableSignal<T>>,
+  scope?: ReactiveScope,
+): AtomRef<T> {
+  const read = tracker<T, WritableSignal<T>>(signal, useStoreScope(scope));
+  return {
+    get current(): T {
+      return read().get();
+    },
+    set current(value: T) {
+      (typeof signal === 'function' ? signal() : signal).set(() => value);
+    },
+  };
+}
+
+/**
+ * Derives a slice of `source`. Dependent effects re-run only when `equals` reports a changed
+ * slice, and an equal slice keeps its previous reference.
+ */
+export function useSelector<T, S>(
+  source: MaybeGetter<ReadableSignal<T>>,
+  selector: (value: T) => S,
+  equals?: EqualityFn<S>,
+  scope?: ReactiveScope,
+): SignalRef<S> {
+  const eq = equals ?? Object.is;
+  let has = false;
+  let last: S;
+  const read = tracker<T, ReadableSignal<T>>(source, useStoreScope(scope), (next) => {
+    if (!has) return true;
+    try {
+      return !eq(last, selector(next));
+    } catch {
+      // Let the next read surface the selector error to its consumer.
+      return true;
+    }
+  });
+  return {
+    get current(): S {
+      const next = selector(read().get());
+      if (has && eq(last, next)) return last;
+      has = true;
+      last = next;
+      return next;
+    },
+  };
+}
+
+/** Adapts an xwire signal to the Svelte store contract (`$store` auto-subscription). */
+export function toReadable<T>(signal: ReadableSignal<T>, scope?: ReactiveScope): Readable<T> {
+  const activeScope = useStoreScope(scope);
+  return {
+    subscribe(run) {
+      const stop = activeScope.subscribe(signal, run);
+      run(signal.get());
+      return stop;
+    },
+  };
+}
+
+/** Adapts a writable xwire signal to a Svelte writable store (`bind:value={$store}`). */
+export function toWritable<T>(signal: WritableSignal<T>, scope?: ReactiveScope): Writable<T> {
+  return {
+    subscribe: toReadable(signal, scope).subscribe,
+    set(value) {
+      signal.set(() => value);
+    },
+    update(updater) {
+      signal.set(updater);
+    },
+  };
+}

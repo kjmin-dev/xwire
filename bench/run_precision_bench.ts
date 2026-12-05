@@ -7,17 +7,23 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { rolldown } from 'rolldown';
 
-import { createCollection } from '../src/collections/index.ts';
-import { createScope as createXwireScope } from '../src/index.ts';
-import { createObjectStore as createXwireObjectStore } from '../src/object/index.ts';
-import { createAtomMap as createXwireAtomMap, focus as xwireFocus } from '../src/optics/index.ts';
-import { dehydrate as xwireDehydrate, hydrate as xwireHydrate } from '../src/ssr/index.ts';
+import { createCollection } from '../packages/core/src/collections/index.ts';
+import { createScope as createXwireScope } from '../packages/core/src/index.ts';
+import { createObjectStore as createXwireObjectStore } from '../packages/core/src/object/index.ts';
+import {
+  createAtomMap as createXwireAtomMap,
+  focus as xwireFocus,
+} from '../packages/core/src/optics/index.ts';
+import {
+  dehydrate as xwireDehydrate,
+  hydrate as xwireHydrate,
+} from '../packages/core/src/ssr/index.ts';
 import {
   createDraft as createXwireDraft,
   createOptimisticLayer as createXwireOptimisticLayer,
-} from '../src/transactions/index.ts';
-import type { AtomMap } from '../src/optics/index.ts';
-import type { ReactiveScope } from '../src/index.ts';
+} from '../packages/core/src/transactions/index.ts';
+import type { AtomMap } from '../packages/core/src/optics/index.ts';
+import type { ReactiveScope } from '../packages/core/src/index.ts';
 import type {
   BenchScope,
   CandidateCapabilities,
@@ -235,7 +241,7 @@ const xwireCandidate: PrecisionCandidateModule = {
   id: 'xwire',
   name: '@xwire/core (Modular Scoped Core)',
   architecture: 'Scoped intrusive push-pull core + modular subpaths (object/optics/tx/ssr/collections)',
-  coreEntryFile: '../src/index.ts',
+  coreEntryFile: '../packages/core/src/index.ts',
   capabilities: XWIRE_CAPABILITIES,
   createScope(options?: { mode?: 'client' | 'ssr' }): PrecisionScope {
     return new XwireBenchScope(options);
@@ -2576,7 +2582,8 @@ async function bundleVirtual(contents: string): Promise<BundleMeasure> {
   const bundle = await rolldown({
     input: virtualId,
     cwd: ROOT_DIR,
-    external: ['react'],
+    // UI frameworks are peer dependencies of their adapter subpaths and never bundled
+    external: [/^(?:react|vue|solid-js|svelte)(?:\/|$)/],
     treeshake: true,
     resolve: {
       modules: [path.join(BENCH_DIR, 'node_modules'), 'node_modules'],
@@ -2585,7 +2592,11 @@ async function bundleVirtual(contents: string): Promise<BundleMeasure> {
       {
         name: 'xwire-virtual-entry',
         resolveId(id) {
-          return id === virtualId ? id : null;
+          if (id === virtualId) return id;
+          if (id === '@xwire/core') {
+            return path.join(ROOT_DIR, 'packages', 'core', 'src', 'index.ts');
+          }
+          return null;
         },
         load(id) {
           return id === virtualId ? contents : null;
@@ -2637,7 +2648,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
 
   // @xwire/core minimal & full (v0.1 Rolldown + Oxc minifier caps: ~5-10% headroom)
   const xwireMin = await bundleVirtual(
-    `export { atom, computed, subscribe, batch } from './src/index.ts';`,
+    `export { atom, computed, subscribe, batch } from './packages/core/src/index.ts';`,
   );
   entries.push({
     id: 'xwire_core_minimal',
@@ -2648,7 +2659,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     budgetPass: xwireMin.gzippedBytes <= 3226,
   });
 
-  const xwireFull = await bundleVirtual(`export * from './src/index.ts';`);
+  const xwireFull = await bundleVirtual(`export * from './packages/core/src/index.ts';`);
   entries.push({
     id: 'xwire_core_full',
     label: '@xwire/core (export *)',
@@ -2658,7 +2669,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     budgetPass: xwireFull.gzippedBytes <= 3328,
   });
 
-  // Every @xwire/core subpath: standalone + incremental delta over core full (consistent delta caps)
+  // Every @xwire/core subpath + @xwire/* framework adapter: standalone + incremental delta over core full
   const subpaths: Array<{
     id: string;
     label: string;
@@ -2666,20 +2677,23 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     budgetGzipBytes: number;
     budgetKind: 'standalone' | 'delta';
   }> = [
-    { id: 'xwire_ssr', label: '@xwire/core/ssr', file: './src/ssr/index.ts', budgetGzipBytes: 768, budgetKind: 'delta' },
-    { id: 'xwire_transactions', label: '@xwire/core/transactions', file: './src/transactions/index.ts', budgetGzipBytes: 3123, budgetKind: 'delta' },
-    { id: 'xwire_optics', label: '@xwire/core/optics', file: './src/optics/index.ts', budgetGzipBytes: 1382, budgetKind: 'delta' },
-    { id: 'xwire_object', label: '@xwire/core/object', file: './src/object/index.ts', budgetGzipBytes: 2099, budgetKind: 'delta' },
-    { id: 'xwire_compat', label: '@xwire/core/compat', file: './src/compat/index.ts', budgetGzipBytes: 2150, budgetKind: 'delta' },
-    { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './src/protocol/index.ts', budgetGzipBytes: 1894, budgetKind: 'delta' },
-    { id: 'xwire_collections', label: '@xwire/core/collections', file: './src/collections/index.ts', budgetGzipBytes: 2509, budgetKind: 'delta' },
-    { id: 'xwire_react', label: '@xwire/core/react', file: './src/react/index.ts', budgetGzipBytes: 666, budgetKind: 'delta' },
+    { id: 'xwire_ssr', label: '@xwire/core/ssr', file: './packages/core/src/ssr/index.ts', budgetGzipBytes: 768, budgetKind: 'delta' },
+    { id: 'xwire_transactions', label: '@xwire/core/transactions', file: './packages/core/src/transactions/index.ts', budgetGzipBytes: 3123, budgetKind: 'delta' },
+    { id: 'xwire_optics', label: '@xwire/core/optics', file: './packages/core/src/optics/index.ts', budgetGzipBytes: 1382, budgetKind: 'delta' },
+    { id: 'xwire_object', label: '@xwire/core/object', file: './packages/core/src/object/index.ts', budgetGzipBytes: 2099, budgetKind: 'delta' },
+    { id: 'xwire_compat', label: '@xwire/core/compat', file: './packages/core/src/compat/index.ts', budgetGzipBytes: 2150, budgetKind: 'delta' },
+    { id: 'xwire_protocol', label: '@xwire/core/protocol', file: './packages/core/src/protocol/index.ts', budgetGzipBytes: 1894, budgetKind: 'delta' },
+    { id: 'xwire_collections', label: '@xwire/core/collections', file: './packages/core/src/collections/index.ts', budgetGzipBytes: 2509, budgetKind: 'delta' },
+    { id: 'xwire_react', label: '@xwire/react', file: './packages/react/src/index.ts', budgetGzipBytes: 666, budgetKind: 'delta' },
+    { id: 'xwire_vue', label: '@xwire/vue', file: './packages/vue/src/index.ts', budgetGzipBytes: 448, budgetKind: 'delta' },
+    { id: 'xwire_solid', label: '@xwire/solid', file: './packages/solid/src/index.ts', budgetGzipBytes: 336, budgetKind: 'delta' },
+    { id: 'xwire_svelte', label: '@xwire/svelte', file: './packages/svelte/src/index.ts', budgetGzipBytes: 460, budgetKind: 'delta' },
   ];
 
   for (const sp of subpaths) {
     const standalone = await bundleVirtual(`export * from '${sp.file}';`);
     const combinedWithCore = await bundleVirtual(
-      `export * from './src/index.ts';\nexport * from '${sp.file}';`,
+      `export * from './packages/core/src/index.ts';\nexport * from '${sp.file}';`,
     );
     const incrementalDeltaGzipBytes = combinedWithCore.gzippedBytes - xwireFull.gzippedBytes;
     const incrementalDeltaMinBytes = combinedWithCore.minifiedBytes - xwireFull.minifiedBytes;
@@ -2839,7 +2853,8 @@ async function main(): Promise<void> {
       );
       process.exit(1);
     }
-    console.log('\nAll 10 @xwire/core bundle budgets PASSED.');
+    const budgeted = bundleMatrix.entries.filter((e) => e.budgetPass !== undefined).length;
+    console.log(`\nAll ${budgeted} @xwire/core bundle budgets PASSED.`);
     return;
   }
 

@@ -1,6 +1,6 @@
-# Releasing `@xwire/core` & `crosswire` (OIDC Trusted Publishing)
+# Releasing `@xwire/*` & `crosswire` (OIDC Trusted Publishing)
 
-Releases are driven by a single semantic version tag (`vX.Y.Z`) matching both [`package.json`](../package.json) and [`crates/Cargo.toml`](../crates/Cargo.toml) (`[workspace.package].version`).
+Releases are driven by a single semantic version tag (`vX.Y.Z`) matching every [`packages/*/package.json`](../packages/core/package.json) (including adapter `peerDependencies["@xwire/core"] = "^X.Y.Z"`) and [`crates/Cargo.toml`](../crates/Cargo.toml) (`[workspace.package].version`).
 
 Both **npm** and **crates.io** publish exclusively through **OIDC Trusted Publishing** in [`.github/workflows/release.yml`](../.github/workflows/release.yml): every release uses short-lived tokens issued per run, and the repository holds **zero long-lived registry API tokens** (no `NPM_TOKEN` / `CARGO_REGISTRY_TOKEN` secrets, and no static-token fallback in the publish scripts).
 
@@ -18,6 +18,10 @@ Trusted Publishers are linked on every package with the same GitHub Actions iden
 | Registry | Package | Settings |
 | :------- | :------ | :------- |
 | npm | `@xwire/core` | https://www.npmjs.com/package/@xwire/core/access |
+| npm | `@xwire/react` | https://www.npmjs.com/package/@xwire/react/access |
+| npm | `@xwire/vue` | https://www.npmjs.com/package/@xwire/vue/access |
+| npm | `@xwire/solid` | https://www.npmjs.com/package/@xwire/solid/access |
+| npm | `@xwire/svelte` | https://www.npmjs.com/package/@xwire/svelte/access |
 | crates.io | `crosswire-core` | https://crates.io/crates/crosswire-core/settings |
 | crates.io | `crosswire-collections` | https://crates.io/crates/crosswire-collections/settings |
 | crates.io | `crosswire-tx` | https://crates.io/crates/crosswire-tx/settings |
@@ -34,16 +38,16 @@ Run a dry-run rehearsal on `main`:
 gh workflow run release.yml --ref main
 ```
 
-The publish jobs must log both lines below; a refused OIDC exchange fails the run instead of falling back to a static token:
+The publish jobs must log both lines below (for every `@xwire/*` package); a refused OIDC exchange fails the run instead of falling back to a static token:
 
-- `npm OIDC Trusted Publishing active for @xwire/core (ephemeral token issued).`
+- `npm OIDC Trusted Publishing active for @xwire/<pkg> (ephemeral token issued).`
 - `crates.io OIDC Trusted Publishing active (ephemeral token issued).`
 
 ---
 
 ## 2. Cutting a New Release (`vX.Y.Z`)
 
-1. Bump the version in both [`package.json`](../package.json) and [`crates/Cargo.toml`](../crates/Cargo.toml) (plus the internal workspace dependency versions in `crates/crosswire*/Cargo.toml` and `package-lock.json` / `crates/Cargo.lock`).
+1. Bump the version in all five `packages/*/package.json` manifests (and adapter `peerDependencies["@xwire/core"]`) and [`crates/Cargo.toml`](../crates/Cargo.toml) (plus the internal workspace dependency versions in `crates/crosswire*/Cargo.toml` and `package-lock.json` / `crates/Cargo.lock`).
 2. Promote pending fragments under [`changes/`](../changes/README.md) into [`CHANGELOG.md`](../CHANGELOG.md):
    ```bash
    npm run release:changelog
@@ -56,4 +60,4 @@ The publish jobs must log both lines below; a refused OIDC exchange fails the ru
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
-4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies TS + Rust, publishes `@xwire/core` with provenance via OIDC, publishes all 5 `crosswire*` crates in topological order via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.
+4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies TS + Rust, publishes all 5 `@xwire/*` packages in topological order with provenance via OIDC, publishes all 5 `crosswire*` crates in topological order via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.

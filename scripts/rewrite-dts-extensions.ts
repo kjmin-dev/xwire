@@ -1,9 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DIST_DIR = path.join(ROOT_DIR, 'dist');
+import { WORKSPACE_PACKAGES } from './packages.ts';
 
 const DTS_EXT_RE = /\.d\.[mc]?ts$/;
 const RELATIVE_TS_SPECIFIER_RE =
@@ -36,12 +33,14 @@ function rewriteDeclarationSpecifiers(content: string): { updated: string; repla
 
 function main(): void {
   const checkOnly = process.argv.includes('--check');
-  if (!fs.existsSync(DIST_DIR)) {
-    throw new Error(`dist directory not found at ${DIST_DIR}`);
-  }
 
   const dtsFiles: string[] = [];
-  collectDeclarationFiles(DIST_DIR, dtsFiles);
+  for (const pkg of WORKSPACE_PACKAGES) {
+    if (!fs.existsSync(pkg.distDir)) {
+      throw new Error(`dist directory not found for ${pkg.name} at ${pkg.distDir}`);
+    }
+    collectDeclarationFiles(pkg.distDir, dtsFiles);
+  }
 
   let rewrittenCount = 0;
   let totalReplacements = 0;
@@ -60,25 +59,25 @@ function main(): void {
   if (checkOnly) {
     if (rewrittenCount > 0) {
       console.error(
-        `Found ${totalReplacements} raw relative .ts specifier(s) in ${rewrittenCount}/${dtsFiles.length} declaration files under dist/.`,
+        `Found ${totalReplacements} raw relative .ts specifier(s) in ${rewrittenCount}/${dtsFiles.length} declaration files under packages/*/dist/.`,
       );
       process.exit(1);
     }
     console.log(
-      `Verified 0 raw relative .ts specifiers across ${dtsFiles.length} declaration files under dist/.`,
+      `Verified 0 raw relative .ts specifiers across ${dtsFiles.length} declaration files under packages/*/dist/.`,
     );
     return;
   }
 
   if (rewrittenCount === 0) {
     console.log(
-      `0/${dtsFiles.length} declaration files under dist/ needed .ts specifier rewriting (compiler emitted .js specifiers natively; verify retirement of scripts/rewrite-dts-extensions.ts).`,
+      `0/${dtsFiles.length} declaration files under packages/*/dist/ needed .ts specifier rewriting (compiler emitted .js specifiers natively; verify retirement of scripts/rewrite-dts-extensions.ts).`,
     );
     return;
   }
 
   console.log(
-    `Rewrote ${totalReplacements} relative .ts specifier(s) in ${rewrittenCount}/${dtsFiles.length} declaration files under dist/.`,
+    `Rewrote ${totalReplacements} relative .ts specifier(s) in ${rewrittenCount}/${dtsFiles.length} declaration files under packages/*/dist/.`,
   );
 }
 

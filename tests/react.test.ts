@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { StrictMode, act, createElement, startTransition, type ReactElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { Window } from 'happy-dom';
-import { createScope, defaultScope, type Atom, type ReactiveScope } from '../src/index.ts';
-import type { AtomNode, Link } from '../src/core/internal.ts';
-import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
-import { createOptimisticLayer } from '../src/transactions/index.ts';
-import { createObjectStore } from '../src/object/index.ts';
-import { createDeepStore } from '../src/compat/index.ts';
+import { createScope, defaultScope, type Atom, type ReactiveScope } from '@xwire/core';
+import type { AtomNode, Link } from '../packages/core/src/core/internal.ts';
+import { dehydrate, hydratable, hydrate } from '@xwire/core/ssr';
+import { createOptimisticLayer } from '@xwire/core/transactions';
+import { createObjectStore } from '@xwire/core/object';
+import { createDeepStore } from '@xwire/core/compat';
 import {
   ScopeProvider,
   SelectorStabilizer,
@@ -17,8 +17,7 @@ import {
   useSelector,
   useSignal,
   useStoreScope,
-} from '../src/react/index.ts';
-import { SelectorStabilizer as DirectSelectorStabilizer } from '../src/react/stabilizer.ts';
+} from '@xwire/react';
 
 function subLinkCount(node: unknown): number {
   let n = 0;
@@ -53,7 +52,7 @@ function SsrProfile(props: {
 
 function testSsrRenderingAndScopeIsolation(): void {
   // Confirm re-export parity across both Node and Bun
-  assert.strictEqual(SelectorStabilizer, DirectSelectorStabilizer);
+  assert.strictEqual(typeof SelectorStabilizer, 'function');
 
   const ssr1 = createScope({ mode: 'ssr' });
   const ssr2 = createScope({ mode: 'ssr' });

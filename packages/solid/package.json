@@ -1,0 +1,50 @@
+{
+  "name": "@xwire/solid",
+  "version": "0.1.0",
+  "description": "Solid 2 read-through accessor and owner-scoped subscription adapter for @xwire/core",
+  "keywords": [
+    "reactive",
+    "signals",
+    "solid",
+    "solid-js",
+    "state-management",
+    "store",
+    "typescript",
+    "xwire"
+  ],
+  "homepage": "https://github.com/kjmin-dev/xwire#readme",
+  "bugs": {
+    "url": "https://github.com/kjmin-dev/xwire/issues"
+  },
+  "license": "MIT",
+  "author": "Kyoungjun Min",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kjmin-dev/xwire.git",
+    "directory": "packages/solid"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@xwire/core": "^0.1.0",
+    "solid-js": ">=2.0.0"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

@@ -1,4 +1,4 @@
-import type { EqualityFn } from '../core/types.ts';
+import type { EqualityFn } from '@xwire/core';
 
 export class SelectorStabilizer<T, S> {
   declare _eq: EqualityFn<S>;

@@ -6,6 +6,14 @@
     "moduleResolution": "NodeNext",
     "lib": ["ES2023", "DOM"],
     "types": ["node"],
+    "paths": {
+      "@xwire/core": ["./packages/core/src/index.ts"],
+      "@xwire/core/*": ["./packages/core/src/*/index.ts"],
+      "@xwire/react": ["./packages/react/src/index.ts"],
+      "@xwire/vue": ["./packages/vue/src/index.ts"],
+      "@xwire/solid": ["./packages/solid/src/index.ts"],
+      "@xwire/svelte": ["./packages/svelte/src/index.ts"]
+    },
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
@@ -19,7 +27,7 @@
     "skipLibCheck": true
   },
   "include": [
-    "src/**/*.ts",
+    "packages/*/src/**/*.ts",
     "tests/**/*.ts",
     "scripts/**/*.ts",
     "oxlint.config.ts",

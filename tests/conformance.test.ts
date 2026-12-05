@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createScope } from '../src/index.ts';
-import { dehydrate, hydratable, hydrate } from '../src/ssr/index.ts';
+import { createScope } from '../packages/core/src/index.ts';
+import { dehydrate, hydratable, hydrate } from '../packages/core/src/ssr/index.ts';
 import {
   StmConflictError,
   createDraft,
   createOptimisticLayer,
   type OptimisticLayer,
-} from '../src/transactions/index.ts';
-import { createCollection } from '../src/collections/index.ts';
-import type { StatePatch } from '../src/protocol/index.ts';
+} from '../packages/core/src/transactions/index.ts';
+import { createCollection } from '../packages/core/src/collections/index.ts';
+import type { StatePatch } from '../packages/core/src/protocol/index.ts';
 
 interface OptimisticOp {
   op: 'layer_add' | 'server_set' | 'layer_revert' | 'layer_settle' | 'layer_settle_fail' | 'assert';

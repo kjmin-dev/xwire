@@ -1,0 +1,49 @@
+{
+  "name": "@xwire/vue",
+  "version": "0.1.0",
+  "description": "Vue 3.5+ read-through customRef and v-model adapter for @xwire/core",
+  "keywords": [
+    "reactive",
+    "signals",
+    "state-management",
+    "store",
+    "typescript",
+    "vue",
+    "xwire"
+  ],
+  "homepage": "https://github.com/kjmin-dev/xwire#readme",
+  "bugs": {
+    "url": "https://github.com/kjmin-dev/xwire/issues"
+  },
+  "license": "MIT",
+  "author": "Kyoungjun Min",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kjmin-dev/xwire.git",
+    "directory": "packages/vue"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@xwire/core": "^0.1.0",
+    "vue": ">=3.5.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

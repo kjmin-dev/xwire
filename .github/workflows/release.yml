@@ -1,7 +1,7 @@
 name: Release
 
-# Releases `@xwire/core` (npm) and the five `crosswire*` crates (crates.io) from a single tag
-# matching both `package.json` and `crates/Cargo.toml`:
+# Releases `@xwire/{core,react,vue,solid,svelte}` (npm) and the five `crosswire*` crates (crates.io)
+# from a single tag matching every `packages/*/package.json` and `crates/Cargo.toml`:
 #
 #   npm run release:changelog
 #   git commit -am "chore(release): prepare v0.1.0 changelog"
@@ -92,9 +92,11 @@ jobs:
           npm test
           npm run test:bun
 
-      - name: Pack npm tarball
+      - name: Pack npm workspace tarballs
         run: |
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/release-artifacts"
+          for pkg in core react vue solid svelte; do
+            (cd "packages/$pkg" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/release-artifacts")
+          done
           ls -la "$RUNNER_TEMP/release-artifacts"
 
       - name: Verify Rust 1.100 workspace, no_std/wasm32, docs, and offline packaging
@@ -119,7 +121,7 @@ jobs:
           retention-days: 1
 
   publish-npm:
-    name: Publish @xwire/core to npm
+    name: Publish @xwire/* packages to npm
     needs: verify-release
     runs-on: ubuntu-latest
     permissions:
@@ -137,15 +139,14 @@ jobs:
           name: release-artifacts
           path: release-artifacts
 
-      - name: Publish @xwire/core via OIDC Trusted Publishing (or dry-run)
+      - name: Publish @xwire/* workspace packages via OIDC Trusted Publishing (or dry-run)
         env:
           VERSION: ${{ needs.verify-release.outputs.version }}
         run: |
-          tarball="./release-artifacts/xwire-core-${VERSION}.tgz"
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            node ./scripts/publish-npm.ts "$tarball"
+            node ./scripts/publish-npm.ts --all ./release-artifacts
           else
-            node ./scripts/publish-npm.ts "$tarball" --dry-run
+            node ./scripts/publish-npm.ts --all ./release-artifacts --dry-run
           fi
 
   publish-crates:
@@ -202,7 +203,12 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" "release-artifacts/xwire-core-${VERSION}.tgz" \
+          gh release create "$GITHUB_REF_NAME" \
+            "release-artifacts/xwire-core-${VERSION}.tgz" \
+            "release-artifacts/xwire-react-${VERSION}.tgz" \
+            "release-artifacts/xwire-vue-${VERSION}.tgz" \
+            "release-artifacts/xwire-solid-${VERSION}.tgz" \
+            "release-artifacts/xwire-svelte-${VERSION}.tgz" \
             "${flags[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "v${VERSION}" \

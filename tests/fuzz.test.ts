@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
-import { createScope, type Atom, type Computed, type Unsubscribe } from '../src/index.ts';
-import { createOptimisticLayer, type OptimisticLayer } from '../src/transactions/index.ts';
+import {
+  createScope,
+  type Atom,
+  type Computed,
+  type Unsubscribe,
+} from '../packages/core/src/index.ts';
+import {
+  createOptimisticLayer,
+  type OptimisticLayer,
+} from '../packages/core/src/transactions/index.ts';
 
 function createRng(seed: number): () => number {
   let state = seed >>> 0;

@@ -1,5 +1,27 @@
 import { defineConfig } from 'oxlint';
 
+// React Compiler / Hooks semantics that only hold inside React components and custom Hooks
+const REACT_SEMANTIC_RULES = [
+  'capitalized-calls',
+  'error-boundaries',
+  'exhaustive-deps',
+  'exhaustive-effect-dependencies',
+  'globals',
+  'hooks',
+  'immutability',
+  'incompatible-library',
+  'memo-dependencies',
+  'no-deriving-state-in-effects',
+  'preserve-manual-memoization',
+  'purity',
+  'refs',
+  'set-state-in-effect',
+  'set-state-in-render',
+  'static-components',
+  'use-memo',
+  'void-use-memo',
+] as const;
+
 export default defineConfig({
   options: {
     typeAware: true,
@@ -13,7 +35,7 @@ export default defineConfig({
     suspicious: 'warn',
     perf: 'warn',
   },
-  ignorePatterns: ['dist/**', 'coverage/**', 'bench/**'],
+  ignorePatterns: ['dist/**', 'packages/*/dist/**', 'coverage/**', 'bench/**'],
   settings: {
     react: {
       version: '19',
@@ -31,11 +53,24 @@ export default defineConfig({
   },
   overrides: [
     {
-      files: ['src/core/**/*.ts'],
+      files: ['packages/core/src/core/**/*.ts'],
       rules: {
         // Core reactive graph uses bitflags for monomorphic state packing
         'no-bitwise': 'off',
       },
+    },
+    {
+      // Vue, Solid and Svelte adapters share the `use*` naming convention but are not React Hooks
+      files: [
+        'packages/vue/src/**/*.ts',
+        'packages/solid/src/**/*.ts',
+        'packages/svelte/src/**/*.ts',
+        'tests/vue.test.ts',
+        'tests/solid.test.ts',
+        'tests/svelte.test.ts',
+        'tests/adapters/**/*.ts',
+      ],
+      rules: Object.fromEntries(REACT_SEMANTIC_RULES.map((rule) => [`react/${rule}`, 'off'])),
     },
     {
       files: ['tests/**/*.ts'],
