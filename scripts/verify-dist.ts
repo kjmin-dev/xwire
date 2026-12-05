@@ -9,6 +9,17 @@ const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const PKG_PATH = path.join(ROOT_DIR, 'package.json');
 const RUNTIME_VERIFY_SCRIPT = path.join(ROOT_DIR, 'scripts', 'verify-dist-runtime.mjs');
+const IS_WIN = process.platform === 'win32';
+
+function resolveLocalBin(name: string): string {
+  const binPath = path.join(ROOT_DIR, 'node_modules', '.bin', IS_WIN ? `${name}.cmd` : name);
+  assert.ok(fs.existsSync(binPath), `${name} binary not found at ${binPath}`);
+  return binPath;
+}
+
+function normalizeRelPath(from: string, to: string): string {
+  return path.relative(from, to).replaceAll('\\', '/');
+}
 
 const RELATIVE_SPECIFIER_RE = /(?:\b(?:from|import)\s+|\bimport\s*\(\s*)(['"])(\.\.?\/[^'"]+)\1/g;
 const TS_SPECIFIER_RE = /(?<!\.d)\.(m|c)?tsx?$/;
@@ -189,8 +200,7 @@ function extractExportedNames(dtsContent: string): string[] {
 }
 
 function verifyDtsCompilerParity(pkg: PackageManifest): void {
-  const tscBin = path.join(ROOT_DIR, 'node_modules', '.bin', 'tsc');
-  assert.ok(fs.existsSync(tscBin), `tsc binary not found at ${tscBin}`);
+  const tscBin = resolveLocalBin('tsc');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-tsc-dts-parity-'));
   try {
@@ -208,6 +218,7 @@ function verifyDtsCompilerParity(pkg: PackageManifest): void {
           cwd: ROOT_DIR,
           stdio: 'pipe',
           encoding: 'utf8',
+          shell: IS_WIN,
         },
       );
     } catch (err) {
@@ -222,14 +233,14 @@ function verifyDtsCompilerParity(pkg: PackageManifest): void {
     walkFiles(DIST_DIR, distFiles);
     const tsrsDtsRel = distFiles
       .filter((f) => f.endsWith('.d.ts'))
-      .map((f) => path.relative(DIST_DIR, f))
+      .map((f) => normalizeRelPath(DIST_DIR, f))
       .toSorted();
 
     const tscFiles: string[] = [];
     walkFiles(tmpDir, tscFiles);
     const tscDtsRel = tscFiles
       .filter((f) => f.endsWith('.d.ts'))
-      .map((f) => path.relative(tmpDir, f))
+      .map((f) => normalizeRelPath(tmpDir, f))
       .toSorted();
 
     assert.deepStrictEqual(
@@ -263,25 +274,24 @@ function verifyRuntimeExports(): void {
 }
 
 function verifyConsumerTypecheck(): void {
-  const tsrsBin = path.join(ROOT_DIR, 'node_modules', '.bin', 'tsrs');
-  assert.ok(fs.existsSync(tsrsBin), `tsrs binary not found at ${tsrsBin}`);
-  const tscBin = path.join(ROOT_DIR, 'node_modules', '.bin', 'tsc');
-  assert.ok(fs.existsSync(tscBin), `tsc binary not found at ${tscBin}`);
+  const tsrsBin = resolveLocalBin('tsrs');
+  const tscBin = resolveLocalBin('tsc');
+  const linkType = IS_WIN ? 'junction' : 'dir';
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-dist-verify-'));
   try {
     const scopeDir = path.join(tmpDir, 'node_modules', '@xwire');
     fs.mkdirSync(scopeDir, { recursive: true });
-    fs.symlinkSync(ROOT_DIR, path.join(scopeDir, 'core'), 'dir');
+    fs.symlinkSync(ROOT_DIR, path.join(scopeDir, 'core'), linkType);
     fs.symlinkSync(
       path.join(ROOT_DIR, 'node_modules', 'react'),
       path.join(tmpDir, 'node_modules', 'react'),
-      'dir',
+      linkType,
     );
     fs.symlinkSync(
       path.join(ROOT_DIR, 'node_modules', '@types'),
       path.join(tmpDir, 'node_modules', '@types'),
-      'dir',
+      linkType,
     );
 
     const consumerPkg = {
@@ -426,6 +436,7 @@ export {
             cwd: tmpDir,
             stdio: 'pipe',
             encoding: 'utf8',
+            shell: IS_WIN,
           });
         } catch (err) {
           const e = err as { stdout?: string; stderr?: string; message?: string };

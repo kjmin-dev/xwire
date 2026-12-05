@@ -30,6 +30,7 @@ import { test17ProtocolAndInstrumentation } from './protocol.test.ts';
 import { test18React19RuntimeHooks } from './react.test.ts';
 import { test19OpticsCollectionsObjectCompatEdgeCases } from './edge_cases.test.ts';
 import { test20CrossLanguageConformanceSpec } from './conformance.test.ts';
+import { test21DifferentialReactiveGraphFuzz } from './fuzz.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1734,6 +1735,11 @@ const SUITES: readonly Suite[] = [
     id: 20,
     name: 'Conformance: shared spec/conformance.json cross-language parity with Rust crosswire',
     fn: test20CrossLanguageConformanceSpec,
+  },
+  {
+    id: 21,
+    name: 'Fuzz: 400-step differential DAG + batch + optimistic rebase/settle + sub churn oracle',
+    fn: test21DifferentialReactiveGraphFuzz,
   },
 ];
 

@@ -32,3 +32,8 @@ crosswire-protocol = { path = "../crosswire-protocol", version = "0.1.0", defaul
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "engine_bench"
+harness = false
+required-features = ["std", "core", "sync", "tx", "collections", "protocol"]
