@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { testBrowserSyncAdapters } from './transports.test.ts';
 import { createScope, type Unsubscribe } from '../packages/core/src/index.ts';
 import type { AtomNode, Link, ScopeImpl } from '../packages/core/src/core/internal.ts';
 import {
   StmConflictError,
   createDraft,
   createOptimisticLayer,
+  runOptimistic,
 } from '../packages/core/src/tx/index.ts';
 import { focus } from '../packages/core/src/optics/index.ts';
 import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
@@ -530,6 +532,48 @@ function testAttachInspectorAndErrorSources(): void {
   assert.strictEqual((writes[prevWriteCount]!.nextValue as { a: number }).a, 10);
   assert.strictEqual(writes[prevWriteCount + 1]!.target, deepStore);
 
+  const storeWrites: WriteTraceEvent[] = [];
+  const phases: string[] = [];
+  const stopTrace = attachInspector(scope, {
+    onStoreWrite: (event) => storeWrites.push(event),
+    onOptimisticLayer: (event) => {
+      assert.strictEqual(event.scope, scope);
+      if (event.phase === 'update') assert.strictEqual(event.target, a);
+      phases.push(`${event.layerId}/${event.phase}`);
+    },
+  });
+  const layer = createOptimisticLayer(scope);
+  layer.update(a, (v) => v + 2);
+  layer.settle(() => {
+    objStore.setKey('b', 5);
+    createOptimisticLayer(scope).revert();
+  });
+  deepStore.setKey('nested', { x: 4 });
+  assert.deepStrictEqual(
+    storeWrites.map((e) => e.target),
+    [objStore, deepStore],
+  );
+  const failed = createOptimisticLayer(scope);
+  assert.throws(
+    () =>
+      failed.settle(() => {
+        throw new Error('abort');
+      }),
+    /abort/,
+  );
+  assert.deepStrictEqual(phases, [
+    '1/create',
+    '1/update',
+    '2/create',
+    '2/revert',
+    '1/settle',
+    '3/create',
+    '3/error',
+  ]);
+  stopTrace();
+  createOptimisticLayer(scope).settle();
+  assert.strictEqual(phases.length, 7);
+
   // 5) Async rejection from SyncAdapter.push routes to onError('flushHook') without unhandled rejection
   const asyncAtom = hydratable('asyncKey', 0, { scope });
   let rejectPush!: (err: Error) => void;
@@ -551,6 +595,42 @@ function testAttachInspectorAndErrorSources(): void {
   assert.ok(scImpl._inst !== undefined); // unsub2 still attached
   unsub2();
   assert.strictEqual(scImpl._inst, undefined);
+}
+
+function testKeyReplacementAndInstrumentationDisposal(): void {
+  const sc = createScope();
+  const original = sc.atom(0, { key: 'slot' });
+  const keys: (string | undefined)[] = [];
+  const pushed: unknown[] = [];
+  const detach = attachInspector(sc, { onWrite: (event) => keys.push(event.key) });
+  let disconnected = 0;
+  const bridge = createSyncBridge(sc, {
+    subscribe: () => () => {
+      disconnected++;
+    },
+    push: (patches) => {
+      for (const patch of patches) pushed.push(patch.value);
+    },
+  });
+  original.set(1);
+  const replacement = sc.atom(2, { key: 'slot' });
+  original.set(3);
+  replacement.set(4);
+  const store = hydratable(createObjectStore(sc, { n: 0 }), 'slot');
+  replacement.set(5);
+  store.setKey('n', 6);
+
+  assert.deepEqual(keys, ['slot', undefined, 'slot', undefined, 'slot']);
+  assert.deepEqual(pushed, [1, 4, { n: 6 }]);
+  sc.dispose();
+  detach();
+  bridge.dispose();
+  store.setKey('n', 7);
+  assert.equal((sc as ScopeImpl)._inst, undefined);
+  assert.equal((sc as ScopeImpl)._keyed, undefined);
+  assert.equal(disconnected, 1);
+  assert.equal(keys.length, 5);
+  assert.equal(pushed.length, 3);
 }
 
 function testSettleInstrumentationPreservation(): void {
@@ -790,7 +870,20 @@ async function testP0ProtocolRegressions(): Promise<void> {
 export async function test17ProtocolAndInstrumentation(): Promise<void> {
   testFromExternalSource();
   testCreateSyncBridge();
+  const inspected = createScope();
+  const stop = attachInspector(inspected, {
+    onOptimisticLayer: ({ phase }) => {
+      if (phase === 'revert') throw new Error('rollback observer failed');
+    },
+  });
+  await assert.rejects(
+    runOptimistic(inspected, () => Promise.reject(new Error('request failed'))),
+    /rollback observer failed/,
+  );
+  stop();
+  testKeyReplacementAndInstrumentationDisposal();
   testAttachInspectorAndErrorSources();
   testSettleInstrumentationPreservation();
   await testP0ProtocolRegressions();
+  await testBrowserSyncAdapters();
 }

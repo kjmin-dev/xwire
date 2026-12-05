@@ -31,18 +31,22 @@ function validateSpecFiles(): string {
   const specRaw = fs.readFileSync(SOURCE_SPEC, 'utf8');
   const spec = JSON.parse(specRaw) as {
     version?: number;
+    collectionTransaction?: { initial?: unknown[] };
+    bridgeReplay?: { steps?: unknown[] };
     optimisticRebaseCases?: unknown[];
     stmDraftCases?: unknown[];
     collectionTopKCases?: unknown[];
     wireFixtures?: Record<string, string>;
   };
-  if (spec.version !== 2) {
+  if (spec.version !== 3) {
     throw new Error(`Unexpected spec/conformance.json version: ${String(spec.version)}`);
   }
   if (
     !Array.isArray(spec.optimisticRebaseCases) ||
     !Array.isArray(spec.stmDraftCases) ||
     !Array.isArray(spec.collectionTopKCases) ||
+    !Array.isArray(spec.collectionTransaction?.initial) ||
+    !Array.isArray(spec.bridgeReplay?.steps) ||
     spec.wireFixtures === undefined
   ) {
     throw new Error('spec/conformance.json is missing required conformance sections');

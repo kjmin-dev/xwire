@@ -1,0 +1,15 @@
+{
+  "extends": "../../ts/tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "paths": {
+      "react": ["../../ts/node_modules/@types/react/index.d.ts"],
+      "react-dom/client": ["../../ts/node_modules/@types/react-dom/client.d.ts"],
+      "@zwire/react": ["../../ts/packages/adapters/react/dist/index.d.ts"],
+      "@zwire/core": ["../../ts/packages/core/dist/index.d.ts"],
+      "@zwire/core/protocol/wasm": ["../../ts/packages/core/dist/protocol/wasm.d.ts"],
+      "@zwire/core/*": ["../../ts/packages/core/dist/*/index.d.ts"]
+    }
+  },
+  "include": ["view.ts"]
+}

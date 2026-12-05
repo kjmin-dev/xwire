@@ -1,0 +1,556 @@
+//! Thread-safe protocol adapters backed by per-scope registries and atomic publication.
+use crate::sync_bridge::{MAX_SENT_TX_IDS, accept_transactions};
+use crate::{HydratedState, JsonError, PatchOrigin, StatePatch, WireCodec, WireError, WireValue};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    format,
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
+use core::{
+    fmt,
+    hash::BuildHasher,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::{
+    collections::HashMap,
+    hash::RandomState,
+    sync::{Mutex, MutexGuard, PoisonError},
+    thread::{self, ThreadId},
+};
+use zwire_core::internal::{SyncCommitEvent, SyncVal};
+use zwire_core::{
+    ErrorSource, NodeId, SyncAtom, SyncCleanupFn, SyncHookGuard, SyncScope, SyncSignal,
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Clone, Copy)]
+struct Codec {
+    encode: fn(&SyncVal) -> WireValue,
+    decode: fn(&WireValue) -> Result<SyncVal, WireError>,
+}
+
+#[derive(Default)]
+struct Registry {
+    codecs: BTreeMap<NodeId, Codec>,
+    pending: HydratedState,
+}
+
+fn registry(scope: &SyncScope) -> Arc<Mutex<Registry>> {
+    scope.extension(Mutex::<Registry>::default)
+}
+
+fn apply(scope: &SyncScope, values: &[(NodeId, SyncVal)]) {
+    loop {
+        let mut changes = Vec::with_capacity(values.len());
+        for (id, next) in values {
+            if let Ok(snapshot) = scope.atom_snapshot(*id)
+                && let Ok(change) = snapshot.with_base(Arc::clone(next))
+            {
+                changes.push(change);
+            }
+        }
+        if matches!(scope.publish_atoms(&changes, &[], true), Ok(None)) {
+            return;
+        }
+    }
+}
+
+/// Registers an existing sync atom for typed hydration and wire transport.
+pub fn register_sync_hydratable<T: WireCodec + Send + Sync + 'static>(
+    scope: &SyncScope,
+    atom: SyncAtom<T>,
+    key: impl Into<String>,
+) {
+    let reg = registry(scope);
+    let key = key.into();
+    let pending = {
+        let mut state = lock(&reg);
+        if scope.register_atom_key(atom, key.clone()).is_err() {
+            return;
+        }
+        state.codecs.retain(|id, _| scope.contains_node(*id));
+        state.codecs.insert(
+            atom.id(),
+            Codec {
+                encode: |value| {
+                    value
+                        .downcast_ref::<T>()
+                        .expect("registered type")
+                        .to_wire()
+                },
+                decode: |value| Ok(Arc::new(T::from_wire(value)?)),
+            },
+        );
+        state
+            .pending
+            .remove(&key)
+            .zip(scope.atom_snapshot(atom.id()).ok())
+    };
+    if let Some((value, snapshot)) = pending {
+        match T::from_wire(&value) {
+            Ok(typed) => {
+                let next: SyncVal = Arc::new(typed);
+                // A later local/remote write to this key wins over the buffered payload.
+                // Optimistic-only changes race independently, so retry those against the new stack.
+                let version = snapshot.read_version(false);
+                let mut prepared = Some(snapshot);
+                loop {
+                    let Some(current) = prepared
+                        .take()
+                        .or_else(|| scope.atom_snapshot(atom.id()).ok())
+                    else {
+                        break;
+                    };
+                    let Ok(change) = current.with_base(Arc::clone(&next)) else {
+                        break;
+                    };
+                    if !matches!(
+                        scope.publish_atoms(core::slice::from_ref(&change), &[version], true),
+                        Ok(Some(_))
+                    ) || !matches!(scope.publish_atoms(&[], &[version], true), Ok(None))
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(error) => scope.report_extension_error(
+                &format!("invalid hydrated value for {key}: {error}"),
+                ErrorSource::Effect,
+            ),
+        }
+    }
+}
+
+/// Creates a keyed thread-safe atom, consuming a previously buffered remote value.
+pub fn sync_hydratable<T: WireCodec + PartialEq + Send + Sync + 'static>(
+    scope: &SyncScope,
+    key: impl Into<String>,
+    initial: T,
+) -> SyncAtom<T> {
+    let atom = scope.atom(initial);
+    register_sync_hydratable(scope, atom, key);
+    atom
+}
+
+/// Encodes committed base values of all registered live atoms.
+pub fn sync_dehydrate(scope: &SyncScope) -> HydratedState {
+    let reg = registry(scope);
+    let entries: Vec<_> = {
+        let state = lock(&reg);
+        scope
+            .keyed_committed_values()
+            .into_iter()
+            .filter_map(|(key, id, value)| Some((key, state.codecs.get(&id)?.encode, value)))
+            .collect()
+    };
+    entries
+        .into_iter()
+        .map(|(key, encode, snapshot)| (key, encode(&snapshot)))
+        .collect()
+}
+
+/// Encodes a sync scope into canonical wire JSON.
+pub fn sync_dehydrate_json(scope: &SyncScope) -> String {
+    WireValue::Object(sync_dehydrate(scope)).to_json()
+}
+
+/// Applies registered keys in one atomic commit, buffering unknown keys until registration.
+pub fn sync_hydrate(scope: &SyncScope, state: HydratedState) {
+    let reg = registry(scope);
+    let entries: Vec<_> = {
+        let mut registry = lock(&reg);
+        state
+            .into_iter()
+            .filter_map(|(key, wire)| {
+                if let Some(id) = scope.keyed_atom(&key)
+                    && let Some(codec) = registry.codecs.get(&id)
+                {
+                    Some((key, id, wire, codec.decode))
+                } else {
+                    registry.pending.insert(key, wire);
+                    None
+                }
+            })
+            .collect()
+    };
+    let mut updates = Vec::new();
+    for (key, id, wire, decode) in entries {
+        match decode(&wire) {
+            Ok(val) => updates.push((id, val)),
+            Err(err) => scope.report_extension_error(
+                &format!("invalid hydrated value for {key}: {err}"),
+                ErrorSource::Effect,
+            ),
+        }
+    }
+    apply(scope, &updates);
+}
+
+/// Parses and hydrates an object encoded in canonical wire JSON.
+pub fn sync_hydrate_json(scope: &SyncScope, json: &str) -> Result<(), JsonError> {
+    let WireValue::Object(state) = WireValue::from_json(json)? else {
+        return Err(JsonError {
+            offset: 0,
+            message: String::from("hydrated state must be an object"),
+        });
+    };
+    sync_hydrate(scope, state);
+    Ok(())
+}
+
+/// A thread-safe external snapshot source. Notifications invalidate the snapshot.
+pub trait SyncExternalSource<T>: Send + Sync + 'static {
+    /// Reads the current snapshot.
+    fn get_snapshot(&self) -> T;
+    /// Installs a change notification and returns its cleanup.
+    fn subscribe(&self, notify: Arc<dyn Fn() + Send + Sync>) -> SyncCleanupFn;
+}
+
+struct ExternalListener {
+    active: Arc<AtomicBool>,
+    cleanup: Option<SyncCleanupFn>,
+}
+impl Drop for ExternalListener {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Connects an external thread-safe source to a read-only signal. Unwatched and SSR reads
+/// poll the source, while observed signals attach a single shared source subscription.
+pub fn from_sync_external_source<T: PartialEq + Send + Sync + 'static, S: SyncExternalSource<T>>(
+    scope: &SyncScope,
+    source: S,
+) -> SyncSignal<T> {
+    let source = Arc::new(source);
+    let atom = scope.atom(source.get_snapshot());
+    let weak = scope.downgrade();
+    let pull_source = Arc::downgrade(&source);
+    let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let (Some(scope), Some(source)) = (weak.upgrade(), pull_source.upgrade()) {
+            scope.update(atom, |_| source.get_snapshot());
+        }
+    });
+    let poll = Arc::clone(&refresh);
+    scope.set_external_poller(atom, move || poll());
+    scope
+        .on_watched(atom, move || {
+            let active = Arc::new(AtomicBool::new(true));
+            let gate = Arc::clone(&active);
+            let notify = Arc::clone(&refresh);
+            let mut lease = ExternalListener {
+                active,
+                cleanup: None,
+            };
+            lease.cleanup = Some(source.subscribe(Arc::new(move || {
+                if gate.load(Ordering::Acquire) {
+                    notify();
+                }
+            })));
+            refresh();
+            Some(Box::new(move || drop(lease)))
+        })
+        .detach();
+    atom.as_signal()
+}
+
+/// Transport receiving and sending sync patches on arbitrary threads.
+pub trait ThreadSyncAdapter: Send + Sync + 'static {
+    /// Sends a coalesced batch.
+    fn push(&self, patches: &[StatePatch]);
+    /// Subscribes to inbound batches and returns a cleanup.
+    fn subscribe(&self, receive: Arc<dyn Fn(&[StatePatch]) + Send + Sync>) -> SyncCleanupFn;
+}
+
+#[derive(Default)]
+struct History {
+    sent: VecDeque<String>,
+    received: VecDeque<String>,
+    inbound: VecDeque<(BTreeSet<String>, HydratedState)>,
+    applying: bool,
+}
+
+#[derive(Default)]
+struct Outgoing {
+    pending: HashMap<ThreadId, BTreeMap<String, (NodeId, u64, WireValue)>>,
+    ready: VecDeque<Vec<StatePatch>>,
+    pushing: bool,
+}
+
+/// RAII transport connection to a sync scope. Drop unsubscribes both directions.
+#[must_use = "bind the bridge to keep its adapter connected"]
+pub struct ThreadSyncBridge {
+    disposed: Arc<AtomicBool>,
+    observer: SyncHookGuard,
+    cleanup: Option<SyncCleanupFn>,
+}
+
+impl fmt::Debug for ThreadSyncBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadSyncBridge")
+            .field("disposed", &self.disposed.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ThreadSyncBridge {
+    /// Disconnects both directions and invalidates pending flush callbacks.
+    pub fn dispose(&mut self) {
+        self.disposed.store(true, Ordering::Release);
+        self.observer.unregister();
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+impl Drop for ThreadSyncBridge {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+/// Attaches a transport to a sync scope. Local writes coalesce at the writing thread's
+/// outermost batch. Sent and received transaction IDs have independent bounded histories.
+pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
+    scope: &SyncScope,
+    adapter: A,
+) -> ThreadSyncBridge {
+    let adapter = Arc::new(adapter);
+    let history = Arc::new(Mutex::new(History::default()));
+    let outgoing = Arc::new(Mutex::new(Outgoing::default()));
+    let disposed = Arc::new(AtomicBool::new(false));
+    let token = scope.extension_token();
+    let flush: Arc<dyn Fn() + Send + Sync> = {
+        let history = Arc::clone(&history);
+        let outgoing = Arc::clone(&outgoing);
+        let weak = scope.downgrade();
+        let disposed = Arc::clone(&disposed);
+        let adapter = Arc::clone(&adapter);
+        let prefix = RandomState::new().hash_one(());
+        let seq = AtomicU64::new(1);
+        Arc::new(move || {
+            if disposed.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(scope) = weak.upgrade() else { return };
+            {
+                let mut out = lock(&outgoing);
+                let Some(entries) = out.pending.remove(&thread::current().id()) else {
+                    return;
+                };
+                let tx_id = format!("rs_{prefix:016x}_{}", seq.fetch_add(1, Ordering::Relaxed));
+                let patches: Vec<_> = entries
+                    .into_iter()
+                    .filter_map(|(key, (id, version, value))| {
+                        if scope.keyed_base_version(&key, id) != Some(version) {
+                            return None;
+                        }
+                        Some(StatePatch {
+                            key,
+                            value,
+                            origin: PatchOrigin::Local,
+                            tx_id: tx_id.clone(),
+                        })
+                    })
+                    .collect();
+                if patches.is_empty() {
+                    return;
+                }
+                out.ready.push_back(patches);
+                if out.pushing {
+                    return;
+                }
+                out.pushing = true;
+            }
+            let mut first_panic = None;
+            loop {
+                let next = {
+                    let mut out = lock(&outgoing);
+                    let next = out.ready.pop_front();
+                    if next.is_none() {
+                        out.pushing = false;
+                    }
+                    next
+                };
+                let Some(batch) = next else { break };
+                if disposed.load(Ordering::Acquire) {
+                    continue;
+                }
+                {
+                    let mut records = lock(&history);
+                    if records.sent.len() == MAX_SENT_TX_IDS {
+                        records.sent.pop_front();
+                    }
+                    records.sent.push_back(batch[0].tx_id.clone());
+                }
+                if let Err(payload) =
+                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| adapter.push(&batch)))
+                    && first_panic.is_none()
+                {
+                    first_panic = Some(payload);
+                }
+            }
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
+        })
+    };
+    let observer = {
+        let weak = scope.downgrade();
+        let reg = registry(scope);
+        let disposed = Arc::clone(&disposed);
+        scope.observe_commits(move |event| {
+            if event.remote || disposed.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(sc) = weak.upgrade() else { return };
+            let Some(key) = sc.atom_key(event.target) else {
+                return;
+            };
+            let Some(codec) = lock(&reg).codecs.get(&event.target).copied() else {
+                return;
+            };
+            let value = (codec.encode)(&event.next);
+            {
+                let mut out = lock(&outgoing);
+                let entries = out.pending.entry(thread::current().id()).or_default();
+                if entries
+                    .get(&key)
+                    .is_some_and(|(id, ver, _)| *id == event.target && *ver >= event.version)
+                {
+                    return;
+                }
+                entries.insert(key, (event.target, event.version, value));
+            }
+            sc.after_batch(token, Arc::clone(&flush));
+        })
+    };
+    let cleanup = {
+        let weak = scope.downgrade();
+        let disposed = Arc::clone(&disposed);
+        adapter.subscribe(Arc::new(move |patches| {
+            if disposed.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(sc) = weak.upgrade() else { return };
+            {
+                let mut state = lock(&history);
+                let History { sent, received, .. } = &mut *state;
+                let accepted = accept_transactions(received, sent, patches);
+                let writes: HydratedState = patches
+                    .iter()
+                    .filter(|p| accepted.contains(&p.tx_id))
+                    .map(|p| (p.key.clone(), p.value.clone()))
+                    .collect();
+                if writes.is_empty() {
+                    return;
+                }
+                state.inbound.push_back((accepted, writes));
+                if state.applying {
+                    return;
+                }
+                state.applying = true;
+            }
+            let mut first_panic = None;
+            loop {
+                let next = {
+                    let mut state = lock(&history);
+                    let next = state.inbound.pop_front();
+                    if next.is_none() {
+                        state.applying = false;
+                    }
+                    next
+                };
+                let Some((accepted, batch)) = next else { break };
+                if disposed.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Err(payload) =
+                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                        sync_hydrate(&sc, batch);
+                    }))
+                {
+                    lock(&history).received.retain(|id| !accepted.contains(id));
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
+        }))
+    };
+    ThreadSyncBridge {
+        disposed,
+        observer,
+        cleanup: Some(cleanup),
+    }
+}
+
+/// Thread-safe debug callbacks. All listeners execute outside arena and registry locks.
+#[derive(Default)]
+pub struct SyncInspectorHook {
+    /// Called after committed atom writes, including remote hydration.
+    pub on_write: Option<Arc<dyn Fn(&SyncCommitEvent) + Send + Sync>>,
+    /// Called after a computed evaluation is committed.
+    pub on_compute: Option<Arc<dyn Fn(NodeId, &SyncVal, bool, u64) + Send + Sync>>,
+    /// Called after each flush, with its delivered effect count.
+    pub on_flush: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// Called on errors reported by the graph or protocol.
+    pub on_error: Option<Arc<dyn Fn(&str, ErrorSource) + Send + Sync>>,
+}
+impl fmt::Debug for SyncInspectorHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncInspectorHook")
+            .field("writes", &self.on_write.is_some())
+            .field("computes", &self.on_compute.is_some())
+            .field("flushes", &self.on_flush.is_some())
+            .field("errors", &self.on_error.is_some())
+            .finish()
+    }
+}
+
+/// Attached inspection hooks. Dropping the guard unregisters every callback.
+#[derive(Debug)]
+#[must_use = "bind the guard to keep the inspector attached"]
+pub struct SyncInspectorGuard(Vec<SyncHookGuard>);
+impl SyncInspectorGuard {
+    /// Detaches all registered hooks.
+    pub fn dispose(&mut self) {
+        self.0.clear();
+    }
+}
+impl Drop for SyncInspectorGuard {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+/// Attaches an inspector to a sync scope.
+pub fn attach_sync_inspector(scope: &SyncScope, hooks: SyncInspectorHook) -> SyncInspectorGuard {
+    let mut guards = Vec::new();
+    if let Some(cb) = hooks.on_write {
+        guards.push(scope.observe_commits(move |event| cb(event)));
+    }
+    if let Some(cb) = hooks.on_compute {
+        guards.push(scope.observe_computes(move |id, v, changed, ver| cb(id, v, changed, ver)));
+    }
+    if let Some(cb) = hooks.on_flush {
+        guards.push(scope.observe_flushes(move |count| cb(count)));
+    }
+    if let Some(cb) = hooks.on_error {
+        guards.push(scope.on_error(move |msg, source| cb(msg, source)));
+    }
+    SyncInspectorGuard(guards)
+}

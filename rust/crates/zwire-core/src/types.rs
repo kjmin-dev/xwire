@@ -406,6 +406,10 @@ impl fmt::Debug for Subscription {
 }
 
 impl Subscription {
+    pub(crate) const fn is_active(&self) -> bool {
+        self.cancel.is_some()
+    }
+
     pub(crate) fn new(cancel: Box<dyn FnOnce()>) -> Self {
         Self {
             cancel: Some(cancel),

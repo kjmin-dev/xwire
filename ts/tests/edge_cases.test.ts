@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { testCollectionQueries } from './collection_queries.test.ts';
 import {
   createScope,
   effect,
@@ -1602,6 +1603,7 @@ function testP0CoreStoreAndTxRegressions(): void {
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
+  testCollectionQueries();
   testObjectAndCompatEdgeCases();
   testScopedStoreInteropDraftAndHydratable();
   testThrowingErrorReporterIsolation();

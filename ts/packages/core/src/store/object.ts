@@ -312,6 +312,10 @@ class ObjectStoreImpl<T extends Record<string, any>>
     return setKeyOnObj(prev, key, val);
   }
 
+  peek(): T {
+    return this._sc.untracked(() => this.get());
+  }
+
   get(): T {
     const d = this._sc._draft;
     if (d !== undefined) return d.readStore(this);

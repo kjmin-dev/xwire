@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/zwire-collections",
   "crates/zwire-core",
+  "crates/zwire-derive",
   "crates/zwire-tx",
   "crates/zwire-protocol",
   "crates/zwire",

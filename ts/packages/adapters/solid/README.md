@@ -4,6 +4,8 @@ Solid 2 read-through accessor and owner-scoped subscription adapter for [`@zwire
 
 Values always read through to `signal.get()`, and subscriptions are owned by Solid's current reactive owner (`onCleanup`), including after server rendering.
 
+The adapter uses Solid 2 callable contexts and owned writes. Solid 1.x applications require a separate integration.
+
 ## Install
 
 ```bash

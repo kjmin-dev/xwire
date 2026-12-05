@@ -433,6 +433,10 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     applyDeepSet(this, next);
   }
 
+  peek(): T {
+    return this._sc.untracked(() => this.get());
+  }
+
   get(): T {
     const d = this._sc._draft;
     if (d !== undefined) return d.readStore(this);

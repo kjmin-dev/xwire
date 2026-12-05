@@ -14,6 +14,7 @@ import {
   type EqualityFn,
   type ReactiveScope,
   type ReadableSignal,
+  type WritableSignal,
 } from '@zwire/core';
 
 export interface ScopeProviderProps {
@@ -92,4 +93,13 @@ export function useSelector<T, S>(
 ): Accessor<S> {
   const input = useSignal(source, scope);
   return createMemo<S>(() => selector(input()), { equals: equals ?? Object.is });
+}
+
+/** The setter resolves the latest source when an accessor switches atoms. */
+export function useAtom<T>(
+  signal: MaybeAccessor<WritableSignal<T>>,
+  scope?: ReactiveScope,
+): readonly [Accessor<T>, WritableSignal<T>['set']] {
+  const value = useSignal(signal, scope);
+  return [value, (next) => (typeof signal === 'function' ? signal() : signal).set(next)];
 }

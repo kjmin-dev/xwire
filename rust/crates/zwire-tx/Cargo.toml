@@ -11,8 +11,9 @@ keywords = ["optimistic", "stm", "transactions", "rebase", "rollback"]
 categories = ["data-structures", "concurrency", "no-std"]
 
 [features]
-default = ["std"]
+default = ["std", "sync"]
 std = ["zwire-core/std"]
+sync = ["std", "zwire-core/sync"]
 
 [dependencies]
 zwire-core = { path = "../zwire-core", version = "0.1.0", default-features = false }

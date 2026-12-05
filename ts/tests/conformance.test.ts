@@ -7,8 +7,12 @@ import {
   createOptimisticLayer,
   type OptimisticLayer,
 } from '../packages/core/src/tx/index.ts';
-import { createCollection } from '../packages/core/src/collections/index.ts';
 import {
+  createQueryCollection,
+  createTransactionalCollection,
+} from '../packages/core/src/collections/index.ts';
+import {
+  createSyncBridge,
   dehydrate,
   hydratable,
   hydrate,
@@ -16,9 +20,17 @@ import {
 } from '../packages/core/src/protocol/index.ts';
 
 interface OptimisticOp {
-  op: 'layer_add' | 'server_set' | 'layer_revert' | 'layer_settle' | 'layer_settle_fail' | 'assert';
+  op:
+    | 'layer_add'
+    | 'server_set'
+    | 'server_set_fail'
+    | 'layer_revert'
+    | 'layer_settle'
+    | 'layer_settle_fail'
+    | 'assert';
   layer?: string;
   delta?: number;
+  reject?: number;
   mul?: number;
   value?: number;
   serverValue?: number;
@@ -58,6 +70,7 @@ interface CollectionMutation {
 interface CollectionCase {
   name: string;
   k: number;
+  window: { offset: number; limit: number; initialIds: number[]; finalIds: number[] };
   minScore: number;
   initial: CollectionRow[];
   expectedInitialTopK: number[];
@@ -65,11 +78,31 @@ interface CollectionCase {
   expectedFinalTopK: number[];
 }
 
+type ScoredRow = [number, number];
 interface ConformanceSpec {
+  collectionTransaction: {
+    initial: ScoredRow[];
+    optimisticDelete: number;
+    optimisticInsert: ScoredRow;
+    authoritativeUpsert: ScoredRow;
+    draftDelete: number;
+    speculativeIds: number[];
+    revertedIds: number[];
+    committedIds: number[];
+  };
   version: number;
   optimisticRebaseCases: OptimisticCase[];
   stmDraftCases: StmDraftCase[];
   collectionTopKCases: CollectionCase[];
+  bridgeReplay: {
+    initial: Record<string, number>;
+    steps: (
+      | { write: { key: string; value: number } }
+      | { deliver: StatePatch[] }
+      | { expect: Record<string, number> }
+    )[];
+    expectedPushIds: string[];
+  };
   wireFixtures: {
     unsignedJson: string;
     signedJson: string;
@@ -108,11 +141,16 @@ export function test20CrossLanguageConformanceSpec(): void {
         }
         if (op.delta !== undefined) {
           const d = op.delta;
-          layer.update(a, (v) => v + d);
+          layer.update(a, (v) => {
+            if (v === op.reject) throw new Error('Rejected rebase');
+            return v + d;
+          });
         } else if (op.mul !== undefined) {
           const m = op.mul;
           layer.update(a, (v) => v * m);
         }
+      } else if (op.op === 'server_set_fail') {
+        assert.throws(() => a.set(op.value!), /Rejected rebase/);
       } else if (op.op === 'server_set') {
         a.set(op.value!);
       } else if (op.op === 'layer_revert') {
@@ -183,7 +221,7 @@ export function test20CrossLanguageConformanceSpec(): void {
   // 3. Deterministic Filtered + Sorted Top-K Collection vectors
   for (const tc of spec.collectionTopKCases) {
     const scope = createScope();
-    const col = createCollection<CollectionRow, number>({
+    const col = createQueryCollection<CollectionRow, number>({
       scope,
       getId: (r) => r.id,
       compare: (x, y) => y.score - x.score,
@@ -191,6 +229,11 @@ export function test20CrossLanguageConformanceSpec(): void {
       initial: tc.initial,
     });
     const topK = col.topK(tc.k);
+    const window = col.range(tc.window.offset, tc.window.limit);
+    assert.deepEqual(
+      window.get().map((row) => row.id),
+      tc.window.initialIds,
+    );
     assert.deepStrictEqual(
       topK.get().map((r) => r.id),
       tc.expectedInitialTopK,
@@ -202,6 +245,10 @@ export function test20CrossLanguageConformanceSpec(): void {
       else if (m.op === 'delete') col.delete(m.id!);
     }
 
+    assert.deepEqual(
+      window.get().map((row) => row.id),
+      tc.window.finalIds,
+    );
     assert.deepStrictEqual(
       topK.get().map((r) => r.id),
       tc.expectedFinalTopK,
@@ -209,7 +256,64 @@ export function test20CrossLanguageConformanceSpec(): void {
     );
   }
 
-  // 3. Wire JSON fixtures parity with Rust `zwire-protocol`
+  const scenario = spec.collectionTransaction;
+  const market = createScope();
+  const rows = createTransactionalCollection<ScoredRow>({
+    scope: market,
+    getId: ([id]) => id,
+    compare: (a, b) => b[1] - a[1],
+    initial: scenario.initial,
+  });
+  const ids = () => rows.getRange(0, 10).map(([id]) => id);
+  const reservation = createOptimisticLayer(market);
+  rows.delete(scenario.optimisticDelete, reservation);
+  rows.upsert(scenario.optimisticInsert, reservation);
+  assert.deepEqual(ids(), scenario.speculativeIds);
+  const pending = createDraft(market);
+  pending.run(() => rows.delete(scenario.draftDelete));
+  rows.upsert(scenario.authoritativeUpsert);
+  assert.throws(() => pending.commit({ verifyReads: true }), StmConflictError);
+  assert.deepEqual(ids(), scenario.speculativeIds);
+  reservation.revert();
+  assert.deepEqual(ids(), scenario.revertedIds);
+  const clean = createDraft(market);
+  clean.run(() => rows.delete(scenario.draftDelete));
+  clean.commit({ verifyReads: true });
+  assert.deepEqual(ids(), scenario.committedIds);
+
+  const replayScope = createScope();
+  const replay = spec.bridgeReplay;
+  const atoms = new Map(
+    Object.entries(replay.initial).map(([key, value]) => [
+      key,
+      hydratable(key, value, { scope: replayScope }),
+    ]),
+  );
+  const pushed: string[] = [];
+  let deliver!: (batch: readonly StatePatch[]) => void;
+  let sequence = 0;
+  const bridge = createSyncBridge(
+    replayScope,
+    {
+      push(batch) {
+        pushed.push(batch[0]!.txId);
+      },
+      subscribe(callback) {
+        deliver = callback;
+        return () => {};
+      },
+    },
+    { createTxId: () => `client:${++sequence}` },
+  );
+  for (const step of replay.steps) {
+    if ('write' in step) atoms.get(step.write.key)!.set(step.write.value);
+    else if ('deliver' in step) deliver(step.deliver);
+    else assert.deepEqual({ ...dehydrate(replayScope) }, step.expect);
+  }
+  assert.deepEqual(pushed, replay.expectedPushIds);
+  bridge.dispose();
+
+  // 4. Wire JSON fixtures parity with Rust `zwire-protocol`
   const scope = createScope();
   hydrate(scope, JSON.parse(spec.wireFixtures.hydratedJson) as Record<string, unknown>);
   const count = hydratable('count', 0, { scope });

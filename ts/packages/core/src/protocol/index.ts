@@ -1,3 +1,5 @@
+import { TransactionHistory, remember } from './history.ts';
+import { registerInstrumentation } from '../core/instrumentation.ts';
 import { F_EXTERNAL, F_MUTABLE } from '../core/flags.ts';
 import {
   AtomNode,
@@ -13,7 +15,6 @@ import {
   resolveScope,
   runUntracked,
   scheduleFlushHook,
-  setBaseInstrumentation,
   writeSignalBase,
   type LiftedWritableSignal,
   type ScopeInstrumentation,
@@ -100,7 +101,17 @@ export interface FlushTraceEvent {
   readonly effectCount: number;
 }
 
+export interface OptimisticTraceEvent {
+  readonly type: 'optimistic';
+  readonly scope: ReactiveScope;
+  readonly phase: 'create' | 'update' | 'revert' | 'settle' | 'error';
+  readonly layerId: number;
+  readonly target?: ReadableSignal<unknown>;
+}
+
 export interface InspectorHook {
+  onOptimisticLayer?: (event: OptimisticTraceEvent) => void;
+  onStoreWrite?: (event: WriteTraceEvent) => void;
   onWrite?: (event: WriteTraceEvent) => void;
   onCompute?: (event: ComputeTraceEvent) => void;
   onFlush?: (event: FlushTraceEvent) => void;
@@ -190,88 +201,15 @@ export function fromExternalSource<TView>(
   return new ExternalSourceNode<TView>(sc, source, eq);
 }
 
-const HOOK_KEYS = ['onWrite', 'onStoreWrite', 'onCompute', 'onFlush', 'onError'] as const;
-type HookKey = (typeof HOOK_KEYS)[number];
-type AnyFn = (...args: any[]) => void;
-
-interface InstHub {
-  h: Record<HookKey, AnyFn[]>;
-  inst: ScopeInstrumentation;
-}
-
-const _hubs = /* @__PURE__ */ new WeakMap<ScopeImpl, InstHub>();
-const _revKeyed = /* @__PURE__ */ new WeakMap<
-  Map<string, WritableSignal<any>>,
-  { r: WeakMap<object, string>; s: number }
->();
-
 function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
-  if (target instanceof AtomNode && target._ext?.key !== undefined) return target._ext.key;
   const keyed = sc._keyed;
   if (!keyed) return undefined;
-  let c = _revKeyed.get(keyed);
-  if (!c || c.s !== keyed.size) {
-    const r = new WeakMap<object, string>();
-    for (const [k, s] of keyed) r.set(s, k);
-    _revKeyed.set(keyed, (c = { r, s: keyed.size }));
+  let reverse = keyed.reverse;
+  if (!reverse) {
+    reverse = keyed.reverse = new WeakMap();
+    for (const [key, signal] of keyed) reverse.set(signal, key);
   }
-  const hit = c.r.get(target);
-  return hit !== undefined && keyed.get(hit) === target ? hit : undefined;
-}
-
-function syncHub(sc: ScopeImpl, hub: InstHub): void {
-  let active = false;
-  for (const key of HOOK_KEYS) {
-    const fns = hub.h[key];
-    if (fns.length > 0) {
-      active = true;
-      (hub.inst as Record<HookKey, AnyFn | undefined>)[key] = (...args: unknown[]) => {
-        for (const fn of fns.slice()) fn(...args);
-      };
-    } else {
-      hub.inst[key] = undefined;
-    }
-  }
-  if (!active) {
-    _hubs.delete(sc);
-    setBaseInstrumentation(sc, undefined);
-  } else {
-    setBaseInstrumentation(sc, hub.inst);
-  }
-}
-
-function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Unsubscribe {
-  let hub = _hubs.get(sc);
-  if (!hub) {
-    const h = {} as Record<HookKey, AnyFn[]>;
-    for (const k of HOOK_KEYS) h[k] = [];
-    _hubs.set(sc, (hub = { h, inst: {} }));
-  }
-  for (const key of HOOK_KEYS) {
-    const fn = hooks[key] as AnyFn | undefined;
-    if (fn) hub.h[key].push(fn);
-  }
-  syncHub(sc, hub);
-
-  let active = true;
-  const detach = (): void => {
-    if (!active) return;
-    active = false;
-    unregScope();
-    const cur = _hubs.get(sc);
-    if (!cur) return;
-    for (const key of HOOK_KEYS) {
-      const fn = hooks[key] as AnyFn | undefined;
-      if (fn) {
-        const fns = cur.h[key];
-        const i = fns.indexOf(fn);
-        if (i >= 0) fns.splice(i, 1);
-      }
-    }
-    syncHub(sc, cur);
-  };
-  const unregScope = registerScopeCleanup(sc, detach);
-  return detach;
+  return reverse.get(target);
 }
 
 export function attachInspector(scope: ReactiveScope, inspector: InspectorHook): Unsubscribe;
@@ -285,20 +223,34 @@ export function attachInspector(
   const insp = (isScope ? maybeInspector : scopeOrInspector) as InspectorHook;
 
   const hooks: ScopeInstrumentation = {};
-  if (insp.onWrite) {
-    const fn = insp.onWrite;
-    const emit = (t: object, prevValue: unknown, nextValue: unknown, version: number): void =>
-      fn({
-        type: 'write',
-        scope: sc,
-        target: t as ReadableSignal<unknown>,
-        key: findSignalKey(sc, t),
-        prevValue,
-        nextValue,
-        version,
-      });
-    hooks.onWrite = (a, p, n, v) => emit(a, p, n, v + 1);
-    hooks.onStoreWrite = (s, p, n) => emit(s, p, n, s._draftVersion('committed'));
+  if (insp.onWrite || insp.onStoreWrite) {
+    const write = insp.onWrite;
+    const storeWrite = insp.onStoreWrite;
+    const event = (
+      target: object,
+      prevValue: unknown,
+      nextValue: unknown,
+      version: number,
+    ): WriteTraceEvent => ({
+      type: 'write',
+      scope: sc,
+      target: target as ReadableSignal<unknown>,
+      key: findSignalKey(sc, target),
+      prevValue,
+      nextValue,
+      version,
+    });
+    if (write) hooks.onWrite = (a, p, n, v) => write(event(a, p, n, v + 1));
+    hooks.onStoreWrite = (s, p, n) => {
+      const change = event(s, p, n, s._draftVersion('committed'));
+      write?.(change);
+      storeWrite?.(change);
+    };
+  }
+  if (insp.onOptimisticLayer) {
+    const trace = insp.onOptimisticLayer;
+    hooks.onOptimisticLayer = (phase, layerId, target) =>
+      trace({ type: 'optimistic', scope: sc, phase, layerId, target });
   }
   if (insp.onCompute) {
     const fn = insp.onCompute;
@@ -342,7 +294,13 @@ export function createSyncBridge(
   const filter = opts?.filter;
 
   let txSeq = 0;
-  const mkTxId = opts?.createTxId ?? (() => `tx_${++txSeq}`);
+  let peer: string | undefined;
+  const mkTxId =
+    opts?.createTxId ??
+    (() => {
+      peer ??= globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      return `${peer}:${++txSeq}`;
+    });
 
   let explicitByKey: Map<string, WritableSignal<any>> | undefined;
   let explicitByTarget: Map<object, string> | undefined;
@@ -366,15 +324,14 @@ export function createSyncBridge(
   }
 
   const pending = new Map<string, unknown>();
-  const sentTxIds = new Set<string>();
+  const history = new TransactionHistory();
   let applyingRemote = false;
   let disposed = false;
 
   const flushPending = (): void => {
     if (disposed || pending.size === 0) return;
     const txId = mkTxId();
-    if (sentTxIds.size > 63) sentTxIds.delete(sentTxIds.values().next().value!);
-    sentTxIds.add(txId);
+    remember(history.sent, txId);
     const patches: StatePatch[] = [];
     for (const [key, value] of pending) patches.push({ key, value, origin: 'local', txId });
     pending.clear();
@@ -424,31 +381,56 @@ export function createSyncBridge(
   };
   const unsubInst = registerInstrumentation(sc, { onWrite: onLocal, onStoreWrite: onLocal });
 
+  function applyRemote(patches: readonly StatePatch[]): void {
+    sc._batchDepth++;
+    applyingRemote = true;
+    try {
+      for (const patch of patches) {
+        const key = patch.key;
+        if (filter && !filter(key)) continue;
+        const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
+        if (target) {
+          const hyd = sc._hydrated;
+          if (hyd?.delete(key) && !hyd.size) sc._hydrated = undefined;
+          writeSignalBase(sc, target, patch.value);
+        } else {
+          (sc._hydrated ??= new Map()).set(key, patch.value);
+        }
+      }
+    } finally {
+      applyingRemote = false;
+      endBatch(sc);
+    }
+  }
+
+  let inbox: (readonly StatePatch[])[] | undefined;
   let unsubRemote: Unsubscribe;
   try {
     unsubRemote = adapter.subscribe((patches) => {
-      if (disposed || !patches.length) return;
-      sc._batchDepth++;
-      const prevApplying = applyingRemote;
-      applyingRemote = true;
+      if (sc.disposed || disposed || !patches.length) return;
+      const accepted = history.accept(patches);
+      if (!accepted.length) return;
+      if (inbox) {
+        inbox.push(accepted);
+        return;
+      }
+      // User callbacks may synchronously deliver another transaction.
+      inbox = [accepted];
+      const errors: unknown[] = [];
       try {
-        for (const patch of patches) {
-          if (sentTxIds.has(patch.txId)) continue;
-          const key = patch.key;
-          if (filter && !filter(key)) continue;
-          const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
-          if (target) {
-            const hyd = sc._hydrated;
-            if (hyd?.delete(key) && !hyd.size) sc._hydrated = undefined;
-            writeSignalBase(sc, target, patch.value);
-          } else {
-            (sc._hydrated ??= new Map()).set(key, patch.value);
+        for (const batch of inbox) {
+          if (disposed) break;
+          try {
+            applyRemote(batch);
+          } catch (error) {
+            for (const patch of batch) history.received.delete(patch.txId);
+            errors.push(error);
           }
         }
       } finally {
-        applyingRemote = prevApplying;
-        endBatch(sc);
+        inbox = undefined;
       }
+      if (errors.length) throw errors[0];
     });
   } catch (err) {
     unsubInst();
@@ -465,6 +447,7 @@ export function createSyncBridge(
     unsubRemote();
   };
   const unregScope = registerScopeCleanup(sc, disposeBridge);
+  if (sc.disposed) disposeBridge();
 
   return {
     get pendingCount(): number {

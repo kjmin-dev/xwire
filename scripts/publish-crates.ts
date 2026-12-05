@@ -1,15 +1,16 @@
-// Publishes the five `zwire*` workspace crates to crates.io in strict dependency order,
+// Publishes the `zwire*` workspace crates to crates.io in strict dependency order,
 // authenticating exclusively through OIDC Trusted Publishing (`CRATES_OIDC_TOKEN` from
 // `rust-lang/crates-io-auth-action`); there is no static `CARGO_REGISTRY_TOKEN` fallback.
 //
 //   node ./scripts/publish-crates.ts [--dry-run]
 //
 // Topological publish order:
-//   1. zwire-core
-//   2. zwire-collections
-//   3. zwire-tx          (depends on zwire-core)
-//   4. zwire-protocol    (depends on zwire-core)
-//   5. zwire             (facade depending on all four)
+//   1. zwire-derive
+//   2. zwire-core
+//   3. zwire-collections
+//   4. zwire-tx          (depends on zwire-core)
+//   5. zwire-protocol    (depends on zwire-core and optionally zwire-derive)
+//   6. zwire             (facade)
 //
 // Already-published versions are detected via the crates.io sparse index and skipped so a rerun
 // after a partial failure resumes cleanly.
@@ -28,11 +29,13 @@ const RUST_DIR = path.join(ROOT_DIR, 'rust');
 const USER_AGENT = 'zwire-release (https://github.com/kjmin-dev/zwire)';
 
 const CRATES_IN_ORDER = [
+  'zwire-derive',
   'zwire-core',
   'zwire-collections',
   'zwire-tx',
   'zwire-protocol',
   'zwire',
+  'zwire-wasm',
 ] as const;
 
 function sparseIndexUrl(crateName: string): string {
@@ -149,7 +152,7 @@ async function main(): Promise<void> {
     );
   } else {
     throw new Error(
-      'Cannot publish to crates.io: OIDC Trusted Publishing did not issue a token (CRATES_OIDC_TOKEN unset). Check Trusted Publishing (kjmin-dev/zwire, release.yml) on all five zwire* crates.',
+      'Cannot publish to crates.io: OIDC Trusted Publishing did not issue a token (CRATES_OIDC_TOKEN unset). Check Trusted Publishing (kjmin-dev/zwire, release.yml) on all zwire* crates.',
     );
   }
 
@@ -181,7 +184,11 @@ async function main(): Promise<void> {
       continue;
     }
     console.log(`Publishing ${crateName}@${version}...`);
-    runCargo(['publish', '--locked', '-p', crateName], cargoAuthEnv);
+    const selector =
+      crateName === 'zwire-wasm'
+        ? ['--manifest-path', '../bridges/wasm/Cargo.toml']
+        : ['--locked', '-p', crateName];
+    runCargo(['publish', ...selector], cargoAuthEnv);
     // oxlint-disable-next-line no-await-in-loop -- wait for index before publishing dependent crates
     await waitForIndex(crateName, version);
   }

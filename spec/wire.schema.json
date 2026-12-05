@@ -56,6 +56,7 @@
           "enum": [
             "layer_add",
             "server_set",
+            "server_set_fail",
             "layer_revert",
             "layer_settle",
             "layer_settle_fail",
@@ -65,6 +66,7 @@
         "layer": { "type": "string" },
         "delta": { "type": "integer" },
         "mul": { "type": "integer" },
+        "reject": { "type": "integer" },
         "value": { "type": "integer" },
         "serverValue": { "type": "integer" },
         "expected": { "type": "integer" }
@@ -90,6 +92,9 @@
         "item": { "$ref": "#/$defs/CollectionRow" }
       }
     },
+    "ScoredRow": {
+      "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" }
+    },
     "ConformanceSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -98,10 +103,12 @@
         "optimisticRebaseCases",
         "stmDraftCases",
         "collectionTopKCases",
+        "collectionTransaction",
+        "bridgeReplay",
         "wireFixtures"
       ],
       "properties": {
-        "version": { "type": "integer", "const": 2 },
+        "version": { "type": "integer", "const": 3 },
         "optimisticRebaseCases": {
           "type": "array",
           "items": {
@@ -157,6 +164,7 @@
               "k",
               "minScore",
               "initial",
+              "window",
               "expectedInitialTopK",
               "mutations",
               "expectedFinalTopK"
@@ -169,6 +177,17 @@
                 "type": "array",
                 "items": { "$ref": "#/$defs/CollectionRow" }
               },
+              "window": {
+                "type": "object",
+                "required": ["offset", "limit", "initialIds", "finalIds"],
+                "additionalProperties": false,
+                "properties": {
+                  "offset": { "type": "integer", "minimum": 0 },
+                  "limit": { "type": "integer", "minimum": 0 },
+                  "initialIds": { "type": "array", "items": { "type": "integer" } },
+                  "finalIds": { "type": "array", "items": { "type": "integer" } }
+                }
+              },
               "expectedInitialTopK": {
                 "type": "array",
                 "items": { "type": "integer" }
@@ -180,6 +199,52 @@
               "expectedFinalTopK": {
                 "type": "array",
                 "items": { "type": "integer" }
+              }
+            }
+          }
+        },
+        "collectionTransaction": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["initial", "optimisticDelete", "optimisticInsert", "authoritativeUpsert", "draftDelete", "speculativeIds", "revertedIds", "committedIds"],
+          "properties": {
+            "initial": { "type": "array", "items": { "$ref": "#/$defs/ScoredRow" } },
+            "optimisticDelete": { "type": "integer" },
+            "optimisticInsert": { "$ref": "#/$defs/ScoredRow" },
+            "authoritativeUpsert": { "$ref": "#/$defs/ScoredRow" },
+            "draftDelete": { "type": "integer" },
+            "speculativeIds": { "type": "array", "items": { "type": "integer" } },
+            "revertedIds": { "type": "array", "items": { "type": "integer" } },
+            "committedIds": { "type": "array", "items": { "type": "integer" } }
+          }
+        },
+        "bridgeReplay": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["initial", "steps", "expectedPushIds"],
+          "properties": {
+            "initial": { "$ref": "#/$defs/HydratedState" },
+            "expectedPushIds": { "type": "array", "items": { "type": "string" } },
+            "steps": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object", "required": ["write"], "additionalProperties": false,
+                    "properties": { "write": {
+                      "type": "object", "required": ["key", "value"], "additionalProperties": false,
+                      "properties": { "key": { "type": "string" }, "value": { "$ref": "#/$defs/WireValue" } }
+                    } }
+                  },
+                  {
+                    "type": "object", "required": ["deliver"], "additionalProperties": false,
+                    "properties": { "deliver": { "$ref": "#/$defs/StatePatchBatch" } }
+                  },
+                  {
+                    "type": "object", "required": ["expect"], "additionalProperties": false,
+                    "properties": { "expect": { "$ref": "#/$defs/HydratedState" } }
+                  }
+                ]
               }
             }
           }

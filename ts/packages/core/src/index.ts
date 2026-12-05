@@ -2,6 +2,7 @@ export {
   atom,
   batch,
   computed,
+  createChildScope,
   createScope,
   defaultScope,
   effect,

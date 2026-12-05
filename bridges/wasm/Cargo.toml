@@ -1,0 +1,12 @@
+[package]
+name = "zwire-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "A wasm-bindgen transport for a zwire scope"
+repository = "https://github.com/kjmin-dev/zwire"
+
+[dependencies]
+wasm-bindgen = "=0.2.130"
+zwire = { path = "../../rust/crates/zwire", version = "0.1.0", default-features = false, features = ["protocol"] }

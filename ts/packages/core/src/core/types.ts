@@ -9,6 +9,8 @@ export type ScopeMode = 'client' | 'ssr';
 
 export interface ReadableSignal<T> {
   get(): T;
+  /** Library signals expose an untracked read. External get-only signals remain compatible. */
+  peek?(): T;
 }
 
 export interface WritableSignal<T> extends ReadableSignal<T> {
@@ -17,10 +19,12 @@ export interface WritableSignal<T> extends ReadableSignal<T> {
 }
 
 export interface ReadonlyAtom<T> extends ReadableSignal<T> {
+  peek(): T;
   subscribe(listener: Subscriber<T>): Unsubscribe;
 }
 
 export interface Atom<T> extends WritableSignal<T>, ReadonlyAtom<T> {
+  peek(): T;
   setValue(value: T): void;
 }
 
@@ -31,6 +35,7 @@ export interface ScopeOptions {
 }
 
 export interface AtomOptions<T> {
+  label?: string;
   equals?: EqualityFn<T>;
   key?: string;
   onWatched?: WatchedHook;
@@ -38,6 +43,7 @@ export interface AtomOptions<T> {
 }
 
 export interface ComputedOptions<T> {
+  label?: string;
   equals?: EqualityFn<T>;
   onWatched?: WatchedHook;
   onUnwatched?: UnwatchedHook;

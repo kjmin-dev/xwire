@@ -18,6 +18,7 @@ import {
   type EqualityFn,
   type ReactiveScope,
   type ReadableSignal,
+  type WritableSignal,
 } from '@zwire/core';
 import { SelectorStabilizer } from './stabilizer.ts';
 
@@ -47,10 +48,7 @@ export function useStoreScope(override?: ReactiveScope): ReactiveScope {
 export function useSignal<T>(signal: ReadableSignal<T>, scope?: ReactiveScope): T {
   const activeScope = useStoreScope(scope);
   const sub = useCallback(
-    (onStoreChange: () => void) =>
-      activeScope.subscribe(signal, () => {
-        onStoreChange();
-      }),
+    (notify: () => void) => activeScope.subscribe(signal, notify),
     [activeScope, signal],
   );
   const get = useCallback(() => signal.get(), [signal]);
@@ -114,4 +112,14 @@ export function useSelector<T, S>(
   }, [stabilizer, source, selector, selected, eq]);
 
   return selected;
+}
+
+/** Live value and stable setter, including updater functions. */
+export function useAtom<T>(
+  signal: WritableSignal<T>,
+  scope?: ReactiveScope,
+): readonly [T, WritableSignal<T>['set']] {
+  const value = useSignal(signal, scope);
+  const set = useCallback((next: T | ((prev: T) => T)) => signal.set(next), [signal]);
+  return [value, set];
 }

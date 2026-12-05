@@ -7,11 +7,22 @@
 
 extern crate alloc;
 
+#[cfg(feature = "derive")]
+mod derive;
 mod external;
 mod inspector;
 mod ssr;
 mod sync_bridge;
+#[cfg(feature = "sync")]
+mod threaded;
 mod wire;
+#[cfg(feature = "sync")]
+pub use threaded::{
+    SyncExternalSource, SyncInspectorGuard, SyncInspectorHook, ThreadSyncAdapter, ThreadSyncBridge,
+    attach_sync_inspector, create_thread_sync_bridge, from_sync_external_source,
+    register_sync_hydratable, sync_dehydrate, sync_dehydrate_json, sync_hydratable, sync_hydrate,
+    sync_hydrate_json,
+};
 
 pub use external::{ExternalSource, from_external_source, from_external_source_with_eq};
 pub use inspector::{
@@ -25,6 +36,8 @@ pub use sync_bridge::{
     PatchOrigin, StatePatch, SyncAdapter, SyncBridge, SyncBridgeOptions, create_sync_bridge,
 };
 pub use wire::{JsonError, WireCodec, WireError, WireValue};
+#[cfg(feature = "derive")]
+pub use zwire_derive::WireCodec;
 
 #[cfg(all(doctest, feature = "std"))]
 #[doc = include_str!("../README.md")]

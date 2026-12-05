@@ -409,11 +409,20 @@ import {
   hydrate,
 } from '@zwire/core/protocol';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
-import { createAtomMap, focus, type DeepPath, type DeepValue } from '@zwire/core/optics';
+import { resource } from '@zwire/core/resource';
+import { createInspectableScope } from '@zwire/core/devtools';
+import { createAtomMap, focus, lens, type DeepPath, type DeepValue } from '@zwire/core/optics';
 
 const scope = createScope();
 const count: Atom<number> = atom(1, { scope });
 const doubled: Computed<number> = computed(() => count.get() * 2, { scope });
+const named = createInspectableScope();
+named.atom(0, { label: 'total' });
+void named.inspectGraph();
+const asyncValue = resource(() => Promise.resolve(doubled.peek()), { scope });
+void asyncValue.state.get().status;
+const shifted = lens(count, { get: (n) => n + 1, set: (_n, next: number) => next - 1 });
+shifted.setValue(7);
 const stopEffect = effect(() => {
   void doubled.get();
 }, { scope });
@@ -476,9 +485,15 @@ export {
 
   const adaptersSource = `
 import { atom, computed, createScope, type Atom, type Computed } from '@zwire/core';
+import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
+import { createCollection } from '@zwire/core/collections';
+import { useDraft, useOptimistic } from '@zwire/react/hooks';
+import { useCollectionTopK } from '@zwire/vue/hooks';
+import SvelteScopeProvider from '@zwire/svelte/ScopeProvider.svelte';
 import {
   ScopeProvider,
   SelectorStabilizer,
+  useAtom as useReactAtom,
   useAtomValue,
   useDeferredAtomValue,
   useDeferredSignal,
@@ -497,6 +512,7 @@ import {
 import {
   ScopeContext,
   ScopeProvider as SolidScopeProvider,
+  useAtom as useSolidAtom,
   useSelector as useSolidSelector,
   useSignal as useSolidSignal,
   type MaybeAccessor,
@@ -520,6 +536,17 @@ const count: Atom<number> = atom(1, { scope });
 const doubled: Computed<number> = computed(() => count.get() * 2, { scope });
 const nested = atom({ user: { name: 'Ada' } }, { scope });
 
+const col = createCollection({ scope, getId: (n: number) => n, compare: (a, b) => b - a });
+const leaders: Readonly<Ref<readonly number[]>> = useCollectionTopK(col, 5, scope);
+const openDraft = useDraft(createDraft, scope);
+const openLayer = useOptimistic(createOptimisticLayer, scope);
+openLayer().update(count, (n) => n + 1);
+openDraft().set(count, 3);
+const [reactValue, setReact] = useReactAtom(count, scope);
+const [solidValue, setSolid] = useSolidAtom(() => count, scope);
+setReact(reactValue + solidValue());
+setSolid((n) => n + 1);
+
 const vueCount: Readonly<Ref<number>> = useVueSignal(() => count, scope);
 const vueModel: Ref<number> = useVueAtom(count, scope);
 const vueName: ComputedRef<string> = useVueSelector(nested, (s) => s.user.name);
@@ -535,6 +562,8 @@ const svelteWritable: Writable<number> = toWritable(count, scope);
 export {
   ScopeContext,
   ScopeKey,
+  SvelteScopeProvider,
+  leaders,
   ScopeProvider,
   SelectorStabilizer,
   SolidScopeProvider,

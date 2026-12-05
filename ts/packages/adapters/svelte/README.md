@@ -2,13 +2,15 @@
 
 Svelte 5.7+ runes `createSubscriber` ref and store-contract adapter for [`@zwire/core`](https://www.npmjs.com/package/@zwire/core).
 
-Plain TypeScript (no Svelte compiler step needed to consume), read-through to `signal.get()`, and never attaches listeners during server rendering.
+The hooks are plain TypeScript and read through to `signal.get()`. The native `ScopeProvider` ships as Svelte source so the application compiler can render it on the client and server.
 
 ## Install
 
 ```bash
 npm install @zwire/core @zwire/svelte
 ```
+
+Import `ScopeProvider` from `@zwire/svelte/ScopeProvider.svelte` to provide a scope to a subtree. Svelte-aware bundlers also support the named `ScopeProvider` export.
 
 ## Usage
 

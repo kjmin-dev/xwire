@@ -9,9 +9,13 @@
     "paths": {
       "@zwire/core": ["./packages/core/src/index.ts"],
       "@zwire/core/*": ["./packages/core/src/*/index.ts"],
+      "@zwire/react/hooks": ["./packages/adapters/react/src/hooks.ts"],
       "@zwire/react": ["./packages/adapters/react/src/index.ts"],
+      "@zwire/vue/hooks": ["./packages/adapters/vue/src/hooks.ts"],
       "@zwire/vue": ["./packages/adapters/vue/src/index.ts"],
+      "@zwire/solid/hooks": ["./packages/adapters/solid/src/hooks.ts"],
       "@zwire/solid": ["./packages/adapters/solid/src/index.ts"],
+      "@zwire/svelte/hooks": ["./packages/adapters/svelte/src/hooks.ts"],
       "@zwire/svelte": ["./packages/adapters/svelte/src/index.ts"]
     },
     "strict": true,

@@ -13,10 +13,12 @@ const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const SEMVER_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const RUST_CRATE_MANIFESTS = [
   'rust/crates/zwire-core/Cargo.toml',
+  'rust/crates/zwire-derive/Cargo.toml',
   'rust/crates/zwire-collections/Cargo.toml',
   'rust/crates/zwire-tx/Cargo.toml',
   'rust/crates/zwire-protocol/Cargo.toml',
   'rust/crates/zwire/Cargo.toml',
+  'bridges/wasm/Cargo.toml',
 ] as const;
 
 function main(): void {
@@ -56,8 +58,22 @@ function main(): void {
       /^(zwire(?:-[a-z]+)?\s*=\s*\{[^}]*\bversion\s*=\s*")[^"]+(")/gm,
       `$1${nextVersion}$2`,
     );
-    fs.writeFileSync(abs, updated, 'utf8');
+    fs.writeFileSync(
+      abs,
+      rel === 'bridges/wasm/Cargo.toml'
+        ? updated.replace(/^version = "[^"]+"/m, `version = "${nextVersion}"`)
+        : updated,
+      'utf8',
+    );
   }
+
+  const wasmLock = path.join(ROOT_DIR, 'examples/wasm-orderbook/engine/Cargo.lock');
+  fs.writeFileSync(
+    wasmLock,
+    fs
+      .readFileSync(wasmLock, 'utf8')
+      .replace(/^(name = "zwire(?:-[a-z]+)?"\r?\nversion = ")[^"]+(")/gm, `$1${nextVersion}$2`),
+  );
 
   console.log(
     `Synchronized version ${nextVersion} across ${WORKSPACE_PACKAGES.length} TS packages and ${RUST_CRATE_MANIFESTS.length} Rust crates.`,

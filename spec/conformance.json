@@ -1,6 +1,17 @@
 {
-  "version": 2,
+  "version": 3,
   "optimisticRebaseCases": [
+    {
+      "name": "rejected_authoritative_rebase_preserves_committed_and_effective_snapshots",
+      "initial": 4,
+      "ops": [
+        { "op": "layer_add", "layer": "l1", "delta": 3, "reject": 9 },
+        { "op": "server_set_fail", "value": 9 },
+        { "op": "assert", "expected": 7 },
+        { "op": "layer_revert", "layer": "l1" },
+        { "op": "assert", "expected": 4 }
+      ]
+    },
     {
       "name": "overlapping_layers_rebase_surgical_revert_and_settle",
       "initial": 10,
@@ -83,6 +94,7 @@
     {
       "name": "deterministic_tie_break_filter_update_and_delete",
       "k": 4,
+      "window": { "offset": 1, "limit": 2, "initialIds": [1, 2], "finalIds": [1, 2] },
       "minScore": 50,
       "initial": [
         { "id": 3, "score": 100, "active": true },
@@ -104,6 +116,7 @@
     {
       "name": "boundary_pruning_promotion_demotion_and_empty_top_k",
       "k": 3,
+      "window": { "offset": 2, "limit": 8, "initialIds": [30, 40], "finalIds": [] },
       "minScore": 100,
       "initial": [
         { "id": 10, "score": 300, "active": true },
@@ -127,6 +140,7 @@
     {
       "name": "duplicate_id_initial_dedup_and_score_swap",
       "k": 2,
+      "window": { "offset": 0, "limit": 0, "initialIds": [], "finalIds": [] },
       "minScore": 0,
       "initial": [
         { "id": 1, "score": 10, "active": true },
@@ -142,6 +156,35 @@
       "expectedFinalTopK": [1, 2]
     }
   ],
+  "collectionTransaction": {
+    "initial": [[1, 10], [2, 20]],
+    "optimisticDelete": 2,
+    "optimisticInsert": [3, 30],
+    "authoritativeUpsert": [2, 50],
+    "draftDelete": 1,
+    "speculativeIds": [3, 1],
+    "revertedIds": [2, 1],
+    "committedIds": [2]
+  },
+  "bridgeReplay": {
+    "initial": { "a": 0, "b": 0 },
+    "steps": [
+      { "write": { "key": "a", "value": 2 } },
+      { "deliver": [
+        { "txId": "server:7", "key": "a", "value": 5, "origin": "local" },
+        { "txId": "server:7", "key": "b", "value": 8, "origin": "local" }
+      ] },
+      { "expect": { "a": 5, "b": 8 } },
+      { "write": { "key": "a", "value": 9 } },
+      { "deliver": [
+        { "txId": "server:7", "key": "a", "value": 5, "origin": "local" },
+        { "txId": "server:7", "key": "b", "value": 8, "origin": "local" },
+        { "txId": "client:1", "key": "a", "value": 2, "origin": "remote" }
+      ] },
+      { "expect": { "a": 9, "b": 8 } }
+    ],
+    "expectedPushIds": ["client:1", "client:2"]
+  },
   "wireFixtures": {
     "unsignedJson": "{\"firstString\":\"9007199254740992\",\"max\":\"18446744073709551615\",\"safe\":9007199254740991,\"upper\":\"9223372036854775808\"}",
     "signedJson": "{\"aboveSafe\":\"9007199254740992\",\"belowSafe\":\"-9007199254740992\",\"max\":\"9223372036854775807\",\"maxSafe\":9007199254740991,\"min\":\"-9223372036854775808\",\"minSafe\":-9007199254740991}",

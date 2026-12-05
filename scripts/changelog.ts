@@ -40,10 +40,12 @@ const INTERNAL_CRATE_DEP_RE = /^(zwire(?:-[a-z]+)?)\s*=\s*\{[^}]*\bversion\s*=\s
 
 const RUST_CRATE_MANIFESTS = [
   'rust/crates/zwire-core/Cargo.toml',
+  'rust/crates/zwire-derive/Cargo.toml',
   'rust/crates/zwire-collections/Cargo.toml',
   'rust/crates/zwire-tx/Cargo.toml',
   'rust/crates/zwire-protocol/Cargo.toml',
   'rust/crates/zwire/Cargo.toml',
+  'bridges/wasm/Cargo.toml',
 ] as const;
 
 /** Parses one fragment file into one or more changelog entries. */
@@ -209,6 +211,9 @@ export async function readWorkspaceVersion(root: string): Promise<string> {
   for (let i = 0; i < RUST_CRATE_MANIFESTS.length; i++) {
     const rel = RUST_CRATE_MANIFESTS[i]!;
     const raw = crateRaws[i]!.replaceAll('\r\n', '\n');
+    if (rel === 'bridges/wasm/Cargo.toml' && /^version = "([^"]+)"/m.exec(raw)?.[1] !== version) {
+      throw new FragmentError(`Version mismatch: ${rel} must match ${version}`);
+    }
     for (const match of raw.matchAll(INTERNAL_CRATE_DEP_RE)) {
       const depName = match[1];
       const depVer = match[2];

@@ -25,7 +25,7 @@ Both ecosystems share an identical **4-pillar core (`core`, `tx`, `collections`,
 | **Optimistic TX & STM** | `@zwire/core/tx` | [`zwire-tx`](rust/crates/zwire-tx/README.md) (`zwire::tx`) |
 | **Incremental Top-K** | `@zwire/core/collections` | [`zwire-collections`](rust/crates/zwire-collections/README.md) + `zwire::ReactiveCollection` |
 | **Wire Protocol & Hydration** | `@zwire/core/protocol` | [`zwire-protocol`](rust/crates/zwire-protocol/README.md) (`zwire::protocol`) |
-| **Umbrella Facade** | `@zwire/core` (6 tree-shakeable ESM subpaths) | [`zwire`](rust/crates/zwire/README.md) (feature-gated facade) |
+| **Umbrella Facade** | `@zwire/core` (tree-shakeable ESM subpaths) | [`zwire`](rust/crates/zwire/README.md) (feature-gated facade) |
 | **TS-Only Extensions** | `@zwire/core/store` (`ObjectStore`, `DeepStore`), `@zwire/core/optics` (`AtomMap`, `focus`), UI adapters [`@zwire/react`](ts/packages/adapters/react/README.md), [`@zwire/vue`](ts/packages/adapters/vue/README.md), [`@zwire/solid`](ts/packages/adapters/solid/README.md), [`@zwire/svelte`](ts/packages/adapters/svelte/README.md) | — |
 | **Rust-Only Extensions** | — | Multi-threaded deadlock-free `SyncScope` (`Send + Sync`), `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc` + `wasm32`), standalone zero-`Clone` `zwire-collections` |
 
@@ -90,8 +90,9 @@ mise run test:examples
 zwire/
 ├── spec/          # Language-neutral wire protocol, JSON Schema, and conformance.json
 ├── ts/            # TypeScript workspace (packages/core, packages/adapters/*, tests/, bench/)
-├── rust/          # Rust 1.100 workspace (crates/zwire{,-core,-tx,-collections,-protocol})
-├── examples/      # End-to-end Rust <-> TypeScript sync demo
+├── rust/          # Rust 1.100 workspace (engine, collections, transactions, protocol, derive macro and facade)
+├── bridges/wasm/  # Optional wasm-bindgen connection for a Rust scope
+├── examples/      # Native Rust/TS sync and React/WASM order book
 ├── docs/          # Architecture, API reference, benchmarks, Rust guidelines, releasing
 ├── changes/       # Conflict-free changelog fragments
 ├── scripts/       # Monorepo-wide sync-spec, changelog, version-bump, and OIDC publishers
@@ -100,8 +101,9 @@ zwire/
 
 ## Documentation
 
+- [React + Rust WASM order book](examples/wasm-orderbook/README.md) — reserve funds, apply a Rust update and observe the optimistic rebase in the UI.
 - **[Architecture Specification](docs/ARCHITECTURE.md)** — 3-layer star topology, 5 lazy slots, TS & Rust invariants
-- **[Complete API Reference](docs/API.md)** — all 6 `@zwire/core` subpaths, 4 UI adapters, and 5 `zwire*` Rust crates
+- **[Complete API Reference](docs/API.md)** — the `@zwire/core` subpaths, 4 UI adapters, and the `zwire*` Rust crates
 - **[Wire Protocol Specification](spec/protocol.md)** — canonical JSON rules, `i64`/`u64` boundaries, hydration, and `StatePatch`
 - **[Cross-Engine Benchmarks](docs/BENCHMARKS.md)** — 15-run isolated V8 (`Node v26`) & JSC (`Bun 1.3`) measurements
 - **[Rust 1.100 Guidelines](docs/RUST-1.100-GUIDELINES.md)** — Clippy baseline, `no_std`, and concurrency patterns

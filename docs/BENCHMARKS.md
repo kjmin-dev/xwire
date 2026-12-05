@@ -83,25 +83,31 @@
 
 ## 3. Tree-Shaken Bundle Matrix (`Rolldown --minify` + `gzip` Level 9)
 
-Verified via `(cd ts && node ./bench/run_precision_bench.ts --check-bundles)` (**13/13 budgets PASS**, enforced in CI on both Node and Bun):
+Run `node ./bench/run_precision_bench.ts --check-bundles` or the same command with Bun from `ts/`. Both runtimes enforce the following gzip budgets. The named collection probe covers the original factory. The full collection probe includes range queries and transactional edits.
 
-| Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | Budget (gz) |
-| :--- | ---: | ---: | ---: | ---: | :---: |
-| `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | - | - | - |
-| `@tanstack/store (export *)` | 6,885 | 2,344 | - | - | - |
-| **`@zwire/core { atom, computed, subscribe, batch }`** | **9,856** | **3,689** | - | - | **PASS** *(≤3,950 B standalone)* |
-| **`@zwire/core` (`export *`)** | **10,190** | **3,802** | - | - | **PASS** *(≤4,050 B standalone)* |
-| `@zwire/solid` (`external: solid-js`) | 10,302 | 3,912 | 4,084 | **+282 B** | **PASS** *(≤336 B delta)* |
-| `@zwire/svelte` (`external: svelte`) | 10,858 | 4,077 | 4,244 | **+442 B** | **PASS** *(≤460 B delta)* |
-| `@zwire/vue` (`external: vue`) | 10,622 | 4,069 | 4,246 | **+444 B** | **PASS** *(≤448 B delta)* |
-| `@zwire/react` (`external: react`) | 11,317 | 4,280 | 4,448 | **+646 B** | **PASS** *(≤666 B delta)* |
-| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 11,672 | 4,346 | 4,509 | **+707 B** | **PASS** *(≤768 B delta)* |
-| `@zwire/core/optics` | 13,362 | 4,867 | 5,036 | **+1,234 B** | **PASS** *(≤1,382 B delta)* |
-| `@zwire/core/store { createDeepStore }` | 15,958 | 5,603 | 5,772 | **+1,970 B** | **PASS** *(≤2,150 B delta)* |
-| `@zwire/core/store { createObjectStore }` | 16,142 | 5,616 | 5,780 | **+1,978 B** | **PASS** *(≤2,099 B delta)* |
-| `@zwire/core/protocol` (`export *`) | 16,199 | 5,987 | 6,148 | **+2,346 B** | **PASS** *(≤2,662 B delta)* |
-| `@zwire/core/collections` | 17,358 | 6,071 | 6,244 | **+2,442 B** | **PASS** *(≤2,509 B delta)* |
-| `@zwire/core/tx` | 19,491 | 6,738 | 6,908 | **+3,106 B** | **PASS** *(≤3,123 B delta)* |
+| Entrypoint | Minified (B) | Gzip (B) | Core + subpath (B gz) | Delta (B gz) | Budget (B gz) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | — | — | — |
+| `@tanstack/store { createStore, createAtom, batch }` | 4,270 | 1,631 | — | — | — |
+| `@tanstack/store (export *)` | 6,885 | 2,344 | — | — | — |
+| `@zwire/core { atom, computed, subscribe, batch }` | 10,152 | 3,807 | — | — | 3,950 standalone |
+| `@zwire/core (export *)` | 10,646 | 3,973 | — | — | 4,050 standalone |
+| `@zwire/core/tx` | 19,570 | 6,865 | 7,095 | +3,122 | 3,123 delta |
+| `@zwire/core/collections { createCollection }` | 17,509 | 6,248 | 6,480 | +2,507 | 2,509 delta |
+| `@zwire/core/collections (export *)` | 19,436 | 6,817 | 7,048 | +3,075 | 3,200 delta |
+| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 11,941 | 4,450 | 4,680 | +707 | 768 delta |
+| `@zwire/core/protocol (export *)` | 17,190 | 6,385 | 6,589 | +2,616 | 2,662 delta |
+| `@zwire/core/store { createObjectStore }` | 16,253 | 5,695 | 5,920 | +1,947 | 2,099 delta |
+| `@zwire/core/store { createDeepStore }` | 16,287 | 5,720 | 5,946 | +1,973 | 2,150 delta |
+| `@zwire/core/optics` | 13,714 | 4,992 | 5,225 | +1,252 | 1,382 delta |
+| `@zwire/react` | 11,654 | 4,403 | 4,635 | +662 | 666 delta |
+| `@zwire/vue` | 10,902 | 4,176 | 4,414 | +441 | 448 delta |
+| `@zwire/solid` | 10,665 | 4,049 | 4,279 | +306 | 336 delta |
+| `@zwire/svelte` | 11,169 | 4,194 | 4,421 | +448 | 460 delta |
+| `@zwire/react/hooks` | 10,675 | 4,073 | 4,300 | +327 | 355 delta |
+| `@zwire/vue/hooks` | 10,836 | 4,138 | 4,366 | +393 | 425 delta |
+| `@zwire/solid/hooks` | 10,706 | 4,058 | 4,288 | +315 | 345 delta |
+| `@zwire/svelte/hooks` | 10,806 | 4,105 | 4,331 | +358 | 395 delta |
 
 ---
 
@@ -111,3 +117,15 @@ Verified via `(cd ts && node ./bench/run_precision_bench.ts --check-bundles)` (*
 2. **V8 Deep Diamond Full Propagation (`B3a`):** `@zwire/core` sweeps JSC (`3.65 µs` vs `3.78–4.08 µs`), while on V8 `B3a` is `5.16 µs` vs `4.36–4.50 µs` (`+15–18%`) due to per-evaluation cycle-stamped edge dedup (`_m`) that fixes Gate 12 (where `@tanstack/store` fails with duplicate edges).
 3. **50k Collection Initial Build (`B9a`):** Building the 2-level Chunked Sorted Block Index takes `~7.6–9.5 ms` and `~2.1–4.5 MB` vs `~1.8–2.0 ms` / `~0.4 MB` for a raw array, amortizing after just **3–4 single-row updates** (after which every update is `4,511x–8,891x` faster).
 4. **JSC Dictionary Spread on 1:1 Whole-Object Snapshots (`B2b-1`):** Calling whole-object `store.get()` after every single `setKey()` on a 1,000-key dictionary object incurs JSC's `{ ...obj }` spread cost (`35.0 µs` vs `1.75 µs` on V8, though still `3.3x–3.5x` faster than TanStack). For hot per-field reads, prefer `createAtomMap` (`19–59 ns`) or field-level subscriptions (`subscribeField` / `field(k)`).
+
+### Repricing large collections
+
+Run `cargo bench -p zwire-collections --bench collection_churn` from `rust/`.
+The benchmark loads 100,000 and 1,000,000 unique rows, applies 200,000 deterministic rank
+changes per sample, and verifies that both indexes produce the same eight leaders. It excludes
+initial construction and reports five timings in milliseconds. On an Apple Silicon development
+machine, median chunk-index times were 94 ms and 295 ms. A `BTreeMap<Id, Rank>` paired with a
+`BTreeSet<(Rank, Id)>` took 61 ms and 163 ms. The ordered tuple projection is a candidate for
+large Rust workloads with an immutable `Ord` rank key. The public collection retains its block
+index for runtime comparators, non-cloneable payloads, window scans and watched Top-K pruning.
+The benchmark measures rank changes with no watched queries.

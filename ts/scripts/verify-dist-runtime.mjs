@@ -109,6 +109,8 @@ async function verifyRuntimeExportsAndSmoke() {
   const protocol = await import('@zwire/core/protocol');
   const store = await import('@zwire/core/store');
   const optics = await import('@zwire/core/optics');
+  const asyncReads = await import('@zwire/core/resource');
+  const devtools = await import('@zwire/core/devtools');
   const react = await import('@zwire/react');
   const vue = await import('@zwire/vue');
   const solid = SUPPORTS_SOLID ? await import('@zwire/solid') : undefined;
@@ -122,6 +124,7 @@ async function verifyRuntimeExportsAndSmoke() {
         'atom',
         'batch',
         'computed',
+        'createChildScope',
         'createScope',
         'defaultScope',
         'effect',
@@ -154,13 +157,16 @@ async function verifyRuntimeExportsAndSmoke() {
       mod: store,
       names: ['createDeepStore', 'createObjectStore'],
     },
-    { pkgName: '@zwire/core/optics', mod: optics, names: ['createAtomMap', 'focus'] },
+    { pkgName: '@zwire/core/optics', mod: optics, names: ['createAtomMap', 'focus', 'lens'] },
+    { pkgName: '@zwire/core/resource', mod: asyncReads, names: ['resource'] },
+    { pkgName: '@zwire/core/devtools', mod: devtools, names: ['createInspectableScope'] },
     {
       pkgName: '@zwire/react',
       mod: react,
       names: [
         'ScopeProvider',
         'SelectorStabilizer',
+        'useAtom',
         'useAtomValue',
         'useDeferredAtomValue',
         'useDeferredSignal',
@@ -205,6 +211,7 @@ async function verifyRuntimeExportsAndSmoke() {
       names: [
         'ScopeContext',
         'ScopeProvider',
+        'useAtom',
         'useAtomValue',
         'useSelector',
         'useSignal',
@@ -212,6 +219,19 @@ async function verifyRuntimeExportsAndSmoke() {
       ],
     });
   }
+
+  const hookPackages = ['react', 'vue', 'svelte'];
+  if (SUPPORTS_SOLID) hookPackages.push('solid');
+  await Promise.all(
+    hookPackages.map(async (name) => {
+      const pkgName = `@zwire/${name}/hooks`;
+      expectedExports.push({
+        pkgName,
+        mod: await import(pkgName),
+        names: ['useOptimistic', 'useDraft', 'useCollectionTopK'],
+      });
+    }),
+  );
 
   for (const { pkgName, mod, names } of expectedExports) {
     for (const exportName of names) {
@@ -359,6 +379,16 @@ async function verifyRuntimeExportsAndSmoke() {
   assert.deepStrictEqual(lensSeen, ['Linus']);
   stopLens();
 
+  const debugScope = devtools.createInspectableScope();
+  const seed = debugScope.atom(1, { label: 'seed' });
+  assert.equal(debugScope.inspectGraph()[0].label, 'seed');
+  const child = core.createChildScope(debugScope);
+  const result = asyncReads.resource(() => Promise.resolve(seed.peek()), { scope: child });
+  await result.state.get().promise;
+  assert.equal(result.read(), 1);
+  debugScope.dispose();
+  assert.equal(result.state.get().status, 'disposed');
+
   // 7) @zwire/react (SSR renderToString)
   const reactSsrScope = core.createScope({ mode: 'ssr' });
   const reactUser = reactSsrScope.atom({ name: 'Ada', score: 42 });
@@ -455,8 +485,8 @@ async function main() {
       ? `Bun ${globalThis.Bun.version}`
       : `Node ${process.version}`;
   const coverage = SUPPORTS_SOLID
-    ? 'all 5 built ESM packages (10 entrypoints)'
-    : '4 of 5 built ESM packages (9 of 10 entrypoints); @zwire/solid needs Node >= 22.12';
+    ? 'all 5 built ESM packages'
+    : '4 of 5 built ESM packages; @zwire/solid needs Node >= 22.12';
   console.log(`ts/packages/**/dist/ runtime verification passed on ${runtime} (${coverage}).`);
 }
 

@@ -91,3 +91,11 @@ run = "node ./scripts/changelog.ts release"
 [tasks."release:bump"]
 description = "Bump version across all TS packages and Rust crates (usage: mise run release:bump -- 0.2.0)"
 run = "node ./scripts/bump-version.ts"
+
+[tasks."test:wasm"]
+description = "Build and exercise the Rust WASM engine and React order book (requires wasm-bindgen CLI)"
+run = """
+npm --prefix ts run build
+node ./examples/wasm-orderbook/build.mjs
+node ./examples/wasm-orderbook/smoke.mjs
+"""

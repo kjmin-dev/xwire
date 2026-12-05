@@ -1,0 +1,13 @@
+[package]
+name = "orderbook-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wasm-bindgen = "=0.2.130"
+zwire = { path = "../../../rust/crates/zwire", default-features = false, features = ["collections", "protocol"] }
+zwire-wasm = { path = "../../../bridges/wasm" }

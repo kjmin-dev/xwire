@@ -68,10 +68,10 @@ jobs:
           npm run verify:dist:bun
           npm run verify:dist:runtime
 
-      - name: Run 24-suite test, fuzz, adapter & conformance suite (Node / V8)
+      - name: Run tests, fuzz, adapters and conformance (Node / V8)
         run: npm test
 
-      - name: Run 24-suite test, fuzz, adapter & conformance suite (Bun / JSC)
+      - name: Run tests, fuzz, adapters and conformance (Bun / JSC)
         run: npm run test:bun
 
       - name: Upload built dist artifacts
@@ -176,7 +176,7 @@ jobs:
         run: cargo bench -p zwire --bench engine_bench -- --quick
 
   verify-examples:
-    name: Verify Cross-Language Rust <-> TS Example
+    name: Verify Native and WASM Rust <-> TS Examples
     needs: [verify-ts, verify-rust]
     runs-on: ubuntu-latest
     steps:
@@ -190,6 +190,15 @@ jobs:
 
       - name: Run Rust <-> TypeScript sync demo
         run: node ./examples/rust-ts-sync/run.ts
+
+      - uses: ./.github/actions/setup-wasm-bindgen
+
+      - name: Exercise the React frontend against compiled Rust WASM
+        run: |
+          npm --prefix ts ci --ignore-scripts
+          npm --prefix ts/bench ci
+          rustup target add wasm32-unknown-unknown --toolchain 1.100.0
+          mise run test:wasm
 
   verify-cross-platform:
     name: Verify Cross-Platform (${{ matrix.os }})

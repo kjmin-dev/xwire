@@ -13,3 +13,5 @@ examples/**/Cargo.lock
 *.log
 .probe_*
 ts/bench/.probe_*
+bridges/**/target/
+!examples/wasm-orderbook/engine/Cargo.lock

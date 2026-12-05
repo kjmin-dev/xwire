@@ -1,0 +1,274 @@
+import type { StatePatch, SyncAdapter } from '../index.ts';
+import { decodePatches, encode, report, type ErrorReporter, type PatchListener } from './wire.ts';
+
+export interface NetworkOptions {
+  /** Reconnect interval grows exponentially to maxDelayMs. */
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  /** In-memory outbound queue, in transaction batches. Defaults to 256. */
+  maxPending?: number;
+  /** Select which incoming key writes reach the scope while a local write awaits delivery. */
+  resolveConflict?: (local: StatePatch, remote: StatePatch) => 'local' | 'remote';
+  onError?: ErrorReporter;
+}
+
+export interface WebSocketOptions extends NetworkOptions {
+  url: string;
+  open?: (url: string) => WebSocket;
+}
+
+export interface EventSourceOptions extends NetworkOptions {
+  url: string;
+  /** POST endpoint for outbound StatePatch[] batches. */
+  pushUrl: string;
+  /** Reconnect URI for an SSE event ID. Defaults to the lastEventId query parameter. */
+  resumeUrl?: (url: string, lastEventId: string) => string;
+  open?: (url: string) => EventSource;
+  fetch?: typeof globalThis.fetch;
+}
+
+interface Connection {
+  close(): void;
+  send(text: string): void | Promise<void>;
+}
+
+interface ConnectionEvents {
+  ready: () => void;
+  receive: (text: unknown) => void;
+  disconnected: () => void;
+}
+
+interface Outbound {
+  text: string;
+  patches: StatePatch[];
+  resolve(): void;
+  reject(error: unknown): void;
+}
+
+class PermanentPushError extends Error {}
+
+function network(
+  options: NetworkOptions,
+  open: (events: ConnectionEvents) => Connection,
+): SyncAdapter {
+  const initial = options.initialDelayMs ?? 250;
+  const maxDelay = options.maxDelayMs ?? 30_000;
+  const maxPending = options.maxPending ?? 256;
+  if (
+    !Number.isFinite(initial) ||
+    initial < 0 ||
+    !Number.isFinite(maxDelay) ||
+    maxDelay < initial ||
+    !Number.isSafeInteger(maxPending) ||
+    maxPending < 1
+  ) {
+    throw new RangeError('Invalid network retry settings');
+  }
+  let delay = initial;
+  let generation = 0;
+  let listener: PatchListener | undefined;
+  let connection: Connection | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ready = false;
+  let sending = false;
+  const queue: Outbound[] = [];
+
+  function disconnect(): void {
+    ++generation;
+    ready = sending = false;
+    const previous = connection;
+    connection = undefined;
+    previous?.close();
+  }
+
+  function reconnect(): void {
+    disconnect();
+    if (!listener || timer !== undefined) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      connect();
+    }, delay);
+    delay = Math.min(maxDelay, Math.max(1, delay * 2));
+  }
+
+  async function drain(): Promise<void> {
+    const item = queue[0];
+    if (!item || !ready || sending || !connection) return;
+    const active = generation;
+    sending = true;
+    try {
+      await connection.send(item.text);
+      if (active !== generation) return;
+      delay = initial;
+      queue.shift();
+      item.resolve();
+    } catch (error) {
+      if (active !== generation) return;
+      if (!(error instanceof PermanentPushError)) {
+        reconnect();
+        report(options.onError, error);
+        return;
+      }
+      queue.shift();
+      item.reject(error);
+    } finally {
+      if (active === generation) {
+        sending = false;
+        void drain();
+      }
+    }
+  }
+
+  function receive(input: unknown): void {
+    try {
+      if (typeof input !== 'string') throw new TypeError('Expected StatePatch[] JSON text');
+      let patches = decodePatches(JSON.parse(input));
+      const resolve = options.resolveConflict;
+      if (resolve && queue.length) {
+        const local = new Map<string, StatePatch>();
+        for (const batch of queue) for (const patch of batch.patches) local.set(patch.key, patch);
+        patches = patches.filter((patch) => {
+          const pending = local.get(patch.key);
+          return !pending || resolve(pending, patch) === 'remote';
+        });
+      }
+      if (patches.length) listener?.(patches);
+    } catch (error) {
+      report(options.onError, error);
+    }
+  }
+
+  function connect(): void {
+    const active = ++generation;
+    try {
+      connection = open({
+        ready() {
+          if (active !== generation) return;
+          ready = true;
+          // Constructors schedule their open event asynchronously.
+          if (!queue.length) delay = initial;
+          void drain();
+        },
+        receive(text) {
+          if (active === generation) receive(text);
+        },
+        disconnected() {
+          if (active === generation) reconnect();
+        },
+      });
+    } catch (error) {
+      reconnect();
+      report(options.onError, error);
+    }
+  }
+
+  return {
+    subscribe(fn) {
+      if (listener) throw new Error('Network adapter already subscribed');
+      listener = fn;
+      connect();
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        listener = undefined;
+        clearTimeout(timer);
+        timer = undefined;
+        disconnect();
+        delay = initial;
+        for (const item of queue.splice(0)) item.reject(new Error('Network adapter detached'));
+      };
+    },
+    async push(patches) {
+      if (!listener) throw new Error('Network adapter is detached');
+      if (queue.length >= maxPending) throw new RangeError('Network adapter queue is full');
+      const text = encode(patches);
+      const snapshot = decodePatches(JSON.parse(text));
+      return new Promise<void>((resolve, reject) => {
+        queue.push({ text, patches: snapshot, resolve, reject });
+        void drain();
+      });
+    },
+  };
+}
+
+/** Resolves a push when the socket accepts its JSON frame. */
+export function createWebSocketAdapter(options: WebSocketOptions): SyncAdapter {
+  return network(options, (events) => {
+    const socket = options.open?.(options.url) ?? new WebSocket(options.url);
+    const abort = new AbortController();
+    const { signal } = abort;
+    socket.addEventListener('open', events.ready, { signal });
+    socket.addEventListener('close', events.disconnected, { signal });
+    socket.addEventListener('error', events.disconnected, { signal });
+    socket.addEventListener('message', (e: MessageEvent<unknown>) => events.receive(e.data), {
+      signal,
+    });
+    return {
+      send(text) {
+        // The platform silently drops frames sent while CLOSING or CLOSED.
+        if (socket.readyState !== 1) throw new Error('WebSocket is disconnected');
+        socket.send(text);
+      },
+      close() {
+        abort.abort();
+        socket.close();
+      },
+    };
+  });
+}
+
+function resumeUrl(url: string, id: string): string {
+  const target = new URL(url, globalThis.location?.href);
+  target.searchParams.set('lastEventId', id);
+  return target.href;
+}
+
+/** Receives SSE message events and POSTs each outbound batch until HTTP acceptance. */
+export function createEventSourceAdapter(options: EventSourceOptions): SyncAdapter {
+  const send = options.fetch ?? globalThis.fetch;
+  let lastEventId = '';
+  return network(options, (events) => {
+    const url = lastEventId
+      ? (options.resumeUrl ?? resumeUrl)(options.url, lastEventId)
+      : options.url;
+    const source = options.open?.(url) ?? new EventSource(url);
+    const abort = new AbortController();
+    const { signal } = abort;
+    source.addEventListener('open', events.ready, { signal });
+    source.addEventListener('error', events.disconnected, { signal });
+    source.addEventListener(
+      'message',
+      (e: MessageEvent<unknown>) => {
+        events.receive(e.data);
+        lastEventId = e.lastEventId;
+      },
+      { signal },
+    );
+    return {
+      async send(body) {
+        const response = await send(options.pushUrl, {
+          method: 'POST',
+          body,
+          signal: abort.signal,
+          headers: { 'Content-Type': 'application/json' },
+        });
+        if (response.ok) return;
+        const message = `Patch POST returned HTTP ${response.status}`;
+        if (
+          response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 408 &&
+          response.status !== 429
+        ) {
+          throw new PermanentPushError(message);
+        }
+        throw new Error(message);
+      },
+      close() {
+        abort.abort();
+        source.close();
+      },
+    };
+  });
+}

@@ -21,16 +21,18 @@ For UI framework bindings, install the matching companion package alongside `@zw
 
 ---
 
-## Subpaths (6 Tree-Shakeable ESM Entrypoints)
+## Tree-shakeable ESM subpaths
 
 | Subpath | Rust Parity | Exports |
 | :--- | :--- | :--- |
-| `@zwire/core` | `zwire-core` | `atom`, `computed`, `effect`, `subscribe`, `batch`, `untracked`, `createScope`, `defaultScope`, `onWatched`, `onUnwatched` |
+| `@zwire/core` | `zwire-core` | `atom`, `computed`, `effect`, `subscribe`, `batch`, `untracked`, `createScope`, `createChildScope`, `defaultScope`, `onWatched`, `onUnwatched` |
 | `@zwire/core/tx` | `zwire-tx` | `createOptimisticLayer`, `runOptimistic`, `createDraft`, `StmConflictError` |
 | `@zwire/core/collections` | `zwire-collections` | `createCollection` (2-level Chunked B-Tree + reactive `topK(k)`) |
 | `@zwire/core/protocol` | `zwire-protocol` | `hydratable`, `dehydrate`, `hydrate`, `fromExternalSource`, `createSyncBridge`, `attachInspector` |
 | `@zwire/core/store` | TS-only | `createObjectStore` (lazy CoW immutable snapshots), `createDeepStore` (PathTrie proxy) |
-| `@zwire/core/optics` | TS-only | `createAtomMap` (`O(1)` keyed atoms w/ eviction), `focus` (type-safe subscribable `DeepPath` lens) |
+| `@zwire/core/optics` | TS-only | `createAtomMap` (`O(1)` keyed atoms w/ eviction), `focus` (type-safe subscribable `DeepPath` lens), `lens` (custom bidirectional projection) |
+| `@zwire/core/resource` | TS-only | `resource` (dependency-tracked async reads, cancellation and Suspense) |
+| `@zwire/core/devtools` | TS-only | `createInspectableScope` (weak node registry and graph snapshots) |
 
 All subpaths declare `"sideEffects": false` and compose with `@zwire/core` through 5 lazy zero-cost extension slots — zero unused subpath bytes ever ship in your bundle.
 
@@ -186,3 +188,19 @@ Measured on Apple M1 (`darwin/arm64`) across 15 process-isolated runs against `@
 - **Heap per `atom + subscriber`:** `370 B` (V8) / `400 B` (JSC) — `2.8x–4.3x` less memory
 
 See the [repository README](https://github.com/kjmin-dev/zwire#readme) and [API reference](https://github.com/kjmin-dev/zwire/blob/main/docs/API.md) for full documentation.
+
+### Browser sync transports
+
+Import factories from `@zwire/core/protocol/transports` and pass their result to `createSyncBridge(scope, adapter)`. Each network or channel adapter instance owns one active bridge subscription. Disposing the bridge closes its connection and cancels outstanding retries.
+
+| Factory | Connection and persistence behavior |
+| --- | --- |
+| `createLocalStorageAdapter({ key, version, onError })` | Loads a snapshot synchronously and merges committed writes by key. |
+| `createIndexedDbAdapter({ database, key, version, onError })` | Atomically merges writes in read/write transactions. Local writes during the initial read take precedence for their keys. |
+| `createBroadcastChannelAdapter({ name })` | Exchanges JSON patch batches between tabs and suppresses recent transaction echoes and replays. |
+| `createWebSocketAdapter({ url })` | Receives JSON text frames. A push succeeds when the socket accepts the frame. |
+| `createEventSourceAdapter({ url, pushUrl })` | Receives JSON via SSE message events and POSTs batches as JSON to `pushUrl`. Success requires an HTTP 2xx response. Reconnects send the latest SSE event ID as a `lastEventId` query parameter. Configure `resumeUrl` for servers using another cursor convention. |
+
+Both persistent adapters store an application schema version (default 1). An incompatible snapshot is preserved and reported to `onError`; use a new key or migrate the stored snapshot before reconnecting. Local storage uses a synchronous read/merge/write. IndexedDB transactions also serialize simultaneous writers from different tabs.
+
+The network adapters keep up to `maxPending` unsent batches (256 by default) in memory and reconnect with exponential backoff from `initialDelayMs` to `maxDelayMs`. They resend in FIFO order with the original transaction IDs after connection or transient POST failures. Permanent HTTP 4xx errors (apart from 408 and 429), queue overflow, and cancellation reject the pending push and reach the bridge's `onPushError`. Reloading the page clears the in-memory queue. A `resolveConflict(local, remote)` callback can return `'local'` to ignore an inbound change to a pending key, or `'remote'` to apply it. Outbound commands already queued retain their original payload. Configure your server's own conflict and acknowledgement policy as appropriate.

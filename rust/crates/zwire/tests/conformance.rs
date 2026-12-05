@@ -1,159 +1,56 @@
 //! Shared cross-language conformance tests verifying exact behavioral and wire-format parity
 //! between Rust `zwire` and TypeScript `@zwire/core` via `spec/conformance.json`.
 
+use core::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use zwire::prelude::*;
 
 const SPEC_JSON: &str = include_str!("conformance.json");
 
-#[test]
-fn conformance_optimistic_rebase_vectors() {
-    let root = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
-    let cases = root
-        .as_object()
-        .unwrap()
-        .get("optimisticRebaseCases")
-        .unwrap()
-        .as_array()
-        .unwrap();
-
-    for case in cases {
-        let obj = case.as_object().unwrap();
-        let name = obj.get("name").unwrap().as_str().unwrap();
-        let initial = obj.get("initial").unwrap().as_i64().unwrap();
-        let ops = obj.get("ops").unwrap().as_array().unwrap();
-
-        let scope = Scope::new();
-        let atom = scope.atom(initial);
-        let mut layers: BTreeMap<String, OptimisticLayer> = BTreeMap::new();
-
-        for op_val in ops {
-            let op = op_val.as_object().unwrap();
-            match op.get("op").unwrap().as_str().unwrap() {
-                "layer_add" => {
-                    let lname = op.get("layer").unwrap().as_str().unwrap().to_owned();
-                    let layer = layers
-                        .entry(lname)
-                        .or_insert_with(|| OptimisticLayer::new(&scope));
-                    if let Some(delta) = op.get("delta").and_then(WireValue::as_i64) {
-                        layer.update(atom, move |v| v + delta);
-                    } else if let Some(mul) = op.get("mul").and_then(WireValue::as_i64) {
-                        layer.update(atom, move |v| v * mul);
-                    }
-                }
-                "server_set" => {
-                    let v = op.get("value").unwrap().as_i64().unwrap();
-                    scope.set(atom, v);
-                }
-                "layer_revert" => {
-                    let lname = op.get("layer").unwrap().as_str().unwrap();
-                    layers.get_mut(lname).unwrap().revert();
-                }
-                "layer_settle" => {
-                    let lname = op.get("layer").unwrap().as_str().unwrap();
-                    let srv = op.get("serverValue").unwrap().as_i64().unwrap();
-                    layers
-                        .get_mut(lname)
-                        .unwrap()
-                        .settle_with(|| scope.set(atom, srv));
-                }
-                "layer_settle_fail" => {
-                    let lname = op.get("layer").unwrap().as_str().unwrap();
-                    let srv = op.get("serverValue").unwrap().as_i64().unwrap();
-                    let res: Result<(), &'static str> =
-                        layers.get_mut(lname).unwrap().try_settle(|| {
-                            scope.set(atom, srv);
-                            Err("simulated server failure")
-                        });
-                    assert_eq!(res, Err("simulated server failure"));
-                }
-                "assert" => {
-                    let expected = op.get("expected").unwrap().as_i64().unwrap();
-                    assert_eq!(scope.get(atom), expected, "case '{name}' mismatch");
-                }
-                other => panic!("unknown op '{other}' in conformance.json"),
-            }
-        }
+mod local_transactions {
+    use super::*;
+    fn settle(
+        layer: &mut OptimisticLayer,
+        scope: &Scope,
+        atom: Atom<i64>,
+        server: i64,
+        fail: bool,
+    ) {
+        let result = layer.try_settle(|| {
+            scope.set(atom, server);
+            if fail { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(result.is_err(), fail);
     }
+    include!("support/tx_vectors.rs");
 }
 
-#[test]
-fn conformance_stm_draft_vectors() {
-    let root = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
-    let cases = root
-        .as_object()
-        .unwrap()
-        .get("stmDraftCases")
-        .unwrap()
-        .as_array()
-        .unwrap();
-
-    for case in cases {
-        let obj = case.as_object().unwrap();
-        let name = obj.get("name").unwrap().as_str().unwrap();
-        let initial = obj.get("initial").unwrap().as_i64().unwrap();
-        let opt_delta = obj.get("optimisticDelta").unwrap().as_i64().unwrap();
-        let exp_committed = obj.get("expectedCommittedRead").unwrap().as_i64().unwrap();
-        let exp_effective = obj.get("expectedEffectiveRead").unwrap().as_i64().unwrap();
-        let write_delta = obj.get("draftWriteDelta").unwrap().as_i64().unwrap();
-        let concurrent_srv = obj.get("concurrentServerWrite").unwrap().as_i64().unwrap();
-        let exp_after_conflict = obj
-            .get("expectedAfterConflictEffective")
-            .unwrap()
-            .as_i64()
-            .unwrap();
-        let exp_after_clean = obj
-            .get("expectedAfterCleanCommitEffective")
-            .unwrap()
-            .as_i64()
-            .unwrap();
-
-        let scope = Scope::new();
-        let atom = scope.atom(initial);
-        let mut layer = OptimisticLayer::new(&scope);
-        layer.update(atom, move |v| v + opt_delta);
-
-        let mut committed_draft = Draft::with_base(&scope, DraftBase::Committed);
-        let mut effective_draft = Draft::with_base(&scope, DraftBase::Effective);
-        assert_eq!(
-            committed_draft.get(atom).unwrap(),
-            exp_committed,
-            "case '{name}' committed read"
-        );
-        assert_eq!(
-            effective_draft.get(atom).unwrap(),
-            exp_effective,
-            "case '{name}' effective read"
-        );
-        effective_draft.discard();
-
-        let cur = committed_draft.get(atom).unwrap();
-        committed_draft.set(atom, cur + write_delta).unwrap();
-        scope.set(atom, concurrent_srv);
-        assert!(
-            matches!(
-                committed_draft.commit_verified(),
-                Err(DraftError::StmConflict { .. })
-            ),
-            "case '{name}' expected STM conflict"
-        );
-        assert_eq!(
-            scope.get(atom),
-            exp_after_conflict,
-            "case '{name}' effective after conflict"
-        );
-
-        let mut clean_draft = Draft::with_base(&scope, DraftBase::Committed);
-        let cur2 = clean_draft.get(atom).unwrap();
-        clean_draft.set(atom, cur2 + write_delta).unwrap();
-        clean_draft.commit_verified().unwrap();
-        assert_eq!(
-            scope.get(atom),
-            exp_after_clean,
-            "case '{name}' effective after clean commit"
-        );
+#[cfg(feature = "sync")]
+mod concurrent_transactions {
+    use super::*;
+    use zwire::prelude::{
+        SyncDraft as Draft, SyncOptimisticLayer as OptimisticLayer, SyncScope as Scope,
+    };
+    fn settle(
+        layer: &mut OptimisticLayer,
+        _scope: &Scope,
+        atom: SyncAtom<i64>,
+        server: i64,
+        fail: bool,
+    ) {
+        let result = layer.settle_with(|draft| {
+            draft.set(atom, server)?;
+            if fail {
+                Err(DraftError::Closed)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.is_err(), fail);
     }
+    include!("support/tx_vectors.rs");
 }
 
 #[test]
@@ -208,6 +105,25 @@ fn conformance_collection_top_k_vectors() {
             .collect();
         col.upsert_many(initial);
 
+        let window = obj["window"].as_object().unwrap();
+        let page = col.range_signal(
+            usize::try_from(window["offset"].as_i64().unwrap()).unwrap(),
+            usize::try_from(window["limit"].as_i64().unwrap()).unwrap(),
+        );
+        let assert_page = |field: &str| {
+            let expected: Vec<_> = window[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                scope.get(page).iter().map(|r| r.id).collect::<Vec<_>>(),
+                expected,
+                "{name} {field}"
+            );
+        };
+        assert_page("initialIds");
         let expected_init: Vec<i64> = obj
             .get("expectedInitialTopK")
             .unwrap()
@@ -234,6 +150,7 @@ fn conformance_collection_top_k_vectors() {
             }
         }
 
+        assert_page("finalIds");
         let expected_final: Vec<i64> = obj
             .get("expectedFinalTopK")
             .unwrap()
@@ -351,4 +268,137 @@ fn conformance_signed_hydration_is_lossless() {
         assert_eq!(scope.get(atom), expected);
     }
     assert_eq!(dehydrate_json(&scope), json);
+}
+
+#[test]
+fn conformance_remote_replay_and_local_echo() {
+    type Remote = Rc<dyn Fn(&[StatePatch])>;
+    #[derive(Clone, Default)]
+    struct Peer {
+        incoming: Rc<RefCell<Option<Remote>>>,
+        pushed: Rc<RefCell<Vec<String>>>,
+    }
+    impl SyncAdapter for Peer {
+        fn push(&self, patches: &[StatePatch]) {
+            self.pushed.borrow_mut().push(patches[0].tx_id.clone());
+        }
+        fn subscribe(&self, listener: Box<dyn Fn(&[StatePatch])>) -> Box<dyn FnOnce()> {
+            self.incoming.replace(Some(Rc::from(listener)));
+            let incoming = Rc::clone(&self.incoming);
+            Box::new(move || {
+                incoming.take();
+            })
+        }
+    }
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    let replay = root.as_object().unwrap()["bridgeReplay"]
+        .as_object()
+        .unwrap();
+    let scope = Scope::new();
+    let atoms: BTreeMap<_, _> = replay["initial"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| (key.as_str(), hydratable(&scope, key.clone(), value.clone())))
+        .collect();
+    let peer = Peer::default();
+    let seq = Cell::new(0usize);
+    let _bridge = create_sync_bridge(
+        &scope,
+        peer.clone(),
+        SyncBridgeOptions::new().create_tx_id(move || {
+            seq.set(seq.get() + 1);
+            format!("client:{}", seq.get())
+        }),
+    );
+    for step in replay["steps"].as_array().unwrap() {
+        let step = step.as_object().unwrap();
+        if let Some(write) = step.get("write") {
+            let write = write.as_object().unwrap();
+            scope.set(
+                atoms[write["key"].as_str().unwrap()],
+                write["value"].clone(),
+            );
+        } else if let Some(batch) = step.get("deliver") {
+            let deliver = peer.incoming.borrow().as_ref().cloned().unwrap();
+            deliver(&StatePatch::vec_from_json(&batch.to_json()).unwrap());
+        } else {
+            assert_eq!(dehydrate(&scope), *step["expect"].as_object().unwrap());
+        }
+    }
+    let expected: Vec<_> = replay["expectedPushIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(*peer.pushed.borrow(), expected);
+}
+
+#[test]
+fn conformance_collection_transaction() {
+    fn row(v: &WireValue) -> (i64, i64) {
+        let parts = v.as_array().unwrap();
+        (parts[0].as_i64().unwrap(), parts[1].as_i64().unwrap())
+    }
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    let case = root.as_object().unwrap()["collectionTransaction"]
+        .as_object()
+        .unwrap();
+    let scope = Scope::new();
+    let rows = TransactionalCollection::new(&scope, |r: &(i64, i64)| r.0, |a, b| b.1.cmp(&a.1));
+    rows.edit(|edit| {
+        for v in case["initial"].as_array().unwrap() {
+            edit.upsert(row(v));
+        }
+    });
+    let assert_ids = |field: &str| {
+        let expected: Vec<_> = case[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let actual: Vec<_> = rows
+            .get_range(0, 10)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(actual, expected, "{field}");
+    };
+    let optimistic_delete = case["optimisticDelete"].as_i64().unwrap();
+    let optimistic_insert = row(&case["optimisticInsert"]);
+    let draft_delete = case["draftDelete"].as_i64().unwrap();
+    let mut layer = OptimisticLayer::new(&scope);
+    rows.optimistic(&mut layer, move |edit| {
+        edit.delete(&optimistic_delete);
+        edit.upsert(optimistic_insert);
+    });
+    assert_ids("speculativeIds");
+    let mut pending = Draft::new(&scope);
+    pending
+        .run(|| {
+            rows.edit(|edit| {
+                edit.delete(&draft_delete);
+            });
+        })
+        .unwrap();
+    rows.edit(|edit| edit.upsert(row(&case["authoritativeUpsert"])));
+    assert!(matches!(
+        pending.commit_verified(),
+        Err(DraftError::StmConflict { .. })
+    ));
+    assert_ids("speculativeIds");
+    layer.revert();
+    assert_ids("revertedIds");
+    let mut clean = Draft::new(&scope);
+    clean
+        .run(|| {
+            rows.edit(|edit| {
+                edit.delete(&draft_delete);
+            });
+        })
+        .unwrap();
+    clean.commit_verified().unwrap();
+    assert_ids("committedIds");
 }

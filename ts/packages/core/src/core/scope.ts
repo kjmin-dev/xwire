@@ -62,7 +62,6 @@ export interface EffectNode {
 export interface AtomExtSlot<T = any> {
   baseVal: T;
   baseVer: number;
-  key: string | undefined;
   intents: unknown[] | undefined;
   onValueChange: ((atom: AtomNode<T>, nextVal: T) => void) | undefined;
   write(atom: AtomNode<T>, next: T | ((prev: T) => T)): void;
@@ -85,11 +84,17 @@ export interface DraftInterceptor {
 }
 
 export interface ScopeInstrumentation {
+  onCreate?: (node: DepNode, label?: string) => void;
   onWrite?: (
     atom: AtomNode<any>,
     prevBase: unknown,
     nextBase: unknown,
     prevBaseVer: number,
+  ) => void;
+  onOptimisticLayer?: (
+    phase: 'create' | 'update' | 'revert' | 'settle' | 'error',
+    layerId: number,
+    target?: AtomNode<any>,
   ) => void;
   onStoreWrite?: (store: DraftStoreTarget<any>, prevBase: unknown, nextBase: unknown) => void;
   onCompute?: (comp: ComputedNode<any>, changed: boolean, durationMs: number) => void;
@@ -855,7 +860,8 @@ function createEffect(scope: ScopeImpl, fn: EffectFn): Unsubscribe {
   };
 }
 
-class BaseNode<T = any> {
+abstract class BaseNode<T = any> {
+  abstract get(): T;
   declare _scope: ScopeImpl;
   declare flags: number;
   declare _version: number;
@@ -874,11 +880,16 @@ class BaseNode<T = any> {
     this._eq = undefined;
     this._subs = undefined;
     this._st = undefined;
+    scope._inst?.onCreate?.(this as unknown as DepNode, options?.label);
     if (options) {
       this._eq = options.equals;
       if (options.onWatched) addHook(this as unknown as DepNode, options.onWatched, 0);
       if (options.onUnwatched) addHook(this as unknown as DepNode, options.onUnwatched, 1);
     }
+  }
+
+  peek(): T {
+    return runUntracked(this._scope, () => this.get());
   }
 
   subscribe(listener: Subscriber<T>): Unsubscribe {
@@ -953,6 +964,10 @@ export function resolveDepNode(sig: unknown): DepNode | undefined {
   return dep instanceof BaseNode ? (dep as DepNode) : undefined;
 }
 
+interface KeyedSignals extends Map<string, WritableSignal<any>> {
+  reverse?: WeakMap<object, string>;
+}
+
 export class ScopeImpl implements ReactiveScope {
   declare readonly mode: ScopeMode;
   declare _disposed: boolean;
@@ -967,7 +982,7 @@ export class ScopeImpl implements ReactiveScope {
   declare _draft: DraftInterceptor | undefined;
   declare _flushHooks: Set<() => void> | undefined;
   declare _cleanups: Set<CleanupFn> | undefined;
-  declare _keyed: Map<string, WritableSignal<any>> | undefined;
+  declare _keyed: KeyedSignals | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
   declare _hydrating: boolean | undefined;
   declare _inst: ScopeInstrumentation | undefined;
@@ -1008,8 +1023,15 @@ export class ScopeImpl implements ReactiveScope {
       }
     }
     const node = new AtomNode<T>(this, val, options);
-    if (key !== undefined && !this._disposed) (this._keyed ??= new Map()).set(key, node);
+    if (key !== undefined) this.registerKey(key, node);
     return node;
+  }
+
+  registerKey(key: string, signal: WritableSignal<any>): void {
+    if (this._disposed) return;
+    const keyed: KeyedSignals = (this._keyed ??= new Map());
+    keyed.set(key, signal);
+    keyed.reverse = undefined;
   }
 
   computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T>): ComputedNode<T> {
@@ -1017,7 +1039,22 @@ export class ScopeImpl implements ReactiveScope {
   }
 
   subscribe<T>(sig: ReadableSignal<T>, listener: Subscriber<T>): Unsubscribe {
-    return subscribeSignal(this, sig, listener);
+    const stop = subscribeSignal(this, sig, listener);
+    const source = resolveDepNode(sig)?._scope;
+    if (!source || source === this || stop === noop) return stop;
+    // An explicitly owned cross-scope subscription ends with either graph.
+    if (this._disposed) {
+      stop();
+      return noop;
+    }
+    const detach = (): void => {
+      unlinkOwner();
+      unlinkSource();
+      stop();
+    };
+    const unlinkOwner = registerScopeCleanup(this, detach);
+    const unlinkSource = registerScopeCleanup(source, detach);
+    return detach;
   }
 
   effect(fn: EffectFn): Unsubscribe {
@@ -1080,6 +1117,15 @@ export function createScope(options?: ScopeOptions): ReactiveScope {
   return new ScopeImpl(options);
 }
 
+/** Create an isolated scope whose lifetime is bounded by its parent. */
+export function createChildScope(parent: ReactiveScope, options?: ScopeOptions): ReactiveScope {
+  if (parent.disposed) throw new Error('Parent scope disposed');
+  const child = new ScopeImpl({ mode: options?.mode ?? parent.mode });
+  const detach = registerScopeCleanup(parent as ScopeImpl, () => child.dispose());
+  registerScopeCleanup(child, detach);
+  return child;
+}
+
 const _defaultScope = /* @__PURE__ */ new ScopeImpl();
 export const defaultScope: ReactiveScope = _defaultScope;
 
@@ -1101,7 +1147,7 @@ export function subscribe<T>(
   listener: Subscriber<T>,
   scope?: ReactiveScope,
 ): Unsubscribe {
-  return subscribeSignal((scope as ScopeImpl | undefined) ?? _defaultScope, sig, listener);
+  return scope ? scope.subscribe(sig, listener) : subscribeSignal(_defaultScope, sig, listener);
 }
 
 export function effect(fn: EffectFn, options?: EffectOptions): Unsubscribe {
