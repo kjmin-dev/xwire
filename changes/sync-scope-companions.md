@@ -1,1 +1,0 @@
-- **Rust** — Add thread-safe optimistic layers, verified drafts, keyed hydration, serialized transport, external sources, inspector callbacks and reactive sorted collections on `SyncScope`.

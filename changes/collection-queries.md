@@ -1,1 +1,0 @@
-- **Collections** — Add reactive sorted windows, size and row signals, sorted iteration, runtime filter and comparator changes, and transaction-aware collection edits in TypeScript and Rust. Rust reactive collection policies can inspect or update the collection during evaluation.

@@ -1,4 +1,0 @@
-- **Core** — Add cascading child scopes, untracked signal reads with `peek()`, cancellable asynchronous resources with Suspense reads, and opt-in graph snapshots with labels and optimistic intent IDs.
-- **Optics** — Add composable user-defined bidirectional lenses with optimistic rebasing, draft and wire support.
-- **TX** — Preserve the committed and effective snapshots when an active optimistic updater rejects a proposed authoritative value in TypeScript and Rust.
-- **Collections** — Stage bulk writes and ID changes before publishing sorted queries so a throwing filter or comparator leaves the previous rows intact.

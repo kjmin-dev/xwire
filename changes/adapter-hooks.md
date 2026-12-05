@@ -1,2 +1,0 @@
-- **Adapters** — Add writable atom tuples for React and Solid, a native Svelte scope provider, and component-owned optimistic, draft and Top-K hooks across all four frameworks.
-- **Protocol** — Report dedicated store writes and scope-local optimistic layer lifecycle events to inspectors.

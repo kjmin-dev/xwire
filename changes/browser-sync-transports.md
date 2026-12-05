@@ -1,1 +1,0 @@
-- **Protocol** — Add versioned localStorage and IndexedDB persistence, BroadcastChannel, WebSocket and SSE sync adapters, ordered offline retries, and per-bridge transaction replay suppression in TypeScript and Rust.

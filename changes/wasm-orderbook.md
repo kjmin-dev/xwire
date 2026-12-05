@@ -1,3 +1,0 @@
-- **Protocol** — Connect a Rust scope to JavaScript with the optional `zwire-wasm` crate and `@zwire/core/protocol/wasm`; retain transaction boundaries across the WASM connection.
-- **Examples** — Exercise React subscriptions, optimistic reservations, Rust order book updates, and bidirectional state patches in a browser.
-- **Spec** — Run shared v3 conformance vectors for filtered range queries, multi-key deliveries, remote retries, and local echoes in TypeScript and Rust.

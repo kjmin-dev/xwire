@@ -1,2 +1,0 @@
-- **Rust** — Add lexical signal owners, coalescing async change streams, cancellable optimistic requests and typed structural lenses for Rust consumers.
-- **Protocol** — Add an optional dependency-free `WireCodec` derive for named Rust structs and built-in codecs for small integers, pointer-sized integers, floats, maps and tuples.
