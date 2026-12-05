@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use core::cell::Cell;
+use core::mem::DropGuard;
 
 use crosswire_core::internal::{create_external_signal, emit_external, update_external_silent};
 use crosswire_core::{CleanupFn, Computed, Scope, ScopeMode};
@@ -65,11 +66,15 @@ where
             return None;
         }
         let id = watch_id.get()?;
+        let active = Rc::new(Cell::new(true));
+        let reset = DropGuard::new((), |()| {
+            active.set(false);
+            watch_live.set(false);
+        });
         watch_live.set(true);
         let snap = watch_src.get_snapshot();
         update_external_silent(&sc_now, id, snap);
 
-        let active = Rc::new(Cell::new(true));
         let active_cb = Rc::clone(&active);
         let sc_cb = sc_watch.clone();
         let unsub = watch_src.subscribe(Box::new(move |next: T| {
@@ -81,6 +86,7 @@ where
             }
         }));
 
+        DropGuard::dismiss(reset);
         let live_clean = Rc::clone(&watch_live);
         Some(Box::new(move || {
             active.set(false);

@@ -282,6 +282,47 @@ fn cycle_detection_returns_err_and_recovers_cleanly() {
     assert_eq!(scope.get(direct_cycle), Err(CoreError::Cycle));
 }
 
+#[cfg(feature = "std")]
+#[test]
+fn failed_watch_runs_prior_cleanups_and_removes_the_provisional_effect() {
+    let scope = Scope::new();
+    let input = scope.atom(1);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let trace = Rc::clone(&events);
+    let cleanup_failure = scope.on_watched(input, || Some(Box::new(|| panic!("cleanup failed"))));
+    let _resource = scope.on_watched(input, move || {
+        trace.borrow_mut().push("start");
+        let trace = Rc::clone(&trace);
+        Some(Box::new(move || trace.borrow_mut().push("stop")))
+    });
+    let weak = scope.downgrade();
+    let failure = scope.on_watched(input, move || {
+        weak.upgrade().unwrap().set(input, 2);
+        panic!("startup failed");
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&seen);
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        scope.subscribe(input, move |v| sink.borrow_mut().push(*v))
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"startup failed")
+    );
+    drop(cleanup_failure);
+    assert_eq!(scope.live_node_count(), 1);
+    assert_eq!(sub_link_count(&scope, input.id()), 0);
+    scope.set(input, 3);
+    assert!(seen.borrow().is_empty());
+    drop(failure);
+    let sink = Rc::clone(&seen);
+    let sub = scope.subscribe(input, move |v| sink.borrow_mut().push(*v));
+    scope.set(input, 4);
+    drop(sub);
+    assert_eq!(&*seen.borrow(), &[4]);
+    assert_eq!(&*events.borrow(), &["start", "stop", "start", "stop"]);
+}
+
 #[test]
 fn watched_and_unwatched_lifecycle_hooks_with_cleanup() {
     let scope = Scope::new();

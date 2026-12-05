@@ -114,11 +114,13 @@ function addHook(dep: DepNode, fn: WatchedHook | UnwatchedHook, idx: 0 | 1): Uns
   let e = hk.get(dep);
   if (!e) hk.set(dep, (e = [[], [], []]));
   const arr = e[idx] as (WatchedHook | UnwatchedHook)[];
-  arr.push(fn);
+  const registration = () => fn();
+  arr.push(registration);
   dep.flags |= F_HAS_HOOKS;
   return () => {
-    const i = arr.indexOf(fn);
-    if (i >= 0) arr.splice(i, 1);
+    const i = arr.indexOf(registration);
+    if (i < 0) return;
+    arr.splice(i, 1);
     if (!e[0].length && !e[1].length && !e[2].length) {
       hk.delete(dep);
       dep.flags &= ~F_HAS_HOOKS;
@@ -126,14 +128,20 @@ function addHook(dep: DepNode, fn: WatchedHook | UnwatchedHook, idx: 0 | 1): Uns
   };
 }
 
-function fireHooks(dep: DepNode, idx: 0 | 1): void {
+function fireHooks(dep: DepNode, idx: 0 | 1, rollingBack = false): void {
   const e = dep._scope._hk?.get(dep);
   if (!e) return;
   runUntracked(dep._scope, () => {
     if (idx) {
-      for (const c of e[2]) c();
-      e[2].length = 0;
-      for (const u of e[1]) u();
+      let firstError: unknown = NO_ERR;
+      for (const stop of [...e[2].splice(0), ...e[1]]) {
+        try {
+          stop();
+        } catch (err) {
+          if (firstError === NO_ERR) firstError = err;
+        }
+      }
+      if (!rollingBack && firstError !== NO_ERR) throw firstError;
     } else {
       for (const w of e[0]) {
         const r = w();
@@ -149,14 +157,19 @@ export function linkSub(link: Link): void {
     const df = dep.flags;
     if (!(df & F_WATCHING)) {
       dep.flags = (df & ~F_UNWATCHED) | F_WATCHING;
-      if (df & F_HAS_HOOKS) fireHooks(dep, 0);
-      if (df & F_UNWATCHED) {
-        const comp = dep as ComputedNode<any>;
-        for (let l = comp._deps; l; l = l.n) {
-          linkSub(l);
-          if (l.d._version !== l.v) comp.flags |= F_DIRTY;
-          else if (l.d.flags & (F_DIRTY | F_PENDING)) comp.flags |= F_PENDING;
+      try {
+        if (df & F_HAS_HOOKS) fireHooks(dep, 0);
+        if (df & F_UNWATCHED) {
+          const comp = dep as ComputedNode<any>;
+          for (let l = comp._deps; l; l = l.n) {
+            linkSub(l);
+            if (l.d._version !== l.v) comp.flags |= F_DIRTY;
+            else if (l.d.flags & (F_DIRTY | F_PENDING)) comp.flags |= F_PENDING;
+          }
         }
+      } catch (err) {
+        if (!dep._subs) unwatch(dep, true);
+        throw err;
       }
     }
   }
@@ -168,25 +181,30 @@ export function linkSub(link: Link): void {
   else dep._subs = link;
 }
 
-export function unlinkSub(link: Link): void {
+export function unlinkSub(link: Link, rollingBack = false): void {
   const dep = link.d;
   const prev = link.a;
   const next = link.b;
+  if (!prev && dep._subs !== link) return;
   link.a = link.b = undefined;
   if (next) next.a = prev;
   else dep._st = prev;
   if (prev) {
     prev.b = next;
   } else if (!(dep._subs = next)) {
-    const df = dep.flags;
-    if (df & F_IS_COMPUTED) {
-      dep.flags = (df & ~(F_WATCHING | F_PENDING)) | F_UNWATCHED;
-      for (let l = (dep as ComputedNode<any>)._deps; l; l = l.n) unlinkSub(l);
-    } else {
-      dep.flags = df & ~F_WATCHING;
-    }
-    if (df & F_HAS_HOOKS) fireHooks(dep, 1);
+    unwatch(dep, rollingBack);
   }
+}
+
+function unwatch(dep: DepNode, rollingBack: boolean): void {
+  const df = dep.flags;
+  if (df & F_IS_COMPUTED) {
+    dep.flags = (df & ~(F_WATCHING | F_PENDING)) | F_UNWATCHED;
+    for (let l = (dep as ComputedNode<any>)._deps; l; l = l.n) unlinkSub(l, rollingBack);
+  } else {
+    dep.flags = df & ~F_WATCHING;
+  }
+  if (df & F_HAS_HOOKS) fireHooks(dep, 1, rollingBack);
 }
 
 function mergeRoot(dep: DepNode, sub: ComputedNode<any>): void {
@@ -676,7 +694,7 @@ function subscribeSignal<T>(
   const eff: EffectNode = {
     _scope: sc,
     flags: F_IS_EFFECT,
-    _f: listener,
+    _f: noop,
     _d: undefined as unknown as Link,
     _q: undefined,
   };
@@ -684,10 +702,17 @@ function subscribeSignal<T>(
   eff._d = link;
   linkSub(link);
 
-  if (target.flags & (F_DIRTY | F_PENDING)) {
-    runUntracked(sc, () => pull(target as ComputedNode<T>, target.flags, sc));
+  try {
+    if (target.flags & (F_DIRTY | F_PENDING)) {
+      runUntracked(sc, () => pull(target as ComputedNode<T>, target.flags, sc));
+    }
+    link.v = target._version;
+    eff._f = listener;
+  } catch (err) {
+    eff.flags |= F_DISPOSED;
+    unlinkSub(link, true);
+    throw err;
   }
-  link.v = target._version;
 
   return () => {
     if (!(eff.flags & F_DISPOSED)) {
