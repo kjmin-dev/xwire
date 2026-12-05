@@ -4,19 +4,23 @@ import {
   ComputedNode,
   ScopeImpl,
   SharedAtomExt,
+  emitCapturedWrite,
   ensureAtomExt,
   getCommittedValue,
   getCommittedVersion,
+  popWriteCapture,
   propagate,
+  pushWriteCapture,
   recomputeAtomEffectiveValue,
   resolveScope,
   restoreAtomBase,
   runUntracked,
+  shouldForwardCapturedWrite,
   writeAtomBase,
   type DraftInterceptor,
   type LayerIntentRecord,
   type LiftedWritableSignal,
-  type ScopeInstrumentation,
+  type WriteCaptureFn,
 } from '../core/internal.ts';
 import type { ReactiveScope, ReadableSignal, WritableSignal } from '../core/types.ts';
 
@@ -232,50 +236,40 @@ class OptimisticLayerImpl implements OptimisticLayer {
       }
 
       if (serverUpdate !== undefined) {
-        const prevInst = sc._inst;
-        const bufferedWrites: WriteRecord[] | undefined =
-          prevInst?.onWrite !== undefined ? [] : undefined;
-        const wrapped: ScopeInstrumentation = {
-          onWrite(atom, prevBase, nextBase, prevBaseVer) {
-            if (!undo.has(atom)) {
-              const hasExt = atom._ext !== undefined;
-              undo.set(atom, [
-                prevBase,
-                prevBaseVer,
-                hasExt ? atom._val : prevBase,
-                hasExt ? atom._version : prevBaseVer,
-              ]);
-            }
-            if (bufferedWrites !== undefined) {
-              bufferedWrites.push([atom, prevBase, nextBase, prevBaseVer]);
-            }
-          },
-          onCompute: prevInst?.onCompute,
-          onFlush: prevInst?.onFlush,
-          onError: prevInst?.onError,
+        let bufferedWrites: WriteRecord[] | undefined;
+        const capture: WriteCaptureFn = (atom, prevBase, nextBase, prevBaseVer) => {
+          if (!undo.has(atom)) {
+            const hasExt = atom._ext !== undefined;
+            undo.set(atom, [
+              prevBase,
+              prevBaseVer,
+              hasExt ? atom._val : prevBase,
+              hasExt ? atom._version : prevBaseVer,
+            ]);
+          }
+          if (shouldForwardCapturedWrite(sc)) {
+            (bufferedWrites ??= []).push([atom, prevBase, nextBase, prevBaseVer]);
+          }
         };
-        sc._inst = wrapped;
+        pushWriteCapture(sc, capture);
         let failed = false;
         try {
           serverUpdate();
         } catch (err) {
           failed = true;
-          sc._inst = prevInst;
+          popWriteCapture(sc, capture);
           for (const [atom, entry] of undo) {
             rollbackAtom(atom, entry);
           }
           touched.clear();
           throw err;
         } finally {
-          if (!failed) sc._inst = prevInst;
+          if (!failed) popWriteCapture(sc, capture);
         }
         if (bufferedWrites !== undefined) {
-          const onWrite = prevInst?.onWrite;
-          if (onWrite !== undefined) {
-            for (let i = 0; i < bufferedWrites.length; i++) {
-              const r = bufferedWrites[i]!;
-              onWrite(r[0], r[1], r[2], r[3]);
-            }
+          for (let i = 0; i < bufferedWrites.length; i++) {
+            const r = bufferedWrites[i]!;
+            emitCapturedWrite(sc, r[0], r[1], r[2], r[3]);
           }
         }
       }
@@ -513,7 +507,17 @@ class DraftImpl implements Draft, DraftInterceptor {
     assertOpen(this);
     if (options?.verifyReads) {
       const useEff = this.base === 'effective';
+      const sc = this._sc;
       for (const [atom, ver] of this._rv) {
+        if (atom.flags & F_EXTERNAL) {
+          const prevD = sc._draft;
+          sc._draft = undefined;
+          try {
+            runUntracked(sc, () => atom.get());
+          } finally {
+            sc._draft = prevD;
+          }
+        }
         const curVer = useEff ? atom._version : getCommittedVersion(atom);
         if (curVer !== ver) {
           this._cl = true;

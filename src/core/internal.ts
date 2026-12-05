@@ -179,3 +179,112 @@ export function registerKeyedAtom<T>(scope: ScopeImpl, key: string, atom: AtomNo
 export function resolveScope(scope?: ReactiveScope): ScopeImpl {
   return (scope as ScopeImpl | undefined) ?? (defaultScope as ScopeImpl);
 }
+
+export type WriteCaptureFn = (
+  atom: AtomNode<any>,
+  prevBase: unknown,
+  nextBase: unknown,
+  prevBaseVer: number,
+) => void;
+
+interface InstMultiplexer {
+  base: ScopeInstrumentation | undefined;
+  captures: WriteCaptureFn[];
+  proxy: ScopeInstrumentation;
+}
+
+const _instMux = /* @__PURE__ */ new WeakMap<ScopeImpl, InstMultiplexer>();
+
+function syncScopeInst(sc: ScopeImpl, mux: InstMultiplexer): void {
+  if (mux.captures.length > 0) {
+    const b = mux.base;
+    mux.proxy.onCompute = b?.onCompute;
+    mux.proxy.onFlush = b?.onFlush;
+    mux.proxy.onError = b?.onError;
+    sc._inst = mux.proxy;
+  } else if (mux.base !== undefined) {
+    sc._inst = mux.base;
+  } else {
+    _instMux.delete(sc);
+    sc._inst = undefined;
+  }
+}
+
+function ensureInstMux(sc: ScopeImpl): InstMultiplexer {
+  let mux = _instMux.get(sc);
+  if (mux === undefined) {
+    const m: InstMultiplexer = {
+      base: sc._inst,
+      captures: [],
+      proxy: {
+        onWrite(atom, prevBase, nextBase, prevBaseVer) {
+          const cap = m.captures[m.captures.length - 1];
+          if (cap !== undefined) {
+            cap(atom, prevBase, nextBase, prevBaseVer);
+          } else {
+            m.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
+          }
+        },
+        onCompute: undefined,
+        onFlush: undefined,
+        onError: undefined,
+      },
+    };
+    _instMux.set(sc, m);
+    mux = m;
+  }
+  return mux;
+}
+
+export function setBaseInstrumentation(
+  sc: ScopeImpl,
+  inst: ScopeInstrumentation | undefined,
+): void {
+  const mux = _instMux.get(sc);
+  if (mux === undefined) {
+    sc._inst = inst;
+    return;
+  }
+  mux.base = inst;
+  syncScopeInst(sc, mux);
+}
+
+export function pushWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): void {
+  const mux = ensureInstMux(sc);
+  mux.captures.push(capture);
+  syncScopeInst(sc, mux);
+}
+
+export function popWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): void {
+  const mux = _instMux.get(sc);
+  if (mux === undefined) return;
+  const idx = mux.captures.lastIndexOf(capture);
+  if (idx >= 0) mux.captures.splice(idx, 1);
+  syncScopeInst(sc, mux);
+}
+
+export function shouldForwardCapturedWrite(sc: ScopeImpl): boolean {
+  const mux = _instMux.get(sc);
+  if (mux === undefined) return sc._inst?.onWrite !== undefined;
+  return mux.captures.length > 1 || mux.base?.onWrite !== undefined;
+}
+
+export function emitCapturedWrite(
+  sc: ScopeImpl,
+  atom: AtomNode<any>,
+  prevBase: unknown,
+  nextBase: unknown,
+  prevBaseVer: number,
+): void {
+  const mux = _instMux.get(sc);
+  if (mux !== undefined) {
+    const outerCap = mux.captures[mux.captures.length - 1];
+    if (outerCap !== undefined) {
+      outerCap(atom, prevBase, nextBase, prevBaseVer);
+      return;
+    }
+    mux.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
+    return;
+  }
+  sc._inst?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
+}
