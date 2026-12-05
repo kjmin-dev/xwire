@@ -346,9 +346,20 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   }
 
   const eq = node._eq;
-  const changed =
-    (pf & F_HAS_VALUE) === 0 ||
-    !(eq !== undefined ? eq(node._val, next) : Object.is(node._val, next));
+  let changed: boolean;
+  try {
+    changed =
+      (pf & F_HAS_VALUE) === 0 ||
+      !(eq !== undefined ? eq(node._val, next) : Object.is(node._val, next));
+  } catch (err) {
+    node.flags |= F_DIRTY | F_ERROR;
+    node._r = undefined;
+    if (inst?.onError !== undefined) {
+      inst.onError(err, 'compute');
+      if (scope._batchDepth > 0) _lastComputeErr = err;
+    }
+    throw err;
+  }
   if (changed) {
     node.flags |= F_HAS_VALUE;
     node._val = next;

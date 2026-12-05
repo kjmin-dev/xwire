@@ -1741,7 +1741,20 @@ impl Scope {
 
         let changed = (pf & F_HAS_VALUE) == 0
             || match &prev_val {
-                Some(pv) => !values_equal(&eq, pv, &next_val),
+                Some(pv) => {
+                    // Equality runs unlocked and can inspect the previous cached value.
+                    let retry = DropGuard::new(id, |id| {
+                        if let Some(n) = self.inner.borrow_mut().node_mut(id) {
+                            n.flags |= F_DIRTY | F_ERROR;
+                            if let NodeKind::Computed(c) = &mut n.kind {
+                                c.root_dep = None;
+                            }
+                        }
+                    });
+                    let equal = values_equal(&eq, pv, &next_val);
+                    let _ = DropGuard::dismiss(retry);
+                    !equal
+                }
                 None => true,
             };
 
@@ -2289,6 +2302,12 @@ impl Scope {
             (ps, pdp)
         };
 
+        let guard = DropGuard::new((prev_sub, prev_dp), |(ps, pdp)| {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_sub = ps;
+            inner.drain_phase = pdp;
+            inner.batch_depth -= 1;
+        });
         core::cfg_select! {
             feature = "std" => {
                 let mut total_count = 0usize;
@@ -2319,7 +2338,10 @@ impl Scope {
                                 1 => ErrorSource::FlushHook,
                                 _ => ErrorSource::Effect,
                             };
-                            self.notify_error_instrumentation(msg, source);
+                            // Keep draining siblings even if an error reporter also panics.
+                            drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                                self.notify_error_instrumentation(msg, source);
+                            })));
                             if first_panic.is_none() {
                                 first_panic = Some(payload);
                             }
@@ -2334,12 +2356,7 @@ impl Scope {
                     }
                 }
 
-                {
-                    let mut inner = self.inner.borrow_mut();
-                    inner.active_sub = prev_sub;
-                    inner.drain_phase = prev_dp;
-                    inner.batch_depth -= 1;
-                }
+                drop(guard);
                 self.notify_flush_instrumentation(total_count);
 
                 if let Some(panic_payload) = first_panic {
@@ -2347,12 +2364,6 @@ impl Scope {
                 }
             }
             _ => {
-                let guard = DropGuard::new((prev_sub, prev_dp), |(ps, pdp)| {
-                    let mut inner = self.inner.borrow_mut();
-                    inner.active_sub = ps;
-                    inner.drain_phase = pdp;
-                    inner.batch_depth -= 1;
-                });
                 let count = self.drain_once();
                 drop(guard);
                 self.notify_flush_instrumentation(count);
