@@ -3,11 +3,12 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const PKG_PATH = path.join(ROOT_DIR, 'package.json');
+const RUNTIME_VERIFY_SCRIPT = path.join(ROOT_DIR, 'scripts', 'verify-dist-runtime.mjs');
 
 const RELATIVE_SPECIFIER_RE = /(?:\b(?:from|import)\s+|\bimport\s*\(\s*)(['"])(\.\.?\/[^'"]+)\1/g;
 const TS_SPECIFIER_RE = /(?<!\.d)\.(m|c)?tsx?$/;
@@ -166,93 +167,19 @@ function verifyDistFilesAndSourceMaps(): void {
   }
 }
 
-async function loadBuiltModule(rel: string): Promise<Record<string, unknown>> {
-  return (await import(pathToFileURL(path.join(DIST_DIR, rel)).href)) as Record<string, unknown>;
-}
-
-async function verifyRuntimeExports(): Promise<void> {
-  const core = await loadBuiltModule('index.js');
-  const ssr = await loadBuiltModule('ssr/index.js');
-  const tx = await loadBuiltModule('transactions/index.js');
-  const optics = await loadBuiltModule('optics/index.js');
-  const obj = await loadBuiltModule('object/index.js');
-  const compat = await loadBuiltModule('compat/index.js');
-  const protocol = await loadBuiltModule('protocol/index.js');
-  const collections = await loadBuiltModule('collections/index.js');
-  const react = await loadBuiltModule('react/index.js');
-
-  const expectedExports: [string, Record<string, unknown>, string[]][] = [
-    [
-      '@xwire/core',
-      core,
-      [
-        'atom',
-        'batch',
-        'computed',
-        'createScope',
-        'defaultScope',
-        'onUnwatched',
-        'onWatched',
-        'subscribe',
-        'untracked',
-      ],
-    ],
-    ['@xwire/core/ssr', ssr, ['dehydrate', 'hydratable', 'hydrate']],
-    [
-      '@xwire/core/transactions',
-      tx,
-      ['StmConflictError', 'createDraft', 'createOptimisticLayer', 'runOptimistic'],
-    ],
-    ['@xwire/core/optics', optics, ['createAtomMap', 'focus']],
-    ['@xwire/core/object', obj, ['createObjectStore']],
-    ['@xwire/core/compat', compat, ['createDeepStore']],
-    [
-      '@xwire/core/protocol',
-      protocol,
-      ['attachInspector', 'createSyncBridge', 'fromExternalSource'],
-    ],
-    ['@xwire/core/collections', collections, ['createCollection']],
-    [
-      '@xwire/core/react',
-      react,
-      [
-        'ScopeProvider',
-        'SelectorStabilizer',
-        'useAtomValue',
-        'useDeferredAtomValue',
-        'useDeferredSignal',
-        'useSelector',
-        'useSignal',
-        'useStoreScope',
-      ],
-    ],
-  ];
-
-  for (const [pkgName, mod, names] of expectedExports) {
-    for (const exportName of names) {
-      assert.ok(
-        exportName in mod && mod[exportName] !== undefined,
-        `Built module ${pkgName} is missing export "${exportName}"`,
-      );
-    }
-  }
-
-  // Quick end-to-end runtime smoke test using built ESM modules
-  const createScope = core.createScope as () => {
-    atom<T>(v: T): { get(): T; set(v: T): void };
-    computed<T>(fn: () => T): { get(): T };
-  };
-  const scope = createScope();
-  const count = scope.atom(2);
-  const doubled = scope.computed(() => count.get() * 2);
-  assert.strictEqual(doubled.get(), 4);
-  count.set(5);
-  assert.strictEqual(doubled.get(), 10);
+function verifyRuntimeExports(): void {
+  execFileSync(process.execPath, [RUNTIME_VERIFY_SCRIPT], {
+    cwd: ROOT_DIR,
+    stdio: 'pipe',
+    encoding: 'utf8',
+  });
 }
 
 function verifyConsumerTypecheck(): void {
   const tsrsBin = path.join(ROOT_DIR, 'node_modules', '.bin', 'tsrs');
   assert.ok(fs.existsSync(tsrsBin), `tsrs binary not found at ${tsrsBin}`);
+  const tscBin = path.join(ROOT_DIR, 'node_modules', '.bin', 'tsc');
+  assert.ok(fs.existsSync(tscBin), `tsc binary not found at ${tscBin}`);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-dist-verify-'));
   try {
@@ -398,33 +325,48 @@ export {
       ],
     ];
 
+    const compilers: [string, string][] = [
+      ['tsrs', tsrsBin],
+      ['tsc', tscBin],
+    ];
+
     for (const [cfgName, cfg] of configs) {
       const cfgPath = path.join(tmpDir, cfgName);
       fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-      execFileSync(tsrsBin, ['-p', cfgPath, '--noEmit'], {
-        cwd: tmpDir,
-        stdio: 'pipe',
-        encoding: 'utf8',
-      });
+      for (const [compilerName, bin] of compilers) {
+        try {
+          execFileSync(bin, ['-p', cfgPath, '--noEmit'], {
+            cwd: tmpDir,
+            stdio: 'pipe',
+            encoding: 'utf8',
+          });
+        } catch (err) {
+          const e = err as { stdout?: string; stderr?: string; message?: string };
+          throw new Error(
+            `Consumer typecheck failed with ${compilerName} (${cfgName}):\n${e.stdout ?? ''}${e.stderr ?? ''}${e.message ?? ''}`,
+            { cause: err },
+          );
+        }
+      }
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-async function main(): Promise<void> {
+function main(): void {
   const pkg = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8')) as PackageManifest;
   verifyManifestAndExportPaths(pkg);
   verifyDistFilesAndSourceMaps();
-  await verifyRuntimeExports();
+  verifyRuntimeExports();
   verifyConsumerTypecheck();
   const runtime =
     typeof (globalThis as { Bun?: { version: string } }).Bun !== 'undefined'
       ? `Bun ${(globalThis as unknown as { Bun: { version: string } }).Bun.version}`
       : `Node ${process.version}`;
   console.log(
-    `dist/ package verification passed on ${runtime} (exports, .d.ts, sourcemaps, consumer NodeNext + Bundler typecheck).`,
+    `dist/ package verification passed on ${runtime} (exports, .d.ts, sourcemaps, 9-subpath runtime smoke, consumer NodeNext + Bundler typecheck via tsrs + tsc).`,
   );
 }
 
-await main();
+main();
