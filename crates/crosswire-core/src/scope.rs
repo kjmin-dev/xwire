@@ -57,6 +57,7 @@ struct ComputedData {
     cycle: u64,
     root_dep: Option<NodeId>,
     root_ver: u64,
+    root_epoch: u64,
 }
 
 struct EffectData {
@@ -97,6 +98,7 @@ pub(crate) struct ScopeInner {
     cycle: u64,
     next_token: u64,
     active_sub: Option<NodeId>,
+    computed_disposals: u64,
     drain_phase: u8, // 0 = pull, 1 = flush_hook, 2 = effect
     nodes: Vec<NodeSlot>,
     free_nodes: Vec<u32>,
@@ -128,6 +130,7 @@ impl ScopeInner {
             cycle: 0,
             next_token: 0,
             active_sub: None,
+            computed_disposals: 0,
             drain_phase: 2,
             nodes: Vec::new(),
             free_nodes: Vec::new(),
@@ -378,9 +381,11 @@ impl ScopeInner {
             (sub, 0)
         };
 
+        let epoch = self.computed_disposals;
         if let Some(sub_node) = self.node_mut(sub) {
             sub_node.flags |= df & F_EXTERNAL;
             if let NodeKind::Computed(sc) = &mut sub_node.kind {
+                sc.root_epoch = epoch;
                 if sc.root_dep == Some(sub) {
                     return;
                 }
@@ -953,6 +958,7 @@ impl Scope {
                 cycle: 0,
                 root_dep: None,
                 root_ver: 0,
+                root_epoch: 0,
             }),
         });
 
@@ -1061,7 +1067,10 @@ impl Scope {
                 match inner.node(id) {
                     Some(n) => match &n.kind {
                         NodeKind::Computed(c) => match c.root_dep {
-                            Some(rd) => inner.node(rd).is_none_or(|rn| rn.version != c.root_ver),
+                            Some(rd) => {
+                                c.root_epoch != inner.computed_disposals
+                                    || inner.node(rd).is_none_or(|rn| rn.version != c.root_ver)
+                            }
                             None => true,
                         },
                         _ => return Err(CoreError::Disposed),
@@ -1384,9 +1393,11 @@ impl Scope {
                         .is_some_and(|n| (n.flags & F_QUEUED) != 0);
                     if !is_queued {
                         let slot = &mut inner.nodes[eff_id.index as usize];
-                        slot.node = None;
+                        let retired = slot.node.take();
                         slot.generation = slot.generation.wrapping_add(1).max(1);
                         inner.free_nodes.push(eff_id.index);
+                        drop(inner);
+                        drop(retired);
                     }
                 }
             }
@@ -1503,6 +1514,8 @@ impl Scope {
                 None => return false,
             };
             if (flags & F_IS_COMPUTED) != 0 {
+                // An unwatched descendant may cache a transitive root beyond this node.
+                inner.computed_disposals += 1;
                 let watched = (flags & F_UNWATCHED) == 0;
                 let mut cur = match &mut inner.node_mut(id).expect("alive").kind {
                     NodeKind::Computed(c) => c.deps.take(),
@@ -1519,6 +1532,9 @@ impl Scope {
             }
             // Detach any remaining subscriber links pointing to this node
             let mut sub_cur = inner.node(id).and_then(|n| n.subs_head);
+            if let Some(head) = sub_cur {
+                inner.propagate(id, head);
+            }
             while let Some(l_idx) = sub_cur {
                 let nx = inner.link(l_idx).next_sub;
                 inner.unlink_sub_collect(l_idx, &mut pending_hooks);
@@ -1541,6 +1557,13 @@ impl Scope {
             self.fire_pending_hooks(pending_hooks);
         }
         drop(disposed);
+        let should_flush = {
+            let inner = self.inner.borrow();
+            inner.batch_depth == 0 && inner.qh.is_some()
+        };
+        if should_flush {
+            self.flush_scope();
+        }
         true
     }
 
@@ -1960,9 +1983,12 @@ impl Scope {
                                 } else {
                                     let root_match = match &dn.kind {
                                         NodeKind::Computed(cd) => match cd.root_dep {
-                                            Some(rd) => inner
-                                                .node(rd)
-                                                .is_some_and(|rn| rn.version == cd.root_ver),
+                                            Some(rd) => {
+                                                cd.root_epoch == inner.computed_disposals
+                                                    && inner
+                                                        .node(rd)
+                                                        .is_some_and(|rn| rn.version == cd.root_ver)
+                                            }
                                             None => false,
                                         },
                                         _ => false,
@@ -2037,6 +2063,7 @@ impl Scope {
                         }),
                         _ => None,
                     });
+                    let epoch = inner.computed_disposals;
                     if let Some(cn) = inner.node_mut(cur) {
                         cn.flags &= !F_PENDING;
                         cn.mark = stamp;
@@ -2045,6 +2072,7 @@ impl Scope {
                         {
                             if let Some(rv) = root_ver_opt {
                                 c.root_ver = rv;
+                                c.root_epoch = epoch;
                             } else {
                                 c.root_dep = None;
                             }
@@ -2158,9 +2186,11 @@ impl Scope {
                         && slot.generation == eff_id.generation
                         && slot.node.is_some()
                     {
-                        slot.node = None;
+                        let retired = slot.node.take();
                         slot.generation = slot.generation.wrapping_add(1).max(1);
                         inner.free_nodes.push(eff_id.index);
+                        drop(inner);
+                        drop(retired);
                     }
                     EffectWork::Skip
                 } else if let Some(li) = link_idx {

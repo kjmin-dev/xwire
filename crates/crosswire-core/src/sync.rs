@@ -1080,9 +1080,11 @@ impl SyncScope {
                     .is_some_and(|n| (n.flags & F_QUEUED) != 0);
                 if !is_queued {
                     let slot = &mut inner.nodes[eff_id.index as usize];
-                    slot.node = None;
+                    let retired = slot.node.take();
                     slot.generation = slot.generation.wrapping_add(1).max(1);
                     inner.free_nodes.push(eff_id.index);
+                    drop(inner);
+                    drop(retired);
                 }
             }
         }))
@@ -1374,9 +1376,11 @@ impl SyncScope {
                         && slot.generation == eff_id.generation
                         && slot.node.is_some()
                     {
-                        slot.node = None;
+                        let retired = slot.node.take();
                         slot.generation = slot.generation.wrapping_add(1).max(1);
                         inner.free_nodes.push(eff_id.index);
+                        drop(inner);
+                        drop(retired);
                     }
                     Work::Skip
                 } else if let Some(li) = link_idx {
