@@ -135,19 +135,39 @@ impl WireCodec for i64 {
     }
 }
 
-impl WireCodec for i32 {
-    #[inline]
-    fn to_wire(&self) -> WireValue {
-        WireValue::Int(i64::from(*self))
-    }
-    #[inline]
-    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
-        match value {
-            WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
-            _ => Err(WireError::TypeMismatch { expected: "i32" }),
+macro_rules! small_integer_codecs {
+    ($($ty:ty),+ $(,)?) => { $(
+        impl WireCodec for $ty {
+            fn to_wire(&self) -> WireValue {
+                WireValue::Int(i64::from(*self))
+            }
+            fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+                match value {
+                    WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
+                    _ => Err(WireError::TypeMismatch { expected: stringify!($ty) }),
+                }
+            }
         }
-    }
+    )+ };
 }
+
+small_integer_codecs!(i8, i16, i32, u8, u16, u32);
+
+macro_rules! platform_integer_codec {
+    ($ty:ty, $wide:ty) => {
+        impl WireCodec for $ty {
+            fn to_wire(&self) -> WireValue {
+                (*self as $wide).to_wire()
+            }
+            fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+                Self::try_from(<$wide>::from_wire(value)?).map_err(|_| WireError::OutOfRange)
+            }
+        }
+    };
+}
+
+platform_integer_codec!(isize, i64);
+platform_integer_codec!(usize, u64);
 
 impl WireCodec for u64 {
     fn to_wire(&self) -> WireValue {
@@ -183,20 +203,6 @@ impl WireCodec for u64 {
     }
 }
 
-impl WireCodec for u32 {
-    #[inline]
-    fn to_wire(&self) -> WireValue {
-        WireValue::Int(i64::from(*self))
-    }
-    #[inline]
-    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
-        match value {
-            WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
-            _ => Err(WireError::TypeMismatch { expected: "u32" }),
-        }
-    }
-}
-
 impl WireCodec for f64 {
     #[inline]
     fn to_wire(&self) -> WireValue {
@@ -215,6 +221,56 @@ impl WireCodec for f64 {
         }
     }
 }
+
+impl WireCodec for f32 {
+    fn to_wire(&self) -> WireValue {
+        WireValue::Float(f64::from(*self))
+    }
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        let wide = f64::from_wire(value)?;
+        let narrow = wide as Self;
+        if wide.is_finite() && !narrow.is_finite() {
+            return Err(WireError::OutOfRange);
+        }
+        Ok(narrow)
+    }
+}
+
+impl<T: WireCodec> WireCodec for BTreeMap<String, T> {
+    fn to_wire(&self) -> WireValue {
+        WireValue::Object(self.iter().map(|(k, v)| (k.clone(), v.to_wire())).collect())
+    }
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        let fields = value
+            .as_object()
+            .ok_or(WireError::TypeMismatch { expected: "Object" })?;
+        fields
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), T::from_wire(v)?)))
+            .collect()
+    }
+}
+
+macro_rules! tuple_codec {
+    ($($ty:ident $item:ident $index:tt),+) => {
+        impl<$($ty: WireCodec),+> WireCodec for ($($ty,)+) {
+            fn to_wire(&self) -> WireValue {
+                WireValue::Array(Vec::from([$(self.$index.to_wire()),+]))
+            }
+            fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+                match value.as_array() {
+                    Some([$($item),+]) => Ok(($($ty::from_wire($item)?,)+)),
+                    _ => Err(WireError::TypeMismatch { expected: "fixed-length tuple" }),
+                }
+            }
+        }
+    };
+}
+
+tuple_codec!(A a 0);
+tuple_codec!(A a 0, B b 1);
+tuple_codec!(A a 0, B b 1, C c 2);
+tuple_codec!(A a 0, B b 1, C c 2, D d 3);
 
 impl WireCodec for String {
     #[inline]
@@ -289,6 +345,21 @@ impl From<String> for WireValue {
 }
 
 impl WireValue {
+    /// Builds a sorted wire object from named fields.
+    pub fn object<const N: usize>(fields: [(&str, Self); N]) -> Self {
+        Self::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    }
+
+    /// Returns true for a JSON null.
+    pub const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Reads an integer or floating-point JSON number as binary64.
+    pub fn as_f64(&self) -> Option<f64> {
+        f64::from_wire(self).ok()
+    }
+
     /// Returns `&str` if this value is [`WireValue::String`].
     #[inline]
     pub const fn as_str(&self) -> Option<&str> {

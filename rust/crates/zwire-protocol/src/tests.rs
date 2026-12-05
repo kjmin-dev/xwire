@@ -509,6 +509,31 @@ fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_de
         "peer patch with unseen tx_id must still be applied"
     );
 
+    // A repeated peer transaction cannot restore an obsolete committed value.
+    scope.set(b, 45);
+    adapter.emit_remote(&[
+        StatePatch {
+            key: "b".into(),
+            value: WireValue::Int(30),
+            origin: PatchOrigin::Local,
+            tx_id: "peer_tx_99".into(),
+        },
+        StatePatch {
+            key: "a".into(),
+            value: WireValue::Int(10),
+            origin: PatchOrigin::Remote,
+            tx_id: "fresh".into(),
+        },
+        StatePatch {
+            key: "other".into(),
+            value: WireValue::Int(7),
+            origin: PatchOrigin::Remote,
+            tx_id: "fresh".into(),
+        },
+    ]);
+    assert_eq!(scope.get(b), 45);
+    assert_eq!(scope.get(hydratable(&scope, "other", 0_i64)), 7);
+
     // 4. Decode failures in both SyncBridge remote patch and hydrate_json report via on_error.
     adapter.emit_remote(&[StatePatch {
         key: "a".into(),
@@ -553,4 +578,45 @@ fn inspector_on_flush_preserves_effect_count_across_panicking_subscriber() {
     assert!(err.is_err());
     assert_eq!(*seen.borrow(), vec![2]);
     assert_eq!(*counts.borrow(), vec![2]);
+}
+
+#[test]
+fn reentrant_remote_filters_preserve_arrival_order() {
+    let scope = Scope::new();
+    let atom = hydratable(&scope, "n", 0_i64);
+    let adapter = MockSyncAdapter::new();
+    let nested = adapter.clone();
+    let delivered = Cell::new(false);
+    let patch = |n| StatePatch {
+        key: String::from("n"),
+        origin: PatchOrigin::Remote,
+        value: WireValue::Int(n),
+        tx_id: alloc::format!("r{n}"),
+    };
+    let _bridge = create_sync_bridge(
+        &scope,
+        adapter.clone(),
+        SyncBridgeOptions::new().filter(move |_| {
+            if !delivered.replace(true) {
+                nested.emit_remote(&[patch(2)]);
+            }
+            true
+        }),
+    );
+    adapter.emit_remote(&[patch(1)]);
+    assert_eq!(scope.get(atom), 2);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn independently_created_bridges_have_distinct_transaction_ids() {
+    let first_id = || {
+        let scope = Scope::new();
+        let atom = hydratable(&scope, "n", 0_i64);
+        let adapter = MockSyncAdapter::new();
+        let _bridge = create_sync_bridge(&scope, adapter.clone(), SyncBridgeOptions::new());
+        scope.set(atom, 1);
+        adapter.pushed.borrow()[0][0].tx_id.clone()
+    };
+    assert_ne!(first_id(), first_id());
 }

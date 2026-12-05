@@ -1334,61 +1334,70 @@ impl Scope {
 
     fn write_atom_ext(&self, id: NodeId, next_base: AnyVal) {
         loop {
-            let (prev_base, start_base_ver, eq) = {
+            let (prev_base, start_base_ver, prev_eff, start_ver, eq, intents) = {
                 let inner = self.inner.borrow();
-                let Some(node) = inner.node(id) else {
+                let Some(node) = inner.node(id) else { return };
+                let NodeKind::Atom(a) = &node.kind else {
                     return;
                 };
-                match &node.kind {
-                    NodeKind::Atom(a) => {
-                        if let Some(ext) = &a.ext {
-                            (Rc::clone(&ext.base_val), ext.base_ver, Rc::clone(&a.eq))
-                        } else {
-                            drop(inner);
-                            self.set_raw(id, next_base);
-                            return;
-                        }
-                    }
-                    _ => return,
-                }
+                let Some(ext) = &a.ext else {
+                    drop(inner);
+                    self.set_raw(id, next_base);
+                    return;
+                };
+                (
+                    Rc::clone(&ext.base_val),
+                    ext.base_ver,
+                    Rc::clone(&a.val),
+                    node.version,
+                    Rc::clone(&a.eq),
+                    ext.intents.clone(),
+                )
             };
 
             if values_equal(&eq, &prev_base, &next_base) {
                 return;
             }
-
-            let commit = {
-                let mut inner = self.inner.borrow_mut();
-                let Some(n) = inner.node_mut(id) else {
-                    return;
-                };
-                match &mut n.kind {
-                    NodeKind::Atom(a) => match &mut a.ext {
-                        Some(ext) => {
-                            if ext.base_ver == start_base_ver {
-                                let pv = ext.base_ver;
-                                ext.base_val = Rc::clone(&next_base);
-                                ext.base_ver = pv + 1;
-                                Some((pv, !ext.intents.is_empty()))
-                            } else {
-                                None
-                            }
-                        }
-                        None => return,
-                    },
-                    _ => return,
-                }
+            let next_eff = intents
+                .iter()
+                .fold(Rc::clone(&next_base), |prev, rec| (rec.updater)(&*prev));
+            let changed = !values_equal(&eq, &prev_eff, &next_eff);
+            // Settlement captures the old effective snapshot before either value changes.
+            let capture = self
+                .inner
+                .borrow()
+                .write_captures
+                .last()
+                .map(|(_, f)| Rc::clone(f));
+            if let Some(record) = &capture {
+                record(id, &prev_base, &next_base, start_base_ver);
+            }
+            let mut inner = self.inner.borrow_mut();
+            let Some(n) = inner.node_mut(id) else { return };
+            let NodeKind::Atom(a) = &mut n.kind else {
+                return;
             };
-
-            let Some((prev_base_ver, has_intents)) = commit else {
+            let Some(ext) = &mut a.ext else { return };
+            if n.version != start_ver
+                || ext.base_ver != start_base_ver
+                || ext.intents.len() != intents.len()
+                || !ext
+                    .intents
+                    .iter()
+                    .zip(&intents)
+                    .all(|(a, b)| Rc::ptr_eq(&a.updater, &b.updater))
+            {
                 continue;
-            };
-
-            self.notify_write_instrumentation(id, &prev_base, &next_base, prev_base_ver);
-            if has_intents {
-                let _ = self.recompute_atom_effective_value_impl(id);
-            } else {
-                self.apply_atom_effective_value(id, next_base);
+            }
+            ext.base_val = Rc::clone(&next_base);
+            ext.base_ver += 1;
+            let flush = changed && inner.emit_atom_inner(id, next_eff);
+            drop(inner);
+            if capture.is_none() {
+                self.notify_write_instrumentation(id, &prev_base, &next_base, start_base_ver);
+            }
+            if flush {
+                self.flush_scope();
             }
             return;
         }

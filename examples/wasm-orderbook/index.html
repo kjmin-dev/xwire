@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zwire · Live order book</title>
+<style>
+  :root { color-scheme: light dark; font: 1.1rem/1.5 system-ui, sans-serif }
+  body { margin: 3rem auto; max-width: 36rem; padding: 1rem }
+  dl { display: grid; grid-template-columns: 1fr 1fr; font-variant-numeric: tabular-nums }
+  dd { font-weight: 650; text-align: right }
+  form { margin-block: 1.5rem } button, input { font: inherit; margin: .25rem; padding: .35rem }
+</style>
+<div id="book"></div>
+<script type="module">
+  import init, { OrderBook } from './engine.js';
+  import { mountBook } from './view.js';
+  await init();
+  const engine = new OrderBook();
+  const close = mountBook(document.querySelector('#book'), engine);
+  addEventListener('pagehide', event => { if (!event.persisted) { close(); engine.free(); } });
+</script>
+</html>

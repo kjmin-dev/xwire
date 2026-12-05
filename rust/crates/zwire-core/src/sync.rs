@@ -6,7 +6,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::any::Any;
+use core::any::{Any, TypeId};
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::marker::PhantomData;
@@ -17,12 +17,19 @@ use std::sync::Mutex;
 use std::thread::{self, ThreadId};
 
 use crate::flags::{
-    F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_HAS_HOOKS, F_HAS_VALUE,
-    F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT, F_WATCHING,
+    F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_EXTERNAL, F_HAS_HOOKS,
+    F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
+    F_WATCHING,
 };
 use crate::types::{CoreError, ErrorSource, NodeId, ScopeMode};
 
-type SyncVal = Arc<dyn Any + Send + Sync>;
+/// Thread-safe type-erased value held by a sync atom.
+pub type SyncVal = Arc<dyn Any + Send + Sync>;
+#[path = "sync_extensions.rs"]
+mod extensions;
+use extensions::{BaseObserver, SyncOverlay};
+pub use extensions::{SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncReadVersion};
+
 type SyncEqFn = Arc<dyn Fn(&dyn Any, &dyn Any) -> bool + Send + Sync>;
 type SyncComputeFn = Arc<dyn Fn(&SyncEvalContext<'_>, Option<&dyn Any>) -> SyncVal + Send + Sync>;
 type SyncEffectFn = Arc<dyn Fn(&dyn Any) + Send + Sync>;
@@ -42,6 +49,7 @@ fn run_sync_unwatch_callback(cb: impl FnOnce()) {
 /// [`SyncScope::atom_with_eq`].
 pub struct SyncAtomOptions<T: Send + Sync + 'static> {
     equals: Option<SyncTypedEqFn<T>>,
+    key: Option<String>,
     on_watched: Option<SyncWatchedCallback>,
     on_unwatched: Option<SyncUnwatchedCallback>,
 }
@@ -49,6 +57,7 @@ pub struct SyncAtomOptions<T: Send + Sync + 'static> {
 impl<T: Send + Sync + 'static> fmt::Debug for SyncAtomOptions<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SyncAtomOptions")
+            .field("key", &self.key)
             .field("has_equals", &self.equals.is_some())
             .field("has_on_watched", &self.on_watched.is_some())
             .field("has_on_unwatched", &self.on_unwatched.is_some())
@@ -67,9 +76,16 @@ impl<T: Send + Sync + 'static> SyncAtomOptions<T> {
     pub fn new() -> Self {
         Self {
             equals: None,
+            key: None,
             on_watched: None,
             on_unwatched: None,
         }
+    }
+
+    /// Registers this atom under a hydration or synchronization key.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
     }
 
     /// Sets a custom equality comparator used to suppress redundant notifications.
@@ -323,7 +339,7 @@ pub struct SyncSignal<T: Send + Sync + 'static> {
 
 impl<T: Send + Sync + 'static> SyncSignal<T> {
     #[inline]
-    const fn from_id(id: NodeId) -> Self {
+    pub(crate) const fn from_id(id: NodeId) -> Self {
         Self {
             id,
             _marker: PhantomData,
@@ -392,6 +408,10 @@ impl fmt::Debug for SyncSubscription {
 }
 
 impl SyncSubscription {
+    pub(crate) const fn is_active(&self) -> bool {
+        self.cancel.is_some()
+    }
+
     fn new(cancel: Box<dyn FnOnce() + Send + Sync>) -> Self {
         Self {
             cancel: Some(cancel),
@@ -431,6 +451,7 @@ struct SyncLink {
 }
 
 struct SyncAtomData {
+    overlay: Option<Arc<SyncOverlay>>,
     val: SyncVal,
     eq: SyncEqFn,
 }
@@ -474,10 +495,31 @@ struct SyncHookEntry {
     cleanups: Vec<SyncCleanupFn>,
 }
 
+#[derive(Default)]
+struct CallbackPanics(Option<Box<dyn Any + Send>>);
+
+impl CallbackPanics {
+    fn run(&mut self, f: impl FnOnce()) {
+        if let Err(payload) = std::panic::catch_unwind(core::panic::AssertUnwindSafe(f))
+            && self.0.is_none()
+        {
+            self.0 = Some(payload);
+        }
+    }
+    fn finish(self) {
+        if !thread::panicking()
+            && let Some(payload) = self.0
+        {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 struct ThreadBatch {
     depth: u32,
     effects: Vec<NodeId>,
     seen: BTreeSet<NodeId>,
+    after_batch: BTreeMap<u64, Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct SyncScopeInner {
@@ -497,6 +539,12 @@ struct SyncScopeInner {
     thread_batches: HashMap<ThreadId, ThreadBatch>,
     hooks: BTreeMap<NodeId, SyncHookEntry>,
     error_hooks: Vec<(u64, SyncErrorCallback)>,
+    extensions: BTreeMap<TypeId, SyncVal>,
+    observers: BTreeMap<u64, BaseObserver>,
+    compute_observers: BTreeMap<u64, extensions::ComputeObserver>,
+    flush_observers: BTreeMap<u64, extensions::FlushObserver>,
+    keys: BTreeMap<String, NodeId>,
+    pollers: BTreeMap<NodeId, Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SyncScopeInner {
@@ -518,6 +566,21 @@ impl SyncScopeInner {
             thread_batches: HashMap::new(),
             hooks: BTreeMap::new(),
             error_hooks: Vec::new(),
+            extensions: BTreeMap::new(),
+            observers: BTreeMap::new(),
+            compute_observers: BTreeMap::new(),
+            flush_observers: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            pollers: BTreeMap::new(),
+        }
+    }
+
+    fn unwatched_poller(&self, id: NodeId) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let node = self.node(id)?;
+        if node.flags & F_EXTERNAL != 0 && node.subs_head.is_none() {
+            self.pollers.get(&id).cloned()
+        } else {
+            None
         }
     }
 
@@ -1027,6 +1090,7 @@ impl EvalFrame<'_> {
 pub struct SyncEvalContext<'a> {
     scope: &'a SyncScope,
     frame: Option<&'a EvalFrame<'a>>,
+    overlay: Option<&'a dyn Fn(NodeId) -> Result<SyncVal, CoreError>>,
     recorded: Option<&'a RefCell<Vec<(NodeId, u64)>>>,
 }
 
@@ -1069,6 +1133,11 @@ impl SyncEvalContext<'_> {
         sig: impl Into<SyncSignal<T>>,
     ) -> Result<Arc<T>, CoreError> {
         let id = sig.into().id;
+        if let Some(overlay) = self.overlay {
+            return overlay(id)?
+                .downcast::<T>()
+                .map_err(|_| CoreError::TypeMismatch);
+        }
         let (val, ver) = self.scope.read_raw_with_frame(id, self.frame)?;
         if let Some(rec) = self.recorded {
             let mut deps = rec.borrow_mut();
@@ -1107,6 +1176,7 @@ impl SyncEvalContext<'_> {
         let ucx = SyncEvalContext {
             scope: self.scope,
             frame: self.frame,
+            overlay: self.overlay,
             recorded: None,
         };
         f(&ucx)
@@ -1245,7 +1315,7 @@ impl SyncScope {
 
     /// Creates a thread-safe [`SyncAtom<T>`] using `T::eq` for change suppression.
     pub fn atom<T: PartialEq + Send + Sync + 'static>(&self, initial: T) -> SyncAtom<T> {
-        self.create_atom_inner(initial, default_sync_eq::<T>(), None, None)
+        self.create_atom_inner(initial, default_sync_eq::<T>(), None, None, None)
     }
 
     /// Creates a thread-safe [`SyncAtom<T>`] with custom [`SyncAtomOptions<T>`].
@@ -1261,7 +1331,13 @@ impl SyncScope {
             Some(f) => wrap_sync_typed_eq(f),
             None => ptr_only_sync_eq(),
         };
-        self.create_atom_inner(initial, eq, options.on_watched, options.on_unwatched)
+        self.create_atom_inner(
+            initial,
+            eq,
+            options.on_watched,
+            options.on_unwatched,
+            options.key,
+        )
     }
 
     /// Creates a thread-safe [`SyncAtom<T>`] with `T: PartialEq` and custom [`SyncAtomOptions<T>`].
@@ -1274,7 +1350,13 @@ impl SyncScope {
             Some(f) => wrap_sync_typed_eq(f),
             None => default_sync_eq::<T>(),
         };
-        self.create_atom_inner(initial, eq, options.on_watched, options.on_unwatched)
+        self.create_atom_inner(
+            initial,
+            eq,
+            options.on_watched,
+            options.on_unwatched,
+            options.key,
+        )
     }
 
     fn create_atom_inner<T: Send + Sync + 'static>(
@@ -1283,6 +1365,7 @@ impl SyncScope {
         eq: SyncEqFn,
         on_watched: Option<SyncWatchedCallback>,
         on_unwatched: Option<SyncUnwatchedCallback>,
+        key: Option<String>,
     ) -> SyncAtom<T> {
         let mut inner = self.lock();
         let id = inner.alloc_node(SyncNode {
@@ -1292,6 +1375,7 @@ impl SyncScope {
             subs_head: None,
             subs_tail: None,
             kind: SyncNodeKind::Atom(SyncAtomData {
+                overlay: None,
                 val: Arc::new(initial),
                 eq,
             }),
@@ -1299,6 +1383,9 @@ impl SyncScope {
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
             inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+        }
+        if let Some(key) = key {
+            inner.keys.insert(key, id);
         }
         SyncAtom::from_id(id)
     }
@@ -1455,7 +1542,18 @@ impl SyncScope {
             let inner = self.lock();
             let node = inner.node(id).ok_or(CoreError::Disposed)?;
             match &node.kind {
-                SyncNodeKind::Atom(a) => return Ok((Arc::clone(&a.val), node.version)),
+                SyncNodeKind::Atom(a) => {
+                    if let Some(poll) = inner.unwatched_poller(id) {
+                        drop(inner);
+                        poll();
+                        let snapshot = self.atom_snapshot(id)?;
+                        return Ok((
+                            Arc::clone(snapshot.effective()),
+                            snapshot.effective_version(),
+                        ));
+                    }
+                    return Ok((Arc::clone(&a.val), node.version));
+                }
                 SyncNodeKind::Computed(c) => {
                     if (node.flags & F_CHECK_MASK) == 0
                         && let Some(val) = &c.val
@@ -1521,42 +1619,11 @@ impl SyncScope {
         id: NodeId,
         updater: impl FnOnce(&SyncVal) -> SyncVal,
     ) -> Result<bool, CoreError> {
-        let (prev, version, eq) = {
-            let inner = self.lock();
-            let node = inner.node(id).ok_or(CoreError::Disposed)?;
-            let SyncNodeKind::Atom(a) = &node.kind else {
-                return Err(CoreError::Disposed);
-            };
-            (Arc::clone(&a.val), node.version, Arc::clone(&a.eq))
-        };
-        let next = updater(&prev);
-        let equal = sync_values_equal(&eq, &prev, &next);
-        let tid = thread::current().id();
-        let should_flush = {
-            let mut inner = self.lock();
-            let node = inner.node_mut(id).ok_or(CoreError::Disposed)?;
-            if node.version != version {
-                return Ok(false);
-            }
-            if equal {
-                return Ok(true);
-            }
-            let SyncNodeKind::Atom(a) = &mut node.kind else {
-                return Err(CoreError::Disposed);
-            };
-            a.val = next;
-            node.version += 1;
-            let subs_head = node.subs_head;
-            inner.write_epoch += 1;
-            if let Some(head) = subs_head {
-                inner.propagate(id, head, tid);
-            }
-            inner.claim_flush_for(tid)
-        };
-        if should_flush {
-            self.flush_scope_claimed();
-        }
-        Ok(true)
+        let snapshot = self.atom_snapshot(id)?;
+        let next = updater(snapshot.committed());
+        let change = snapshot.with_base(next)?;
+        self.publish_atoms(core::slice::from_ref(&change), &[], false)
+            .map(|conflict| conflict.is_none())
     }
 
     /// Coalesces writes performed on the **current thread** into a single glitch-free flush upon
@@ -1572,11 +1639,12 @@ impl SyncScope {
                     depth: 0,
                     effects: Vec::new(),
                     seen: BTreeSet::new(),
+                    after_batch: BTreeMap::new(),
                 });
             entry.depth += 1;
         }
         let _guard = DropGuard::new((self, tid), |(scope, tid)| {
-            let should_flush = {
+            let after_batch = {
                 let mut inner = scope.lock();
                 let finished = if let Some(tb) = inner.thread_batches.get_mut(&tid) {
                     tb.depth -= 1;
@@ -1589,15 +1657,23 @@ impl SyncScope {
                         for eff_id in tb.effects {
                             inner.enqueue_global_effect(eff_id);
                         }
+                        tb.after_batch
+                    } else {
+                        BTreeMap::new()
                     }
-                    inner.claim_flush_for(tid)
                 } else {
-                    false
+                    BTreeMap::new()
                 }
             };
-            if should_flush {
-                scope.flush_scope_claimed();
+            let mut panics = CallbackPanics::default();
+            for callback in after_batch.into_values() {
+                panics.run(|| callback());
             }
+            let claimed = scope.lock().claim_flush_for(tid);
+            if claimed {
+                panics.run(|| scope.flush_scope_claimed());
+            }
+            panics.finish();
         });
         f()
     }
@@ -1976,11 +2052,13 @@ impl SyncScope {
             let disposed = slot.node.take();
             slot.generation = slot.generation.wrapping_add(1).max(1);
             inner.free_nodes.push(id.index);
+            inner.keys.retain(|_, registered| *registered != id);
             disposed
         };
         let _remove = DropGuard::new(id, |id| {
             let entry = self.lock().hooks.remove(&id);
-            drop(entry);
+            let poll = self.lock().pollers.remove(&id);
+            drop((entry, poll));
         });
         if !pending_hooks.is_empty() {
             self.fire_pending_hooks(pending_hooks);
@@ -2123,6 +2201,7 @@ impl SyncScope {
             let cx = SyncEvalContext {
                 scope: self,
                 frame: Some(&this_frame),
+                overlay: None,
                 recorded: Some(&recorded),
             };
 
@@ -2149,6 +2228,7 @@ impl SyncScope {
             let tid = thread::current().id();
             let mut pending_hooks = Vec::new();
             let mut should_flush = false;
+            let mut observers = Vec::new();
             let outcome = {
                 let mut inner = self.lock();
                 // Optimistic concurrency check: retry if another thread already updated this node
@@ -2236,6 +2316,7 @@ impl SyncScope {
                             }
                             should_flush = inner.claim_flush_for(tid);
                         }
+                        observers.extend(inner.compute_observers.values().cloned());
                         Some((result_val, result_ver))
                     }
                 }
@@ -2249,6 +2330,9 @@ impl SyncScope {
             }
 
             if let Some(res) = outcome {
+                for observer in observers {
+                    observer(id, &res.0, changed, res.1);
+                }
                 return Ok(res);
             }
 
@@ -2282,6 +2366,7 @@ impl SyncScope {
             Missing,
             Atom(SyncVal, u64),
             CleanComputed(SyncVal, u64),
+            External,
             PullComputed(u64),
         }
 
@@ -2295,8 +2380,16 @@ impl SyncScope {
                 let node = inner.node(root).ok_or(CoreError::Disposed)?;
                 match &node.kind {
                     SyncNodeKind::Atom(a) => {
-                        let res = (Arc::clone(&a.val), node.version);
-                        drop(inner);
+                        let res = if let Some(poll) = inner.unwatched_poller(root) {
+                            drop(inner);
+                            poll();
+                            let sample = self.atom_snapshot(root)?;
+                            (Arc::clone(sample.effective()), sample.effective_version())
+                        } else {
+                            let value = (Arc::clone(&a.val), node.version);
+                            drop(inner);
+                            value
+                        };
                         snapshot.insert(root, Arc::clone(&res.0), res.1);
                         return Ok(res);
                     }
@@ -2349,6 +2442,9 @@ impl SyncScope {
                     match inner.node(dep) {
                         None => DepState::Missing,
                         Some(dn) => match &dn.kind {
+                            SyncNodeKind::Atom(_) if inner.unwatched_poller(dep).is_some() => {
+                                DepState::External
+                            }
                             SyncNodeKind::Atom(a) => DepState::Atom(Arc::clone(&a.val), dn.version),
                             SyncNodeKind::Computed(c) => {
                                 if (dn.flags & F_CHECK_MASK) == 0
@@ -2365,6 +2461,13 @@ impl SyncScope {
                     }
                 };
                 match state {
+                    DepState::External => {
+                        let (_, new_ver) = self.pull_with_snapshot(dep, frame, snapshot)?;
+                        if new_ver != lv {
+                            any_changed = true;
+                            break;
+                        }
+                    }
                     DepState::Missing => {
                         any_changed = true;
                         break;
@@ -2463,7 +2566,7 @@ impl SyncScope {
         }
     }
 
-    fn drain_once(&self, phase: &Cell<ErrorSource>) {
+    fn drain_once(&self, phase: &Cell<ErrorSource>, count: &Cell<usize>) {
         loop {
             enum Work {
                 Done,
@@ -2604,6 +2707,7 @@ impl SyncScope {
                     };
                     if let Some((listener, val)) = invoke {
                         phase.set(ErrorSource::Effect);
+                        count.update(|n| n + 1);
                         listener(&*val);
                     }
                 }
@@ -2616,10 +2720,11 @@ impl SyncScope {
             scope.lock().flushing = false;
         });
         let phase = Cell::new(ErrorSource::Effect);
+        let count = Cell::new(0);
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
         loop {
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                self.drain_once(&phase);
+                self.drain_once(&phase, &count);
             }));
             if let Err(payload) = res {
                 let source = phase.replace(ErrorSource::Effect);
@@ -2643,8 +2748,12 @@ impl SyncScope {
             let mut inner = self.lock();
             if inner.qh.is_none() {
                 inner.flushing = false;
+                let observers: Vec<_> = inner.flush_observers.values().cloned().collect();
                 drop(inner);
                 let _ = DropGuard::dismiss(guard);
+                for observer in observers {
+                    observer(count.get());
+                }
                 break;
             }
         }

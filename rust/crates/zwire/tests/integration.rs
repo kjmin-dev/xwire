@@ -269,3 +269,179 @@ fn reactive_collection_caches_top_k_signal_and_prunes_disposed_views() {
         vec![2, 1]
     );
 }
+
+#[test]
+fn reactive_windows_follow_reconfiguration_and_keep_top_k_handles() {
+    type Compare = fn(&Entry, &Entry) -> core::cmp::Ordering;
+    type Filter = fn(&Entry) -> bool;
+    let scope = Scope::new();
+    let ascending: Compare = |a, b| a.score.cmp(&b.score);
+    let positive: Filter = |r| r.score > 0;
+    let col = ReactiveCollection::with_filter(&scope, |e: &Entry| e.id, ascending, positive);
+    let window = col.range_signal(1, 2);
+    let item = col.get_signal(2);
+    let has = col.has_signal(5);
+    let size = col.len_signal();
+    let count = col.indexed_len_signal();
+    let top = col.top_k_signal(1);
+    let changes = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&changes);
+    let _subscription = scope.subscribe(window, move |_| seen.set(seen.get() + 1));
+    col.upsert_many((0..400).map(|id| Entry {
+        id,
+        score: i32::try_from(id).unwrap(),
+    }));
+    assert_eq!(col.get_range(126, 3)[2].id, 129);
+    assert_eq!(scope.get(count), 399);
+    assert_eq!(scope.get(size), 400);
+    assert!(scope.get(has));
+    assert_eq!(scope.get(item).unwrap().id, 2);
+    assert_eq!(scope.get(top)[0].id, 1);
+    assert_eq!(col.get_range(usize::MAX, usize::MAX), []);
+    assert_eq!(col.get_range(0, 0), []);
+    assert!(col.set_ordering(|a, b| b.score.cmp(&a.score), |_| true));
+    assert_eq!(scope.get(window)[0].id, 398);
+    assert_eq!(scope.get(top)[0].id, 399);
+    assert_eq!(col.iter_sorted().next().unwrap().id, 399);
+    assert_eq!(changes.get(), 2);
+    col.clear();
+    assert_eq!(scope.get(top), []);
+    assert_eq!(scope.get(item), None);
+    assert!(!scope.get(has));
+    assert_eq!(scope.get(count), 0);
+}
+
+#[test]
+fn transactional_rows_rebase_restore_and_verify_draft_reads() {
+    let scope = Scope::new();
+    let col = TransactionalCollection::new(&scope, |e: &Entry| e.id, |a, b| a.score.cmp(&b.score));
+    col.edit(|rows| rows.upsert(Entry { id: 1, score: 4 }));
+    let window = col.range_signal(0, 4);
+    let mut layer = OptimisticLayer::new(&scope);
+    col.optimistic(&mut layer, |rows| {
+        rows.update(&1, |r| Entry {
+            id: 1,
+            score: r.score + 5,
+        });
+        rows.upsert(Entry { id: 2, score: 8 });
+    });
+    assert_eq!(scope.get(window)[0].id, 2);
+    col.edit(|rows| rows.upsert(Entry { id: 1, score: 20 }));
+    assert_eq!(col.get(&1).unwrap().score, 25);
+    let mut draft = Draft::new(&scope);
+    draft
+        .run(|| {
+            col.edit(|rows| {
+                rows.delete(&1);
+                rows.upsert(Entry { id: 3, score: 3 });
+            });
+            assert_eq!(col.get_range(0, 10), [Entry { id: 3, score: 3 }]);
+        })
+        .unwrap();
+    assert!(col.get(&3).is_none());
+    col.edit(|rows| rows.upsert(Entry { id: 4, score: 99 }));
+    assert!(matches!(
+        draft.commit_verified(),
+        Err(DraftError::StmConflict { .. })
+    ));
+    layer.revert();
+    assert!(col.get(&2).is_none());
+    assert_eq!(col.get(&1).unwrap().score, 20);
+    let mut committed = Draft::new(&scope);
+    committed
+        .run(|| {
+            col.edit(|rows| {
+                rows.update(&1, |r| Entry {
+                    id: 7,
+                    score: r.score,
+                });
+            });
+        })
+        .unwrap();
+    committed.commit().unwrap();
+    assert_eq!(col.get_range(0, 1)[0].id, 7);
+}
+
+#[test]
+fn policy_callbacks_can_reenter_and_throw_without_partially_publishing_rows() {
+    use core::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+
+    type Hook = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+    fn run(hook: &Hook) {
+        let callback = hook.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+    let scope = Scope::new();
+    let id_hook = Hook::default();
+    let cmp_hook = Hook::default();
+    let filter_hook = Hook::default();
+    let (id, cmp, filter) = (
+        Rc::clone(&id_hook),
+        Rc::clone(&cmp_hook),
+        Rc::clone(&filter_hook),
+    );
+    let col = Rc::new(ReactiveCollection::with_filter(
+        &scope,
+        move |r: &i32| {
+            run(&id);
+            *r
+        },
+        move |a, b| {
+            run(&cmp);
+            a.cmp(b)
+        },
+        move |_| {
+            run(&filter);
+            true
+        },
+    ));
+    col.upsert_many([1, 3, 5]);
+    let window = col.range_signal(0, 3);
+    for hook in [&id_hook, &filter_hook, &cmp_hook] {
+        let inner = Rc::clone(&col);
+        hook.replace(Some(Box::new(move || {
+            assert_eq!(inner.get(&3), Some(3));
+            inner.upsert(4);
+        })));
+        assert!(!col.try_upsert(2));
+        assert_eq!(scope.get(window), [1, 3, 4]);
+        col.delete(&4);
+    }
+    cmp_hook.replace(Some(Box::new(|| panic!("invalid order"))));
+    assert!(catch_unwind(AssertUnwindSafe(|| col.upsert_many([7, 9]))).is_err());
+    assert_eq!(scope.get(window), [1, 3, 5]);
+    assert_eq!(col.len(), 3);
+    let only = 2;
+    assert!(col.set_ordering(|a, b| b.cmp(a), move |v| *v > only));
+    let inner = Rc::downgrade(&col);
+    let filtered = col.top_k_filtered_signal(1, move |r| inner.upgrade().unwrap().contains_key(r));
+    assert_eq!(scope.get(filtered), [5]);
+}
+
+#[test]
+fn detached_rank_search_preserves_order_across_splits_and_dense_gaps() {
+    // Inserting at an interior boundary repeatedly exhausts its fractional rank space.
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| a.1.cmp(&b.1));
+    let mut expected = std::collections::BTreeMap::new();
+    for id in [0, 1, 2].into_iter().chain((3..800).rev()) {
+        let score = if id == 1 { 801 } else { id };
+        col.upsert((id, score));
+        expected.insert(id, score);
+    }
+    for id in (2..800).step_by(3) {
+        let score = (id * 7) % 31;
+        col.upsert((id, score));
+        expected.insert(id, score);
+    }
+    for id in (1..800).step_by(7) {
+        col.delete(&id);
+        expected.remove(&id);
+    }
+    let mut expected: Vec<_> = expected.into_iter().collect();
+    expected.sort_by_key(|&(id, score)| (score, id));
+    assert_eq!(col.get_range(0, usize::MAX), expected);
+}

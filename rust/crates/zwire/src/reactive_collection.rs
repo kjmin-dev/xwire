@@ -4,13 +4,17 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
+use core::marker::PhantomData;
+#[path = "reactive_index.rs"]
+mod reactive_index;
+use reactive_index::Index;
 
-use zwire_collections::{AcceptAll, Collection, ItemFilter, TopKViewId};
+use zwire_collections::{AcceptAll, ItemFilter, TopKViewId};
 use zwire_core::internal::{
     alloc_token, batch_depth, create_external_signal, emit_external, is_node_alive,
     propagate_external, remove_flush_hook, schedule_flush_hook, update_external_silent,
 };
-use zwire_core::{CleanupFn, Computed, NodeId, Scope};
+use zwire_core::{Atom, CleanupFn, Computed, NodeId, Scope};
 
 struct WatchedTopK {
     view_id: TopKViewId,
@@ -33,9 +37,11 @@ where
     Flt: ItemFilter<T> + 'static,
 {
     scope: Scope,
-    inner: Rc<RefCell<Collection<T, K, IdFn, Cmp, Flt>>>,
+    inner: Rc<Index<T, K>>,
+    policy_type: PhantomData<(IdFn, Cmp, Flt)>,
     views: Rc<RefCell<Vec<WatchedTopK>>>,
     cached_top_k: RefCell<BTreeMap<usize, Computed<Vec<T>>>>,
+    query_revision: Cell<Option<Atom<u64>>>,
     flush_token: u64,
     flush_scheduled: Rc<Cell<bool>>,
 }
@@ -50,7 +56,7 @@ where
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut s = f.debug_struct("ReactiveCollection");
-        if let Ok(inner) = self.inner.try_borrow() {
+        if let Ok(inner) = self.inner.data.try_borrow() {
             s.field("len", &inner.len())
                 .field("indexed_len", &inner.indexed_len())
                 .field("version", &inner.version());
@@ -102,11 +108,11 @@ where
         let flush_token = alloc_token(scope);
         Self {
             scope: scope.clone(),
-            inner: Rc::new(RefCell::new(Collection::from_parts(
-                get_id, compare, filter,
-            ))),
+            inner: Rc::new(Index::new(get_id, compare, filter)),
+            policy_type: PhantomData,
             views: Rc::new(RefCell::new(Vec::new())),
             cached_top_k: RefCell::new(BTreeMap::new()),
+            query_revision: Cell::new(None),
             flush_token,
             flush_scheduled: Rc::new(Cell::new(false)),
         }
@@ -115,37 +121,103 @@ where
     /// Total number of stored items.
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.borrow().len()
+        self.inner.data.borrow().len()
     }
 
     /// Returns `true` if the collection stores no items.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.borrow().is_empty()
+        self.inner.data.borrow().is_empty()
     }
 
     /// Number of items currently passing the filter and present in the sorted block index.
     #[inline]
     pub fn indexed_len(&self) -> usize {
-        self.inner.borrow().indexed_len()
+        self.inner.data.borrow().indexed_len()
     }
 
     /// Clones the stored item for `id`, if present.
     #[inline]
     pub fn get(&self, id: &K) -> Option<T> {
-        self.inner.borrow().get(id).cloned()
+        self.inner.get(id)
     }
 
     /// Returns `true` if `id` exists in the collection.
     #[inline]
     pub fn contains_key(&self, id: &K) -> bool {
-        self.inner.borrow().contains_key(id)
+        self.inner.data.borrow().contains_key(id)
     }
 
     /// Returns a cloned snapshot of the current top `k` indexed items.
     #[inline]
     pub fn get_top_k(&self, k: usize) -> Vec<T> {
-        self.inner.borrow().top_k(k)
+        self.inner.window(0, k)
+    }
+
+    /// Returns a sorted window, measured after filtering.
+    pub fn get_range(&self, offset: usize, limit: usize) -> Vec<T> {
+        self.inner.window(offset, limit)
+    }
+
+    /// Iterates over a detached snapshot in exact index order.
+    pub fn iter_sorted(&self) -> alloc::vec::IntoIter<T> {
+        self.get_range(0, usize::MAX).into_iter()
+    }
+
+    fn query<R>(&self, read: impl Fn(&Index<T, K>) -> R + 'static) -> Computed<R>
+    where
+        R: PartialEq + 'static,
+    {
+        let revision = self.query_revision.get().unwrap_or_else(|| {
+            let revision = self.scope.atom(self.inner.data.borrow().version());
+            self.query_revision.set(Some(revision));
+            revision
+        });
+        let inner = Rc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(revision);
+            read(&inner)
+        })
+    }
+
+    /// Tracks a sorted window and suppresses equal snapshots.
+    pub fn range_signal(&self, offset: usize, limit: usize) -> Computed<Vec<T>> {
+        self.query(move |col| col.window(offset, limit))
+    }
+
+    /// Tracks the number of stored rows.
+    pub fn len_signal(&self) -> Computed<usize> {
+        self.query(|index| index.data.borrow().len())
+    }
+
+    /// Tracks the number of indexed rows.
+    pub fn indexed_len_signal(&self) -> Computed<usize> {
+        self.query(|index| index.data.borrow().indexed_len())
+    }
+
+    /// Tracks one row, including insertions and deletions.
+    pub fn get_signal(&self, id: K) -> Computed<Option<T>> {
+        self.query(move |col| col.get(&id))
+    }
+
+    /// Tracks membership independently of the current index filter.
+    pub fn has_signal(&self, id: K) -> Computed<bool> {
+        self.query(move |col| col.data.borrow().contains_key(&id))
+    }
+
+    /// Rebuilds under a new comparator and filter. Returns false when a callback changed the
+    /// collection while building the replacement.
+    pub fn set_ordering(
+        &self,
+        compare: impl Fn(&T, &T) -> Ordering + 'static,
+        filter: impl Fn(&T) -> bool + 'static,
+    ) -> bool {
+        if self.inner.reorder(compare, filter) {
+            self.notify_views();
+            true
+        } else {
+            false
+        }
     }
 
     /// Creates (or returns a cached live) first-class reactive [`Computed<Vec<T>>`] tracking the
@@ -159,8 +231,11 @@ where
         {
             return sig;
         }
-        let view_id = self.inner.borrow_mut().watch_top_k(k);
-        let initial = self.inner.borrow().view_cloned(view_id);
+        let view_id = self.inner.data.borrow_mut().watch_top_k(k);
+        let initial = self
+            .inner
+            .materialize(view_id, false)
+            .expect("registered view");
         let sig = self.build_top_k_signal(view_id, initial);
         self.cached_top_k.borrow_mut().insert(k, sig);
         sig
@@ -171,10 +246,7 @@ where
     where
         P: Fn(&T) -> bool + 'static,
     {
-        self.prune_disposed_views();
-        let view_id = self.inner.borrow_mut().watch_top_k_filtered(k, predicate);
-        let initial = self.inner.borrow().view_cloned(view_id);
-        self.build_top_k_signal(view_id, initial)
+        self.query(move |index| index.filtered(k, &predicate))
     }
 
     /// Unregisters a previously created Top-K signal view and disposes its reactive node in the
@@ -192,7 +264,7 @@ where
                 .map(|idx| views.swap_remove(idx).view_id)
         };
         if let Some(view_id) = removed_view {
-            self.inner.borrow_mut().unwatch_top_k(view_id);
+            self.inner.data.borrow_mut().unwatch_top_k(view_id);
         }
         let disposed = self.scope.dispose(sig);
         removed_view.is_some() || disposed
@@ -207,7 +279,7 @@ where
                 .collect()
         };
         if !dead.is_empty() {
-            let mut col = self.inner.borrow_mut();
+            let mut col = self.inner.data.borrow_mut();
             for vid in dead {
                 col.unwatch_top_k(vid);
             }
@@ -229,16 +301,8 @@ where
             let Some(sid) = poll_id.get() else {
                 return;
             };
-            let maybe_next = {
-                let mut col = poll_inner.borrow_mut();
-                let changed = col.sync_view(view_id);
-                poll_dirty.set(false);
-                if changed {
-                    Some(col.view_cloned(view_id))
-                } else {
-                    None
-                }
-            };
+            let maybe_next = poll_inner.materialize(view_id, true);
+            poll_dirty.set(false);
             if let Some(next) = maybe_next {
                 update_external_silent(sc, sid, next);
             }
@@ -252,16 +316,8 @@ where
         let on_watched = Rc::new(move || -> Option<CleanupFn> {
             watch_flag.set(true);
             if let (Some(sid), Some(sc_watch)) = (watch_id.get(), weak_sc.upgrade()) {
-                let maybe_next = {
-                    let mut col = watch_inner.borrow_mut();
-                    let changed = col.sync_view(view_id);
-                    watch_dirty.set(false);
-                    if changed {
-                        Some(col.view_cloned(view_id))
-                    } else {
-                        None
-                    }
-                };
+                let maybe_next = watch_inner.materialize(view_id, true);
+                watch_dirty.set(false);
                 if let Some(next) = maybe_next {
                     update_external_silent(&sc_watch, sid, next);
                 }
@@ -291,8 +347,17 @@ where
 
     /// Inserts or replaces an item and incrementally updates any affected watched Top-K signals.
     pub fn upsert(&self, item: T) {
-        self.inner.borrow_mut().upsert(item);
+        self.try_upsert(item);
+    }
+
+    /// Returns false if a reentrant policy callback changed the index during this edit.
+    pub fn try_upsert(&self, item: T) -> bool {
+        let version = self.inner.data.borrow().version();
+        if !self.inner.put(item, None, version) {
+            return false;
+        }
         self.notify_views();
+        true
     }
 
     /// Inserts or replaces a batch of items.
@@ -300,8 +365,23 @@ where
     where
         I: IntoIterator<Item = T>,
     {
-        self.inner.borrow_mut().upsert_many(items);
+        self.try_upsert_many(items);
+    }
+
+    /// Atomically applies all rows. A competing reentrant edit supersedes this batch.
+    pub fn try_upsert_many(&self, items: impl IntoIterator<Item = T>) -> bool {
+        let mut items: Vec<_> = items.into_iter().collect();
+        if items.is_empty() {
+            return true;
+        }
+        if items.len() == 1 {
+            return self.try_upsert(items.pop().expect("one item"));
+        }
+        if !self.inner.bulk(items) {
+            return false;
+        }
         self.notify_views();
+        true
     }
 
     /// Updates a snapshot of the item. Returns false if the key was absent or
@@ -321,27 +401,33 @@ where
     fn edit(&self, id: &K, edit: impl FnOnce(T) -> T) -> bool {
         let Some((current, revision)) = self
             .inner
+            .data
             .borrow()
             .get_with_revision(id)
-            .map(|(item, revision)| (item.clone(), revision))
+            .map(|(row, rev)| (Rc::clone(&row.item), rev))
         else {
             return false;
         };
-        let next = edit(current);
-        {
-            let mut collection = self.inner.borrow_mut();
+        let next = edit((*current).clone());
+        let version = {
+            let collection = self.inner.data.borrow();
             if collection.get_with_revision(id).map(|(_, rev)| rev) != Some(revision) {
                 return false;
             }
-            collection.update(id, |_| next);
+            collection.version()
+        };
+        if self.inner.put(next, Some(id), version) {
+            self.notify_views();
+            true
+        } else {
+            false
         }
-        self.notify_views();
-        true
     }
 
     /// Deletes an item by key.
     pub fn delete(&self, id: &K) -> Option<T> {
-        let removed = self.inner.borrow_mut().delete(id);
+        let removed = self.inner.data.borrow_mut().delete(id);
+        let removed = removed.map(|row| Rc::unwrap_or_clone(row.item));
         if removed.is_some() {
             self.notify_views();
         }
@@ -350,17 +436,29 @@ where
 
     /// Removes all items from the collection.
     pub fn clear(&self) {
-        let was_empty = self.inner.borrow().is_empty();
+        let was_empty = self.inner.data.borrow().is_empty();
         if !was_empty {
-            self.inner.borrow_mut().clear();
+            self.inner.clear();
             self.notify_views();
         }
     }
 
     fn notify_views(&self) {
+        if let Some(revision) = self.query_revision.get() {
+            let version = self.inner.data.borrow().version();
+            self.scope.batch(|| {
+                self.scope.set(revision, version);
+                self.notify_top_k();
+            });
+        } else {
+            self.notify_top_k();
+        }
+    }
+
+    fn notify_top_k(&self) {
         self.prune_disposed_views();
         let dirty_watched: Vec<(TopKViewId, NodeId)> = {
-            let col = self.inner.borrow();
+            let col = self.inner.data.borrow();
             let views = self.views.borrow();
             views
                 .iter()
@@ -374,19 +472,10 @@ where
         }
 
         if batch_depth(&self.scope) == 0 {
-            let updates: Vec<(NodeId, Vec<T>)> = {
-                let mut col = self.inner.borrow_mut();
-                dirty_watched
-                    .into_iter()
-                    .filter_map(|(vid, sid)| {
-                        if col.sync_view(vid) {
-                            Some((sid, col.view_cloned(vid)))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            };
+            let updates: Vec<_> = dirty_watched
+                .into_iter()
+                .filter_map(|(vid, sid)| self.inner.materialize(vid, true).map(|rows| (sid, rows)))
+                .collect();
 
             if updates.len() == 1 {
                 let (sid, next) = updates.into_iter().next().expect("len == 1");
@@ -404,7 +493,7 @@ where
         // Inside an active batch: mark downstream pending once and coalesce materialization to
         // a single flush hook at batch end!
         let to_propagate: Vec<NodeId> = {
-            let col = self.inner.borrow();
+            let col = self.inner.data.borrow();
             let views = self.views.borrow();
             views
                 .iter()
@@ -436,21 +525,22 @@ where
                     let Some(sc) = weak_sc.upgrade() else {
                         return;
                     };
-                    let updates: Vec<(NodeId, Vec<T>)> = {
-                        let mut col = inner.borrow_mut();
-                        let views_ref = views.borrow();
-                        views_ref
+                    let watched: Vec<_> = {
+                        let views = views.borrow();
+                        views
                             .iter()
                             .filter_map(|v| {
                                 v.dirty_notified.set(false);
-                                if v.watched.get() && col.sync_view(v.view_id) {
-                                    Some((v.signal_id, col.view_cloned(v.view_id)))
-                                } else {
-                                    None
-                                }
+                                v.watched.get().then_some((v.signal_id, v.view_id))
                             })
                             .collect()
                     };
+                    let updates: Vec<_> = watched
+                        .into_iter()
+                        .filter_map(|(sid, vid)| {
+                            inner.materialize(vid, true).map(|rows| (sid, rows))
+                        })
+                        .collect();
                     for (sid, next) in updates {
                         emit_external(&sc, sid, next);
                     }

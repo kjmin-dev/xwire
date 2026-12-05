@@ -10,6 +10,8 @@ Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **open state 
 - **`SyncAdapter` & `SyncBridge`:** Batched local `StatePatch` emission per scope flush, key filtering, remote echo suppression, and remote patch application that automatically rebases active `zwire-tx` optimistic layers.
 - **`InspectorHook` & `attach_inspector()`:** Zero-cost multiplexed tracing (`WriteTraceEvent`, `ComputeTraceEvent`, `FlushTraceEvent`, `ErrorSource`).
 
+The bridge retains the latest 64 inbound and 64 outbound transaction IDs independently. The default ID generator uses a randomized per-bridge prefix on standard-library hosts with process entropy. On `no_std` or deterministic WASM hosts, configure `SyncBridgeOptions::create_tx_id` with a unique connection namespace and increasing sequence when connecting separate peers.
+
 ## Quick Start
 
 ```rust
@@ -27,4 +29,21 @@ let client = Scope::new();
 hydrate_json(&client, &json).unwrap();
 let client_count = hydratable(&client, "count", 0_i64);
 assert_eq!(client.get(client_count), 42);
+```
+
+## Typed wire objects
+
+The optional `derive` feature provides `#[derive(WireCodec)]` for concrete named-field structs. Each field uses its own codec, preserving the decimal string representation of large integers. The decoder accepts extra fields and reports missing fields through `WireError::MissingField`. Maps with string keys and tuples of one to four items also implement the trait.
+
+```rust
+# #[cfg(feature = "derive")]
+# {
+use zwire_protocol::WireCodec;
+
+#[derive(PartialEq, Debug, WireCodec)]
+struct Position { sequence: u64, point: (i16, i16) }
+
+let position = Position { sequence: u64::MAX, point: (2, 3) };
+assert_eq!(Position::from_wire(&position.to_wire()), Ok(position));
+# }
 ```

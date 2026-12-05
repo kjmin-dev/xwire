@@ -519,33 +519,96 @@ where
         self.blocks.clear();
         self.indexed_len = 0;
         self.version += 1;
-        for view in self.views.iter_mut().flatten() {
-            if !view.slots.is_empty() {
-                view.slots.clear();
-                view.dirty = true;
-            }
-        }
         if had_indexed {
             self.mark_all_views_dirty();
         }
     }
 
-    /// Extracts references to the top `k` indexed items in `O(k)`.
-    pub fn top_k_refs(&self, k: usize) -> Vec<&T> {
-        if k == 0 || self.indexed_len == 0 {
-            return Vec::new();
+    /// Borrows a sorted window, skipping entire index blocks before the offset.
+    pub fn range(&self, mut offset: usize, limit: usize) -> Vec<&T> {
+        let mut out = Vec::with_capacity(limit.min(self.indexed_len.saturating_sub(offset)));
+        if limit == 0 || offset >= self.indexed_len {
+            return out;
         }
-        let mut out = Vec::with_capacity(k.min(self.indexed_len));
-        for blk in &self.blocks {
-            if out.len() >= k {
+        for block in &self.blocks {
+            if offset >= block.len() {
+                offset -= block.len();
+                continue;
+            }
+            let take = (block.len() - offset).min(limit - out.len());
+            out.extend(
+                block[offset..offset + take]
+                    .iter()
+                    .map(|&slot| &self.entry(slot).value),
+            );
+            if out.len() == limit {
                 break;
             }
-            let take = blk.len().min(k - out.len());
-            for &slot in &blk[..take] {
-                out.push(&self.entry(slot).value);
-            }
+            offset = 0;
         }
         out
+    }
+
+    /// Extracts references to the first `k` indexed items.
+    pub fn top_k_refs(&self, k: usize) -> Vec<&T> {
+        self.range(0, k)
+    }
+
+    /// All stored items, including filtered rows, in key order.
+    pub fn values_by_key(&self) -> impl Iterator<Item = &T> {
+        self.by_id.values().map(|&slot| &self.entry(slot).value)
+    }
+
+    /// Number of leaf blocks in the index.
+    pub const fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Borrows one leaf in sorted order. A missing leaf is empty.
+    pub fn block_rows(&self, index: usize) -> impl ExactSizeIterator<Item = &T> {
+        self.blocks
+            .get(index)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|&slot| &self.entry(slot).value)
+    }
+
+    /// Replaces the rows and ordering while preserving registered view handles.
+    pub fn replace_contents(&mut self, mut next: Self) -> Self {
+        for entry in next.entries.iter_mut().flatten() {
+            self.next_rev += 1;
+            entry.rev = self.next_rev;
+        }
+        next.next_rev = self.next_rev;
+        next.version = self.version + 1;
+        next.views = core::mem::take(&mut self.views);
+        next.view_gens = core::mem::take(&mut self.view_gens);
+        next.free_views = core::mem::take(&mut self.free_views);
+        next.mark_all_views_dirty();
+        core::mem::replace(self, next)
+    }
+
+    /// Rebuilds the index under a new comparator and filter. A predicate panic leaves the old
+    /// ordering intact. Function-pointer or boxed predicates allow switching callback types.
+    pub fn set_ordering(&mut self, compare: Cmp, filter: Flt) {
+        let mut slots: Vec<_> = self
+            .by_id
+            .values()
+            .copied()
+            .filter(|&slot| filter.matches(&self.entry(slot).value))
+            .collect();
+        slots.sort_unstable_by(|&a, &b| {
+            let left = self.entry(a);
+            let right = self.entry(b);
+            compare(&left.value, &right.value).then_with(|| left.key.cmp(&right.key))
+        });
+        self.blocks = slots.chunks(BLOCK_TARGET).map(<[u32]>::to_vec).collect();
+        self.heads = self.blocks.iter().map(|b| b[0]).collect();
+        self.indexed_len = slots.len();
+        self.filter = filter;
+        self.cmp = compare;
+        self.version += 1;
+        self.mark_all_views_dirty();
     }
 
     /// Extracts cloned copies of the top `k` indexed items in `O(k)`.
@@ -661,16 +724,19 @@ where
             return false;
         }
 
-        // Temporarily take view to borrow `self` cleanly without unsafe or cloning filter
-        let mut view = self.views[idx].take().expect("checked above");
-        let next_slots = self.extract_slots(k, view.filter.as_deref());
+        let filter = self.views[idx]
+            .as_ref()
+            .expect("checked above")
+            .filter
+            .as_deref();
+        let next_slots = self.extract_slots(k, filter);
+        let view = self.views[idx].as_mut().expect("checked above");
         view.dirty = false;
         let changed = view.slots != next_slots;
         if changed {
             view.slots = next_slots;
             view.version += 1;
         }
-        self.views[idx] = Some(view);
         changed
     }
 

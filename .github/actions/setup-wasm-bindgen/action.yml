@@ -1,0 +1,18 @@
+name: Install wasm-bindgen for the Linux example job
+description: Install the Linux x86_64 CLI matching the Rust bridge
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        version=0.2.130
+        asset="wasm-bindgen-${version}-x86_64-unknown-linux-musl"
+        directory="$(mktemp -d "$RUNNER_TEMP/wasm-bindgen.XXXXXX")"
+        cd "$directory"
+        curl --fail --location --retry 3 --silent --show-error \
+          "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/${asset}.tar.gz" -o cli.tar.gz
+        echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  cli.tar.gz" | sha256sum --check
+        tar -xzf cli.tar.gz "$asset/wasm-bindgen"
+        "$directory/$asset/wasm-bindgen" --version
+        echo "$directory/$asset" >> "$GITHUB_PATH"

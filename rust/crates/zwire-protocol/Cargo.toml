@@ -11,10 +11,13 @@ keywords = ["reactive", "hydration", "sync", "protocol", "json"]
 categories = ["data-structures", "encoding", "no-std"]
 
 [features]
-default = ["std"]
+derive = ["dep:zwire-derive"]
+default = ["std", "sync"]
 std = ["zwire-core/std"]
+sync = ["std", "zwire-core/sync"]
 
 [dependencies]
+zwire-derive = { path = "../zwire-derive", version = "0.1.0", optional = true }
 zwire-core = { path = "../zwire-core", version = "0.1.0", default-features = false }
 
 [dev-dependencies]

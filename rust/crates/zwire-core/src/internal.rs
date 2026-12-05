@@ -15,6 +15,11 @@ use crate::types::{
     WatchedCallback,
 };
 
+#[cfg(feature = "sync")]
+pub use crate::sync::{
+    SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncReadVersion, SyncVal,
+};
+
 /// Type-erased reference-counted value stored in a single-threaded [`Scope`].
 pub type AnyVal = Rc<dyn Any>;
 

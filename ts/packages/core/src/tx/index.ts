@@ -9,6 +9,7 @@ import {
   endBatch,
   ensureAtomExt,
   foldAtomIntents,
+  valuesEqual,
   getCommittedValue,
   getCommittedVersion,
   isDraftStoreTarget,
@@ -83,7 +84,7 @@ export class StmConflictError extends Error {
   }
 }
 
-let _layerSeq = 0;
+type TransactionScope = ScopeImpl & { _layerSequence?: number };
 const NO_ERR = {};
 
 type UndoEntry = [prevBase: unknown, prevBaseVer: number, prevEff: unknown, prevEffVer: number];
@@ -122,10 +123,6 @@ function stripLayerIntents(
   if (w === 0 && !keepEmpty) ext.intents = undefined;
 }
 
-function isEq(eq: ((a: any, b: any) => boolean) | undefined, a: unknown, b: unknown): boolean {
-  return eq ? eq(a, b) : Object.is(a, b);
-}
-
 function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
   const [prevBase, prevBaseVer, prevEff, prevEffVer] = entry;
   const ext = atom._ext as SharedAtomExt<any> | undefined;
@@ -135,13 +132,13 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
   }
   if (ext.intents?.length === 0) ext.intents = undefined;
   const eq = atom._eq;
-  if (!isEq(eq, ext.baseVal, prevBase)) {
+  if (!valuesEqual(eq, ext.baseVal, prevBase)) {
     ext.baseVal = prevBase;
     ext.baseVer++;
   }
   const nextEff = foldAtomIntents(ext);
-  if (isEq(eq, prevEff, nextEff)) {
-    if (!isEq(eq, atom._val, nextEff)) {
+  if (valuesEqual(eq, prevEff, nextEff)) {
+    if (!valuesEqual(eq, atom._val, nextEff)) {
       atom._val = nextEff;
       atom._version++;
       if (atom._subs) propagate(atom, atom._subs, atom._scope);
@@ -168,20 +165,16 @@ function assertScope(actual: ScopeImpl, expected: ScopeImpl): void {
   if (actual !== expected) throw new Error('different scope');
 }
 
-function runEachAtom(ts: Set<AtomNode<any>>, fn: (atom: AtomNode<any>) => void): void {
-  let firstErr: unknown = NO_ERR;
-  try {
-    for (const atom of ts) {
-      try {
-        fn(atom);
-      } catch (err) {
-        if (firstErr === NO_ERR) firstErr = err;
-      }
+function finishSettleAtoms(targets: Set<AtomNode<any>>): void {
+  let firstError: unknown = NO_ERR;
+  for (const atom of targets) {
+    try {
+      finishSettleAtom(atom);
+    } catch (err) {
+      if (firstError === NO_ERR) firstError = err;
     }
-  } finally {
-    ts.clear();
   }
-  if (firstErr !== NO_ERR) throw firstErr;
+  if (firstError !== NO_ERR) throw firstError;
 }
 
 function runAtomic(
@@ -240,12 +233,13 @@ class OptimisticLayerImpl implements OptimisticLayer {
   declare _t0: AtomNode<any> | undefined;
   declare _ts: Set<AtomNode<any>> | undefined;
 
-  constructor(scope: ScopeImpl) {
-    this._seq = ++_layerSeq;
+  constructor(scope: TransactionScope) {
+    this._seq = scope._layerSequence = (scope._layerSequence ?? 0) + 1;
     this._sc = scope;
     this._a = true;
     this._t0 = undefined;
     this._ts = undefined;
+    scope._inst?.onOptimisticLayer?.('create', this._seq);
   }
 
   get active(): boolean {
@@ -258,16 +252,11 @@ class OptimisticLayerImpl implements OptimisticLayer {
     assertScope(atom._scope, this._sc);
     const ext = ensureAtomExt(atom);
     const rec: LayerIntentRecord<any> = { layer: this, updater: lifted };
-    let intents = ext.intents;
-    if (intents === undefined) {
-      intents = [rec];
-      ext.intents = intents;
-    } else {
-      let idx = intents.length;
-      while (idx > 0 && intents[idx - 1]!.layer._seq > this._seq) idx--;
-      if (idx === intents.length) intents.push(rec);
-      else intents.splice(idx, 0, rec);
-    }
+    const intents = (ext.intents ??= []);
+    let idx = intents.length;
+    while (idx > 0 && intents[idx - 1]!.layer._seq > this._seq) idx--;
+    if (idx === intents.length) intents.push(rec);
+    else intents.splice(idx, 0, rec);
     let nextEff: unknown;
     try {
       nextEff = foldAtomIntents(ext);
@@ -283,82 +272,58 @@ class OptimisticLayerImpl implements OptimisticLayer {
     } else if (t0 !== atom) {
       (this._ts ??= new Set([t0])).add(atom);
     }
-    applyAtomEffectiveValue(atom, nextEff);
-  }
-
-  revert(): void {
-    if (!this._a) return;
-    this._a = false;
-    const t0 = this._t0;
-    if (t0 === undefined) return;
-    this._t0 = undefined;
-    const ts = this._ts;
-    this._ts = undefined;
-    const sc = this._sc;
-    sc._batchDepth++;
-    try {
-      if (ts === undefined) {
-        const ext = t0._ext as SharedAtomExt<any> | undefined;
-        if (ext) {
-          stripLayerIntents(ext, this, false);
-          recomputeAtomEffectiveValue(t0, ext);
-        }
-      } else {
-        for (const atom of ts) {
-          const ext = atom._ext as SharedAtomExt<any> | undefined;
-          if (ext) stripLayerIntents(ext, this, false);
-        }
-        runEachAtom(ts, finishSettleAtom);
-      }
-    } finally {
-      endBatch(sc);
+    const trace = this._sc._inst?.onOptimisticLayer;
+    if (trace) {
+      this._sc.batch(() => {
+        applyAtomEffectiveValue(atom, nextEff);
+        trace('update', this._seq, atom);
+      });
+    } else {
+      applyAtomEffectiveValue(atom, nextEff);
     }
   }
 
+  revert(): void {
+    this.close('revert');
+  }
+
   settle(serverUpdate?: () => void): void {
+    this.close('settle', serverUpdate);
+  }
+
+  private close(phase: 'revert' | 'settle', serverUpdate?: () => void): void {
     if (!this._a) return;
     this._a = false;
-    const t0 = this._t0;
-    const ts = this._ts;
+    const targets = this._ts;
+    const first = targets ? undefined : this._t0;
     this._t0 = undefined;
     this._ts = undefined;
     const sc = this._sc;
+    let outcome: typeof phase | 'error' = 'error';
     sc._batchDepth++;
     try {
-      let u0: UndoEntry | undefined;
+      let firstUndo: UndoEntry | undefined;
       let undo: Map<AtomNode<any>, UndoEntry> | undefined;
-
-      if (ts === undefined) {
-        if (t0 !== undefined) {
-          u0 = snapAtom(t0);
-          const ext = t0._ext as SharedAtomExt<any> | undefined;
-          if (ext !== undefined) stripLayerIntents(ext, this, true);
+      if (targets) {
+        if (serverUpdate) undo = new Map();
+        for (const atom of targets) {
+          undo?.set(atom, snapAtom(atom));
+          stripLayerIntents(atom._ext as SharedAtomExt<any>, this, !!serverUpdate);
         }
-      } else {
-        undo = new Map();
-        for (const atom of ts) {
-          undo.set(atom, snapAtom(atom));
-          const ext = atom._ext as SharedAtomExt<any> | undefined;
-          if (ext !== undefined) stripLayerIntents(ext, this, true);
-        }
+      } else if (first) {
+        if (serverUpdate) firstUndo = snapAtom(first);
+        stripLayerIntents(first._ext as SharedAtomExt<any>, this, !!serverUpdate);
       }
-
-      if (serverUpdate !== undefined) {
-        try {
-          runAtomic(sc, serverUpdate, undo, ts === undefined ? t0 : undefined, u0);
-        } catch (err) {
-          ts?.clear();
-          throw err;
-        }
-      }
-
-      if (ts === undefined) {
-        if (t0 !== undefined) finishSettleAtom(t0);
-      } else {
-        runEachAtom(ts, finishSettleAtom);
-      }
+      if (serverUpdate) runAtomic(sc, serverUpdate, undo, first, firstUndo);
+      if (targets) finishSettleAtoms(targets);
+      else if (first) finishSettleAtom(first);
+      outcome = phase;
     } finally {
-      endBatch(sc);
+      try {
+        sc._inst?.onOptimisticLayer?.(outcome, this._seq);
+      } finally {
+        endBatch(sc);
+      }
     }
   }
 }
@@ -424,8 +389,12 @@ export function runOptimistic<R>(
       if (done) return;
       done = true;
       cleanup();
-      layer.revert();
-      reject(err);
+      try {
+        layer.revert();
+        reject(err);
+      } catch (rollbackError) {
+        reject(rollbackError);
+      }
     };
     const onAbort = (): void => {
       if (done) return;
@@ -451,8 +420,7 @@ export function runOptimistic<R>(
       try {
         if (layer.active) {
           const onSettle = opts?.settle;
-          if (onSettle !== undefined) layer.settle(() => onSettle(val));
-          else layer.settle();
+          layer.settle(onSettle && (() => onSettle(val)));
         }
         resolve(val);
       } catch (err) {

@@ -1,5 +1,7 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
+import { useDraft, useOptimistic, useCollectionTopK } from '@zwire/solid/hooks';
+import { transactionFixture } from './transactions.ts';
 import {
   DEV,
   createComponent,
@@ -19,11 +21,12 @@ import {
   type ReactiveScope,
   type ReadableSignal,
 } from '@zwire/core';
-import { createOptimisticLayer } from '@zwire/core/tx';
+import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
 import {
   ScopeContext,
   ScopeProvider,
+  useAtom,
   useAtomValue,
   useSelector,
   useSignal,
@@ -61,6 +64,27 @@ const second = (): string => 'second';
 
 const diagnostics = captureDiagnostics();
 try {
+  const fixture = transactionFixture(createScope());
+  const managed = mount(() =>
+    provide(fixture.scope, () =>
+      createComponent(() => {
+        const [value, set] = useAtom(() => fixture.count);
+        const top = useCollectionTopK(fixture.rows, 1);
+        fixture.expose({
+          layer: useOptimistic(createOptimisticLayer),
+          draft: useDraft(createDraft),
+          set,
+        });
+        return text(() => `${value()}:${top().join()}`);
+      }, {}),
+    ),
+  );
+  fixture.exercise();
+  flush();
+  assert.strictEqual(managed.el.textContent, '10:7');
+  managed.dispose();
+  fixture.verifyUnmount();
+
   // 1) Scope resolution: default, ScopeProvider, ScopeContext as its own provider, override
   const sc1 = createScope();
   const sc2 = createScope();

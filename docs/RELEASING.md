@@ -8,7 +8,7 @@ Both **npm** and **crates.io** publish exclusively through **OIDC Trusted Publis
 
 ## 1. Registry Trusted Publishers
 
-Trusted Publishers are linked on all 10 packages with the same GitHub Actions identity:
+Configure Trusted Publishing on each package with the same GitHub Actions identity:
 
 - **Owner:** `kjmin-dev`
 - **Repository:** `zwire`
@@ -22,6 +22,8 @@ Trusted Publishers are linked on all 10 packages with the same GitHub Actions id
 | npm | `@zwire/vue` | https://www.npmjs.com/package/@zwire/vue/access |
 | npm | `@zwire/solid` | https://www.npmjs.com/package/@zwire/solid/access |
 | npm | `@zwire/svelte` | https://www.npmjs.com/package/@zwire/svelte/access |
+| crates.io | `zwire-wasm` | https://crates.io/crates/zwire-wasm/settings |
+| crates.io | `zwire-derive` | https://crates.io/crates/zwire-derive/settings |
 | crates.io | `zwire-core` | https://crates.io/crates/zwire-core/settings |
 | crates.io | `zwire-collections` | https://crates.io/crates/zwire-collections/settings |
 | crates.io | `zwire-tx` | https://crates.io/crates/zwire-tx/settings |
@@ -47,7 +49,7 @@ The publish jobs must log both lines below (for every `@zwire/*` package); a ref
 
 ## 2. Cutting a New Release (`vX.Y.Z`)
 
-1. Synchronize the version across all 5 TS packages and all 5 Rust crates in one step:
+1. Synchronize the version across all TS packages and Rust crates in one step:
    ```bash
    mise run release:bump -- X.Y.Z
    (cd ts && npm install --package-lock-only --ignore-scripts)
@@ -64,4 +66,4 @@ The publish jobs must log both lines below (for every `@zwire/*` package); a ref
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
-4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies Spec + TS + Rust + cross-language examples, publishes all 5 `@zwire/*` packages in topological order with provenance via OIDC, publishes all 5 `zwire*` crates in topological order via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.
+4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies Spec + TS + Rust + cross-language examples, publishes all 5 `@zwire/*` packages in topological order with provenance via OIDC, publishes the workspace crates followed by the optional `zwire-wasm` bridge via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.

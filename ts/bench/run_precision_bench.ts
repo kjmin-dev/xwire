@@ -2679,9 +2679,16 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     },
     {
       id: 'zwire_collections',
-      label: '@zwire/core/collections',
-      exportExpr: `export * from './packages/core/src/collections/index.ts';`,
+      label: '@zwire/core/collections { createCollection }',
+      exportExpr: `export { createCollection } from './packages/core/src/collections/index.ts';`,
       budgetGzipBytes: 2509,
+      budgetKind: 'delta',
+    },
+    {
+      id: 'zwire_collections_full',
+      label: '@zwire/core/collections (export *)',
+      exportExpr: `export * from './packages/core/src/collections/index.ts';`,
+      budgetGzipBytes: 3200,
       budgetKind: 'delta',
     },
     {
@@ -2747,6 +2754,13 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       budgetGzipBytes: 460,
       budgetKind: 'delta',
     },
+    ...Object.entries({ react: 355, vue: 425, solid: 345, svelte: 395 }).map(([name, budgetGzipBytes]) => ({
+      id: `zwire_${name}_hooks`,
+      label: `@zwire/${name}/hooks`,
+      exportExpr: `export * from './packages/adapters/${name}/src/hooks.ts';`,
+      budgetGzipBytes,
+      budgetKind: 'delta' as const,
+    })),
   ];
 
   for (const sp of subpaths) {

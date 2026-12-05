@@ -68,3 +68,11 @@ cargo run -p zwire --example orderbook_optimistic
 ```
 
 See [`docs/RUST-1.100-GUIDELINES.md`](https://github.com/kjmin-dev/zwire/blob/main/docs/RUST-1.100-GUIDELINES.md) for Rust 1.100 patterns, Clippy configuration, and invariants.
+
+## Ownership, notifications and async transactions
+
+- `scope.owner()` creates a lexical owner. `owner.atom(...)`, `owner.computed(...)`, and `owner.track(handle)` bind nodes to its lifetime. A nested `owner.child()` can release its own graph earlier. Both local and thread-safe scopes support owners.
+- `scope.changed(signal).await` observes the next change. `scope.changes(signal)` subscribes once and supports repeated `changed().await` or `poll_next(cx)`. Writes coalesce until the consumer polls. Items contain `Rc<T>` locally or `Arc<T>` for `SyncScope`. Disposed signals end the stream. With an existing futures dependency, wrap it as `futures_util::stream::poll_fn(move |cx| changes.poll_next(cx))`.
+- `run_optimistic(&scope, apply, request, commit).await` and `run_sync_optimistic` bind an optimistic layer to a request's lifetime. Cancellation and request failure revert its intents. The sync commit callback stages server values in a `SyncSettlement`.
+- Implement `zwire::optics::Lens<S, A>` to read and mutate a field and expose it as a subscribable computed.
+- Enable the `derive` Cargo feature to derive `WireCodec` on concrete named-field structs. With the facade, put `#[wire(crate = zwire::protocol)]` under `#[derive(WireCodec)]`. Nesting, nullable fields and safe-integer string encoding follow each field's codec.

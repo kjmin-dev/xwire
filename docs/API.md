@@ -1,6 +1,6 @@
 # `zwire` API Reference
 
-Complete API reference covering all **6 `@zwire/core` TypeScript ESM subpaths**, **4 `@zwire/*` framework adapter packages**, all **5 native Rust crates** (`zwire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`), and the shared **`spec/` wire specification**.
+Complete API reference covering the **`@zwire/core` TypeScript ESM subpaths**, **4 `@zwire/*` framework adapter packages**, the **Rust workspace crates** (`zwire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`), and the shared **`spec/` wire specification**.
 
 ---
 
@@ -40,6 +40,7 @@ All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `createScope` | `createScope(options?: ScopeOptions): ReactiveScope` | Creates an isolated reactive graph (`mode: 'client' \| 'ssr'`). In `'ssr'` mode, subscriptions and effects are silent no-ops and never retain listeners. |
+| `createChildScope` | `createChildScope(parent, options?): ReactiveScope` | Creates an isolated graph that inherits the parent mode by default. Disposing the parent disposes all descendants. Disposing a child early detaches it from its parent. |
 | `defaultScope` | `const defaultScope: ReactiveScope` | Ambient client-mode scope used by top-level helpers when no `scope` option is provided. |
 
 ```ts
@@ -62,12 +63,14 @@ interface ReactiveScope {
 
 ### Signals, Effects, Batching & Lifecycle Hooks
 
+Library signals implement `peek(): T`. It reads the current value, including any draft overlay, without making the caller depend on that signal. External get-only objects still satisfy `ReadableSignal<T>`.
+
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `atom` | `atom<T>(initial: T, options?: AtomOptions<T> & { scope?: ReactiveScope }): Atom<T>` | Creates a writable signal. `set(next)` treats functions as updaters `(prev) => next`; use `setValue(val)` to store function values literally. Safe with `undefined`, `NaN`, and `-0`/`+0` (`Object.is` default equality). |
 | `computed` | `computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T> & { scope?: ReactiveScope }): Computed<T>` | Lazy derived signal with diamond glitch-freedom, early cutoff, cycle detection (`Error('Cycle')`), and GC-safe forward-only unwatched links. |
 | `effect` | `effect(fn: EffectFn, options?: EffectOptions & { scope?: ReactiveScope }): Unsubscribe` | Auto-tracking side effect with `onCleanup(cb)` registration; automatically re-tracks dynamic dependencies and cleans up on re-run, manual unsubscribe, or `scope.dispose()`. |
-| `subscribe` | `subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>, scope?: ReactiveScope): Unsubscribe` | Subscribes to changes on any `ReadableSignal<T>`. Cross-scope subscriptions are rejected. |
+| `subscribe` | `subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>, scope?: ReactiveScope): Unsubscribe` | Subscribes to changes on any `ReadableSignal<T>`. An explicit `scope.subscribe` subscription is released when either its owner or its source scope is disposed. |
 | `batch` | `batch<R>(fn: () => R, scope?: ReactiveScope): R` | Coalesces writes into a single glitch-free flush upon outermost batch exit. Exception-safe: throwing subscribers never poison the queue or skip siblings. |
 | `untracked` | `untracked<R>(fn: () => R, scope?: ReactiveScope): R` | Evaluates `fn` without recording dependencies in any enclosing `computed()` or `effect()`. |
 | `onWatched` | `onWatched(sig: ReadableSignal<any>, listener: WatchedHook): Unsubscribe` | Fires when `sig` transitions from 0 → ≥1 subscribers. May return a `CleanupFn` invoked on unwatch. |
@@ -75,13 +78,34 @@ interface ReactiveScope {
 
 ---
 
+### Async reads with `@zwire/core/resource`
+
+`resource(load, { scope })` starts a request immediately. Signals read synchronously by `load(signal)` select its dependencies. A dependency change aborts the previous request and starts a new load. The first pending `read()` throws a promise for Suspense. Subsequent refreshes return the last successful value. A failed request makes `read()` throw its error. Subscribe to `state` to observe `pending`, `ready`, `refreshing`, `error`, and `disposed`. Calling `dispose()` or disposing the owning scope aborts active work. SSR scopes load once.
+
+```ts
+import { createScope } from '@zwire/core';
+import { resource } from '@zwire/core/resource';
+
+const scope = createScope();
+const page = scope.atom(1);
+const content = resource(async (signal) => {
+  const response = await fetch('/pages/' + page.get(), { signal });
+  if (!response.ok) throw new Error(String(response.status));
+  return response.text();
+}, { scope });
+```
+
+### Graph snapshots with `@zwire/core/devtools`
+
+Use `createInspectableScope(options?)` when you need graph snapshots. Pass `{ label }` when creating an atom or computed to name it. `scope.inspectGraph()` returns nodes with scope-local IDs, kinds, dependency and active subscriber IDs, and the ordered optimistic layer ID for each intent on an atom. An unwatched computed keeps its forward dependencies. Snapshots inspect links without evaluating user code. The recorder holds weak references so abandoned nodes can be collected.
+
 ## 2. `@zwire/core/tx`
 
 Rebaseable overlapping optimistic layers, async `AbortSignal` transactions, and detached Software Transactional Memory (STM) drafts.
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createOptimisticLayer` | `createOptimisticLayer(scope?: ReactiveScope): OptimisticLayer` | Creates a composable optimistic intent layer (`update`, `revert`, `settle`). Concurrent authoritative writes automatically rebase active layers in creation order. |
+| `createOptimisticLayer` | `createOptimisticLayer(scope?: ReactiveScope): OptimisticLayer` | Creates a composable optimistic intent layer (`update`, `revert`, `settle`). Concurrent authoritative writes automatically rebase active layers in creation order. If an intent rejects the proposed base, both committed and effective values retain their previous snapshots. |
 | `runOptimistic` | `runOptimistic<R>(scope, fn, options?): Promise<R>` / `runOptimistic<R>(fn, options?): Promise<R>` | Runs an async mutation with an `OptimisticTx` (`layer`, `signal`, `update`, `settle`, `revert`). Automatically reverts on rejection or `AbortSignal` abort, and atomically settles on resolve if `options.settle` is provided. |
 | `createDraft` | `createDraft(scope?, options?): Draft` / `createDraft(options): Draft` | Creates a detached Copy-on-Write speculative draft (`base: 'committed' \| 'effective'`). Supports `get`, `set`, `run`, `commit({ verifyReads?: boolean })`, and `discard()`. |
 | `StmConflictError` | `class StmConflictError extends Error` (`code: 'ERR_STM_CONFLICT'`) | Thrown by `draft.commit({ verifyReads: true })` when any read atom or store version changed since it was read in the draft. |
@@ -97,6 +121,13 @@ Generalized 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deter
 | `createCollection` | `createCollection<T, K = number>(options: CollectionOptions<T, K>): Collection<T, K>` | Creates an incrementally maintained filtered + sorted collection (`get`, `has`, `insert`, `insertMany`, `upsert`, `upsertMany`, `update`, `delete`, `clear`, `size`, `indexedSize`). |
 | `col.topK` | `col.topK(k: number, options?: TopKOptions<T>): Computed<readonly T[]>` | Returns a first-class reactive `Computed<readonly T[]>` signal updated once per batch (`F_EXTERNAL`-aware, safe inside `computed()` and `createDraft()`). |
 | `col.getTopK` / `col.subscribeTopK` | `getTopK(k, opts?)` / `subscribeTopK(k, listener, opts?)` | Imperative snapshot read and direct subscription helper. |
+| `createQueryCollection` | `createQueryCollection(options): QueryCollection<T, K>` | Extends the incremental index with reactive `range(offset, limit)`, snapshot `getRange(offset, limit)`, sorted iteration, `sizeSignal`, `indexedSizeSignal`, `getSignal(id)` and `hasSignal(id)`. |
+| `createTransactionalCollection` | `createTransactionalCollection(options): TransactionalCollection<T, K>` | Provides `get`, `size`, `range`, `getRange` and row mutations. Pass an optimistic layer as the last argument of `upsert`, `update` or `delete` to record replayable edits. Ordinary mutations inside `draft.run` stay isolated until commit. |
+
+Queries apply the collection filter and optional per-window filter before counting the offset.
+`setFilter(predicate?)` and `setCompare(compare)` on a query collection rebuild its index and refresh live queries.
+`values()` and `[Symbol.iterator]()` traverse indexed rows in sorted order. Point lookups also include filtered rows.
+Transactional collections copy the row map per write and rebuild their sorted index on demand. Verified drafts detect a concurrent write to any row in that collection.
 
 ---
 
@@ -111,7 +142,11 @@ Open wire-compatible hydration, push/pull external source bridge, coalesced stat
 | `hydrate` | `hydrate(scope: ReactiveScope, data: HydratedState): void` / `hydrate(data: HydratedState): void` | Applies hydrated values inside a single batch and buffers unregistered keys until lazy routes call `hydratable()` (delete-on-consume). |
 | `fromExternalSource` | `fromExternalSource<TView>(source: ExternalSource<TView>, optionsOrScope?): Computed<TView>` | Bridges any push/pull external store (`{ getSnapshot(), subscribe(onUpdate) }`) into a reactive `Computed<TView>`. |
 | `createSyncBridge` | `createSyncBridge(scope, adapter, options?): SyncBridgeHandle` / `createSyncBridge(adapter, options?): SyncBridgeHandle` | Coalesces local committed writes per batch into `StatePatch[]` pushed to `adapter.push`, suppresses remote echo loops, applies remote patches (rebasing active optimistic layers), and buffers unregistered keys. |
-| `attachInspector` | `attachInspector(scope, inspector: InspectorHook): Unsubscribe` / `attachInspector(inspector): Unsubscribe` | Attaches zero-cost-when-detached tracing callbacks (`onWrite`, `onCompute`, `onFlush`, `onError`). Multiple inspectors compose safely via an internal hub. |
+| `attachInspector` | `attachInspector(scope, inspector: InspectorHook): Unsubscribe` / `attachInspector(inspector): Unsubscribe` | Attaches zero-cost-when-detached tracing callbacks (`onWrite`, `onCompute`, `onFlush`, `onError`). Multiple inspectors compose safely via an internal hub. `onStoreWrite` filters committed store changes. `onOptimisticLayer` reports a scope-local layer ID and its create, update, settle, revert or error phase. |
+
+### Browser transports
+
+`@zwire/core/protocol/transports` exports `createLocalStorageAdapter`, `createIndexedDbAdapter`, `createBroadcastChannelAdapter`, `createWebSocketAdapter`, and `createEventSourceAdapter`. Pass a configured adapter to `createSyncBridge`. Both network transports provide bounded offline queues, exponential reconnection backoff, and a pending-key conflict hook. The bridge drops recent local echoes and duplicate peer transactions and releases subscriptions on disposal. [Transport options and delivery semantics](../ts/packages/core/README.md#browser-sync-transports)
 
 ---
 
@@ -128,6 +163,15 @@ TypeScript-specific fine-grained object and legacy deep-tree stores (tree-shakea
 
 ## 6. `@zwire/core/optics`
 
+`lens(root, { get, set })` returns a subscribable writable projection. Supply pure `get(source)` and `set(source, value)` functions. The setter returns the new source. Lenses compose and preserve the root identity used by drafts, hydration and sync bridges. Optimistic layers reapply updates to the latest underlying atom value.
+
+```ts
+const fahrenheit = lens(celsius, {
+  get: (value) => value * 9 / 5 + 32,
+  set: (_value, next: number) => (next - 32) * 5 / 9,
+});
+```
+
 TypeScript-specific fine-grained keyed atom maps and type-safe subscribable lenses.
 
 | Export | Signature | Description |
@@ -141,6 +185,10 @@ TypeScript-specific fine-grained keyed atom maps and type-safe subscribable lens
 
 All 4 UI adapter packages depend strictly on `@zwire/core`'s public entrypoint (`peerDependencies: { "@zwire/core": "^0.1.0" }`), share the `useSignal` / `useSelector` / `useStoreScope` vocabulary, read through to `signal.get()`, and release subscriptions with their owning component or SSR request.
 
+Each adapter exports transaction and collection hooks from its `/hooks` subpath. Pass the factory from `@zwire/core/tx` to `useOptimistic(createOptimisticLayer, scope?)` or `useDraft(createDraft, scope?)` during component setup. Call the returned accessor in an event handler to open a handle in the active scope. Calls reuse the open handle until it settles, reverts, commits or discards. Unmount reverts a pending layer and discards a pending draft. React callers should pass stable factory references.
+
+`useCollectionTopK(collection, k, scope?)` subscribes to the Top-K view. It returns a value in React, a ref in Vue, an accessor in Solid and a `current` ref in Svelte. Vue, Solid and Svelte accept getters for reactive collection or limit changes.
+
 ### 7.1 `@zwire/react`
 
 React 18/19 Compiler-safe hooks (`peerDependencies: { "@zwire/core": "^0.1.0", "react": ">=18.0.0" }`).
@@ -150,6 +198,7 @@ React 18/19 Compiler-safe hooks (`peerDependencies: { "@zwire/core": "^0.1.0", "
 | `ScopeProvider` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant hooks. |
 | `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, nearest `ScopeProvider` scope, or `defaultScope`. |
 | `useSignal` / `useAtomValue` | `useSignal<T>(signal: ReadableSignal<T>, scope?): T` | Urgent tearing-free `useSyncExternalStore` read. |
+| `useAtom` | `useAtom(signal, scope?)` | Returns a read-through value and stable setter tuple. The setter accepts a value or an updater. |
 | `useDeferredSignal` / `useDeferredAtomValue` | `useDeferredSignal<T>(signal: ReadableSignal<T>, scope?): DeferredSignalResult<T>` | Concurrent `useDeferredValue`-backed read returning `{ value, isPending }` with zero tearing. |
 | `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect`. |
 | `SelectorStabilizer` | `class SelectorStabilizer<T, S>` | Pure state holder separating render-phase snapshot memoization from committed subscription comparison. |
@@ -170,11 +219,14 @@ Vue 3.5+ composables (`peerDependencies: { "@zwire/core": "^0.1.0", "vue": ">=3.
 
 Solid 2 primitives (`peerDependencies: { "@zwire/core": "^0.1.0", "solid-js": ">=2.0.0" }`, `engines.node >= 22.12.0`).
 
+This adapter targets Solid 2’s callable context providers and owned writes. Solid 1.x is outside its supported peer range.
+
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `ScopeProvider` / `ScopeContext` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant primitives. |
 | `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Resolves active scope. |
 | `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, scope?): Accessor<T>` | Read-through accessor with owner-scoped `onCleanup` and `ownedWrite` signal. |
+| `useAtom` | `useAtom(signalOrAccessor, scope?)` | Returns an accessor and setter tuple. Writes target the current signal. |
 | `useSelector` | `useSelector<T, S>(source, selector, equals?, scope?): Accessor<S>` | `createMemo` slice with custom `equals`. |
 
 ### 7.4 `@zwire/svelte`
@@ -183,6 +235,7 @@ Svelte 5.7+ runes-compatible refs and store adapters (`peerDependencies: { "@zwi
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
+| `ScopeProvider` | `<ScopeProvider {scope}>{children}</ScopeProvider>` | Native Svelte component. Import its default from `@zwire/svelte/ScopeProvider.svelte` or the named export from `@zwire/svelte` with the `svelte` export condition. Replacing the scope remounts the child subtree. |
 | `provideScope` / `useStoreScope` | `provideScope(scope)` / `useStoreScope(override?)` | Svelte context-based scope provision and resolution. |
 | `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeGetter<ReadableSignal<T>>, scope?): SignalRef<T>` | `{ readonly current }` backed by `createSubscriber` (never attaches on server). |
 | `useAtom` | `useAtom<T>(signal: MaybeGetter<WritableSignal<T>>, scope?): AtomRef<T>` | `{ current }` with setter for `bind:value={ref.current}`. |
@@ -193,24 +246,27 @@ Svelte 5.7+ runes-compatible refs and store adapters (`peerDependencies: { "@zwi
 
 # Part II — Rust (`zwire` Workspace)
 
-All 5 crates under `rust/crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`, except `SyncScope` behind `feature = "sync"`), Edition 2024 (`rustc 1.100.0`), zero external runtime dependencies, and strict Clippy (`all`/`pedantic`/`nursery`/`cargo`) + rustdoc checks (`-D warnings`).
+The runtime crates support `no_std` with `alloc`; `SyncScope` requires the `sync` and `std` features. The optional `zwire-derive` proc macro runs on the compiler host. The workspace uses Edition 2024, Rust 1.100, `forbid(unsafe_code)`, and zero external runtime dependencies.
 
 ## 8. `zwire-core`
 
 - **Single-threaded arena (`Scope`, `no_std + alloc`):**
-  - `Scope::new()`, `Scope::ssr()`, `Scope::with_mode(ScopeMode)`, `scope.dispose()`, `scope.is_disposed()`
-  - `scope.atom(val)` / `scope.atom_with_options(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle)
-  - `scope.computed(|cx| ...)` / `scope.computed_with_options(...)` -> `Computed<T>` (scope-bound `Copy`)
-  - Auto-tracking effects: `scope.effect(|cx| ...) -> Subscription` (with `cx.on_cleanup(...)`)
+  - `Scope::new()`, `Scope::ssr()`, `Scope::with_mode(ScopeMode)`, `scope.dispose(signal) -> bool`
+  - `scope.atom(val)` / `scope.atom_with(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle)
+  - `scope.computed(|cx| ...)` / `scope.computed_with(...)` -> `Computed<T>` (scope-bound `Copy`)
+  - Auto-tracking effects: `scope.effect(|cx| ...) -> Subscription` (the closure returns `Option<CleanupFn>`)
   - Zero-`Clone` reads: `scope.with(sig, |v| ...)`, `scope.get_rc(sig)`, plus `scope.get(sig)` (`T: Clone`), `scope.try_get(sig) -> Result<T, CoreError>`
   - Writes & batching: `scope.set(atom, val)`, `scope.update(atom, |v| ...)`, `scope.batch(|| ...)`, `scope.untracked(|| ...)`
   - Lifecycle & RAII guards (`#[must_use]`): `scope.subscribe(sig, |v| ...) -> Subscription`, `scope.on_watched(sig, ...) -> HookGuard`, `scope.on_unwatched(sig, ...) -> HookGuard`
   - Weak back-references: `scope.downgrade() -> WeakScope`
 - **Thread-safe arena (`SyncScope`, `feature = "sync"`, `Send + Sync`):**
-  - `SyncScope::new()`, `SyncScope::ssr()`, `sync.dispose()`, `sync.is_disposed()`, `sync.downgrade() -> WeakSyncScope`
-  - `sync.atom` / `atom_with_options` -> `SyncAtom<T>`, `sync.computed` / `computed_with_options` -> `SyncComputed<T>`, `sync.effect` -> `SyncSubscription`
+  - `SyncScope::new()`, `SyncScope::ssr()`, `sync.dispose(signal) -> bool`, `sync.downgrade() -> WeakSyncScope`
+  - `sync.atom` / `atom_with` -> `SyncAtom<T>`, `sync.computed` / `computed_with` -> `SyncComputed<T>`, `sync.effect` -> `SyncSubscription`
   - `sync.get`, `sync.try_get`, `sync.get_arc`, `sync.with`, `sync.set`, `sync.update` (optimistic retry), `sync.try_update_once`, `sync.batch`, `sync.subscribe`, `sync.on_watched`, `sync.on_unwatched`
-  - Every user callback executes strictly outside the internal mutex with optimistic concurrency validation.
+  - `SyncAtomOptions::key` assigns a protocol key. Register a `WireCodec` through `register_sync_hydratable` to encode and decode that atom.
+  - The arena holds a single standard mutex across version validation and publication of a write set. Equality, replay, encoding and subscribers run unlocked. The `sync` feature requires `std`. The single-threaded `Scope` remains available with `alloc` on embedded targets.
+- Both scopes expose `owner()` for lexical node ownership and nested `child()` owners. `changes(signal)` returns a coalescing snapshot stream. `changed(signal).await` waits once and drops its subscription. Snapshots use `Rc<T>` locally and `Arc<T>` across threads.
+- The facade exports `zwire::optics::Lens<S, A>` with borrowed field reads, focused updates, and a subscribable `signal()`.
 - **Errors:** `CoreError::{Cycle, Disposed, TypeMismatch}` (unconditional `core::error::Error`).
 
 ## 9. `zwire-tx`
@@ -218,6 +274,9 @@ All 5 crates under `rust/crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]
 - **`OptimisticLayer`:** `OptimisticLayer::new(&scope)`, `update(atom, |v| ...)`, `revert()`, `settle()`, `settle_with(|| ...)`, `try_settle(|| -> Result<R, E>)` (atomic `DropGuard`-backed rollback on both `Err` and panic).
 - **`OptimisticGuard` (`#[must_use]`):** RAII wrapper auto-reverting on drop / early `?` return unless explicitly settled.
 - **`Draft` (Detached STM):** `Draft::new(&scope)`, `Draft::with_base(&scope, DraftBase::Committed | DraftBase::Effective)`, `get`, `get_rc`, `with`, `set`, `update`, `run`, `commit()`, `commit_verified()`, `discard()`.
+- `SyncOptimisticLayer` and `SyncOptimisticGuard` rebase pure intents over concurrent authoritative writes. Stage server writes through `layer.settle_with(|staged| staged.set(atom, value))`.
+- `SyncDraft::with_base` selects committed or effective snapshots. `get_arc` shares values, `set` and `update` stage writes, and `commit_verified` validates all read versions and publishes the complete write set under one lock.
+- `run_optimistic(&scope, apply, request, commit).await` reverts on cancellation or request failure. `run_sync_optimistic` stages the authoritative response in a `SyncSettlement`.
 - **Errors:** `DraftError::{Closed, StmConflict { node }, Core(CoreError)}`.
 
 ## 10. `zwire-collections`
@@ -225,12 +284,21 @@ All 5 crates under `rust/crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]
 - **`Collection<T, K, Cmp, Flt>`:** Standalone 2-level Chunked B-Tree (`BLOCK_TARGET = 128`, single-copy slot arena — zero `T: Clone` required).
   - Constructors: `Collection::new(get_id, compare)`, `Collection::with_filter(get_id, compare, filter)`
   - Mutations: `insert`, `upsert`, `upsert_many`, `update_in_place`, `delete`, `clear`
+  - `range(offset, limit)` borrows a sorted window and skips complete blocks. `iter_sorted()` traverses the index. `set_ordering(compare, filter)` installs new predicates and preserves view handles.
   - Queries & incremental views: `get`, `contains_key`, `len`, `indexed_len`, `top_k(k)`, `watch_top_k(k) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `view_items(id)`
+
+With the facade's `sync` and `collections` features, `SyncReactiveCollection::new(&scope, id, compare)` supports multi-writer updates, filtered queries, `top_k_signal(k)` and `range_signal(offset, limit)`. Edits copy the key index and share row payloads. The sorted index breaks ties by key.
+
+The [WASM bridge](../bridges/wasm/README.md) connects an existing Rust scope to `connectWasm(scope, peer)` from `@zwire/core/protocol/wasm`. The [React order book](../examples/wasm-orderbook/README.md) exercises both directions.
 
 ## 11. `zwire-protocol`
 
-- **Zero-dep RFC-8259 JSON Codec:** `WireValue::{Null, Bool, Int(i64), Float(f64), String(String), Array(Vec<WireValue>), Object(BTreeMap<String, WireValue>)}` with deterministic sorted-key `to_json()` and strict `from_json()` (`JsonError`), plus `WireCodec` trait (`bool`, `i64`, `u64`, `f64`, `String`, `Option<T>`, `Vec<T>`, `WireValue`). Both `i64` and `u64` outside `±(2^53 - 1)` emit decimal strings for lossless JS `BigInt` interop.
+- **Zero-dep RFC-8259 JSON Codec:** `WireValue::{Null, Bool, Int(i64), Float(f64), String(String), Array(Vec<WireValue>), Object(BTreeMap<String, WireValue>)}` with deterministic sorted-key `to_json()` and strict `from_json()` (`JsonError`), plus `WireCodec` trait (`bool`, 8–64-bit and pointer-sized signed/unsigned integers, `f32`, `f64`, `String`, `Option<T>`, `Vec<T>`, `BTreeMap<String, T>`, tuples of one to four items, and `WireValue`). Both `i64` and `u64` outside `±(2^53 - 1)` emit decimal strings for lossless JS `BigInt` interop.
+- Enable the `derive` feature for `#[derive(WireCodec)]` on concrete named-field structs. Use `#[wire(crate = zwire::protocol)]` with the facade. Incoming objects must contain each declared field, and may contain additional fields.
 - **Hydration:** `hydratable(&scope, key, initial)`, `register_hydratable`, `dehydrate(&scope)`, `dehydrate_json(&scope)`, `hydrate(&scope, state)`, `hydrate_json(&scope, json)`.
+- `sync_hydratable`, `sync_hydrate_json` and `sync_dehydrate_json` provide the same wire format on `SyncScope`. A checkpoint captures the committed values of all registered keys in one critical section before running codecs.
+- `create_thread_sync_bridge(&scope, adapter)` accepts a `ThreadSyncAdapter`. Writes from each thread coalesce at its outermost batch. The bridge serializes transport calls and rejects superseded revisions and recent duplicate transaction IDs.
+- `from_sync_external_source` polls unwatched snapshots and subscribes when watched. `attach_sync_inspector` observes commits, computations, flushes and errors. Commit callbacks run on the writer thread and carry per-atom base revisions for ordering.
 - **External Sources:** `from_external_source(&scope, source)` / `from_external_source_with_eq` implementing `ExternalSource<T>`.
 - **Sync Bridge:** `create_sync_bridge(&scope, adapter, SyncBridgeOptions)` -> RAII `SyncBridge` (`pending_count()`, `flush()`, `dispose()`); `StatePatch` (`PatchOrigin::{Local, Remote}`, `slice_to_json`, `vec_from_json`).
 - **Inspector:** `attach_inspector(&scope, InspectorHook) -> HookGuard` (`on_write`, `on_compute`, `on_flush`, `on_error`).
@@ -240,6 +308,8 @@ All 5 crates under `rust/crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]
 - **Cargo features:** `default = ["std", "sync", "core", "tx", "collections", "protocol"]`.
   - Pure `no_std + alloc` / `wasm32-unknown-unknown`: `default-features = false, features = ["core", "tx", "collections", "protocol"]`.
 - **`ReactiveCollection<T, K>`:** Bridges `zwire-collections` + `zwire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k)` with 1x/batch coalesced materialization and STM `Draft` compatibility.
+- `ReactiveCollection` also exposes `get_range`, `range_signal`, `iter_sorted`, `len_signal`, `indexed_len_signal`, `get_signal`, `has_signal`, and `set_ordering`. Reactive reconfiguration accepts new closure types. Index policy callbacks run against detached values. A competing callback write wins, and `try_upsert`, `try_upsert_many`, or `set_ordering` returns false for the superseded edit.
+- `TransactionalCollection::edit(|rows| ...)` and `optimistic(&mut layer, |rows| ...)` support grouped row upserts, updates and deletions. A draft intercepts `edit` within `draft.run`. Each edit clones the row map once, and each optimistic callback reruns on authoritative changes.
 - **`zwire::prelude::*`:** Ergonomic re-export of all enabled crates' primary types and functions.
 
 ---
@@ -250,7 +320,7 @@ All 5 crates under `rust/crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]
 
 - [`spec/protocol.md`](../spec/protocol.md) — normative wire format & hydration/sync rules
 - [`spec/wire.schema.json`](../spec/wire.schema.json) — JSON Schema for `HydratedState`, `StatePatch[]`, and `conformance.json`
-- [`spec/conformance.json`](../spec/conformance.json) — shared v2 test vectors executed identically by `ts/tests/conformance.test.ts` (Node V8 + Bun JSC) and `rust/crates/zwire/tests/conformance.rs`, covering:
+- [`spec/conformance.json`](../spec/conformance.json) — shared v3 test vectors for replay suppression, collection windows, and the cases below, executed identically by `ts/tests/conformance.test.ts` (Node V8 + Bun JSC) and `rust/crates/zwire/tests/conformance.rs`, covering:
   1. `optimisticRebaseCases`
   2. `stmDraftCases`
   3. `collectionTopKCases`

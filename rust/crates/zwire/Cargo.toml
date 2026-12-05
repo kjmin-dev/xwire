@@ -19,10 +19,11 @@ std = [
   "zwire-protocol?/std",
 ]
 core = ["dep:zwire-core"]
-sync = ["std", "core", "zwire-core/sync"]
+sync = ["std", "core", "zwire-core/sync", "zwire-tx?/sync", "zwire-protocol?/sync"]
 tx = ["core", "dep:zwire-tx"]
 collections = ["dep:zwire-collections"]
 protocol = ["core", "dep:zwire-protocol"]
+derive = ["protocol", "zwire-protocol/derive"]
 
 [dependencies]
 zwire-core = { path = "../zwire-core", version = "0.1.0", default-features = false, optional = true }

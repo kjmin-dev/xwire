@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { useDraft, useOptimistic, useCollectionTopK } from '@zwire/react/hooks';
+import { transactionFixture } from './adapters/transactions.ts';
 import fs from 'node:fs';
 import {
   StrictMode,
@@ -13,11 +15,12 @@ import { Window } from 'happy-dom';
 import { createScope, defaultScope, type Atom, type ReactiveScope } from '@zwire/core';
 import type { AtomNode, Link } from '../packages/core/src/core/internal.ts';
 import { dehydrate, hydratable, hydrate } from '@zwire/core/protocol';
-import { createOptimisticLayer } from '@zwire/core/tx';
+import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
 import {
   ScopeProvider,
   SelectorStabilizer,
+  useAtom,
   useAtomValue,
   useDeferredAtomValue,
   useDeferredSignal,
@@ -126,6 +129,29 @@ async function testClientHooksWithDom(): Promise<void> {
     const container = win.document.createElement('div');
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
+
+    const fixture = transactionFixture(createScope());
+    function Managed(): ReactElement {
+      const [value, set] = useAtom(fixture.count);
+      const layer = useOptimistic(createOptimisticLayer);
+      const draft = useDraft(createDraft);
+      const top = useCollectionTopK(fixture.rows, 1);
+      useInsertionEffect(() => fixture.expose({ layer, draft, set }), [layer, draft, set]);
+      return createElement('span', null, `${value}:${top.join()}`);
+    }
+    await act(async () => {
+      root.render(
+        createElement(
+          StrictMode,
+          null,
+          createElement(ScopeProvider, { scope: fixture.scope }, createElement(Managed)),
+        ),
+      );
+    });
+    await act(async () => fixture.exercise());
+    assert.strictEqual(container.textContent, '10:7');
+    await act(async () => root.render(null));
+    fixture.verifyUnmount();
 
     // 1) ScopeProvider, useStoreScope (default, nested, override), useSignal & batch coalescing
     const sc1 = createScope();

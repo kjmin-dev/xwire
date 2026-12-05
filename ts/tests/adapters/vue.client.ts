@@ -1,5 +1,8 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
+import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
+import { useDraft, useOptimistic, useCollectionTopK } from '@zwire/vue/hooks';
+import { transactionFixture } from './transactions.ts';
 import {
   createApp,
   createSSRApp,
@@ -9,6 +12,7 @@ import {
   isReactive,
   nextTick,
   ref,
+  shallowRef,
   watchEffect,
   type Component,
 } from 'vue';
@@ -46,9 +50,59 @@ const second = (): string => 'second';
 
 const diagnostics = captureDiagnostics();
 try {
+  const fixture = transactionFixture(createScope());
+  const managed = mountInto({
+    render: () =>
+      h(ScopeProvider, { scope: fixture.scope }, () =>
+        h(
+          defineComponent({
+            setup() {
+              const model = useAtom(fixture.count);
+              const top = useCollectionTopK(fixture.rows, 1);
+              fixture.expose({
+                layer: useOptimistic(createOptimisticLayer),
+                draft: useDraft(createDraft),
+                set: (value) => {
+                  model.value = value;
+                },
+              });
+              return () => h('span', `${model.value}:${top.value.join()}`);
+            },
+          }),
+        ),
+      ),
+  });
+  fixture.exercise();
+  await nextTick();
+  assert.strictEqual(managed.el.textContent, '10:7');
+  managed.unmount();
+  fixture.verifyUnmount();
+
   // 1) Scope resolution: default, ScopeProvider, provideScope(), app.provide(ScopeKey), override
   const sc1 = createScope();
   const sc2 = createScope();
+  const ownerScope = shallowRef(sc1);
+  const firstCount = sc1.atom(1);
+  const nextCount = sc2.atom(2);
+  let acquire!: () => ReturnType<typeof createOptimisticLayer>;
+  const TransactionProbe = defineComponent({
+    setup() {
+      acquire = useOptimistic(createOptimisticLayer);
+      return () => null;
+    },
+  });
+  const owned = mountInto({
+    render: () => h(ScopeProvider, { scope: ownerScope.value }, () => h(TransactionProbe)),
+  });
+  acquire().update(firstCount, (n) => n * 3);
+  ownerScope.value = sc2;
+  await nextTick();
+  assert.equal(firstCount.get(), 1);
+  acquire().update(nextCount, (n) => n * 3);
+  assert.equal(nextCount.get(), 6);
+  owned.unmount();
+  assert.equal(nextCount.get(), 2);
+
   const observed: ReactiveScope[] = [];
   const ScopeProbe = defineComponent({
     props: { override: { type: Object, default: undefined } },

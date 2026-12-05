@@ -16,3 +16,8 @@ std = []
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "collection_churn"
+harness = false
+required-features = ["std"]

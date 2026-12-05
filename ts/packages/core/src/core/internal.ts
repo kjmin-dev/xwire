@@ -23,7 +23,7 @@ import {
   type ScopeInstrumentation,
   type SubNode,
 } from './scope.ts';
-import type { ReactiveScope, WritableSignal } from './types.ts';
+import type { EqualityFn, ReactiveScope, WritableSignal } from './types.ts';
 
 export {
   AtomNode,
@@ -49,6 +49,10 @@ export {
   type ScopeInstrumentation,
   type SubNode,
 };
+
+export function valuesEqual<T>(eq: EqualityFn<T> | undefined, a: T, b: T): boolean {
+  return eq ? eq(a, b) : Object.is(a, b);
+}
 
 export interface LayerIntentRecord<T = any> {
   readonly layer: { readonly _seq: number };
@@ -109,7 +113,6 @@ export function endBatch(sc: ScopeImpl): void {
 export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
   declare baseVal: T;
   declare baseVer: number;
-  declare key: string | undefined;
   declare intents: LayerIntentRecord<T>[] | undefined;
   declare onValueChange: ((atom: AtomNode<T>, nextVal: T) => void) | undefined;
   declare onBaseChange: ((atom: AtomNode<T>, prevBase: T, nextBase: T) => void) | undefined;
@@ -119,7 +122,6 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
   constructor(atom: AtomNode<T>) {
     this.baseVal = atom._val;
     this.baseVer = atom._version;
-    this.key = undefined;
     this.intents = undefined;
     this.onValueChange = undefined;
     this.onBaseChange = undefined;
@@ -131,31 +133,27 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
     const prevBase = this.baseVal;
     const nextBase = typeof next === 'function' ? (next as (prev: T) => T)(prevBase) : next;
     const eq = atom._eq;
-    if (eq === undefined ? Object.is(prevBase, nextBase) : eq(prevBase, nextBase)) return;
+    if (valuesEqual(eq, prevBase, nextBase)) return;
+    const nextEffective = reduceIntents(nextBase, this.intents);
+    const changed = !valuesEqual(eq, atom._val, nextEffective);
     const prevVer = this.baseVer;
+    const sc = atom._scope;
+    const write = sc._inst?.onWrite;
+    const capturing = (sc as CaptureScope)[captureSlot]?.captures.length;
+    const notify = () => write?.(atom, prevBase, nextBase, prevVer);
+    // The settlement undo log needs the previous effective snapshot. External
+    // observers see both values published and may safely issue a nested write.
+    if (capturing) notify();
     this.baseVal = nextBase;
     this.baseVer = prevVer + 1;
-    const sc = atom._scope;
-    sc._inst?.onWrite?.(atom, prevBase, nextBase, prevVer);
-    const onBase = this.onBaseChange;
-    const sync = (): void => {
-      if (this.intents === undefined || this.intents.length === 0) {
-        applyAtomEffectiveValue(atom, nextBase);
-      } else {
-        recomputeAtomEffectiveValue(atom, this);
+    sc.batch(() => {
+      if (changed) publishEffective(atom, nextEffective);
+      try {
+        if (!capturing) notify();
+      } finally {
+        this.onBaseChange?.(atom, prevBase, nextBase);
       }
-    };
-    if (onBase === undefined) {
-      sync();
-      return;
-    }
-    sc._batchDepth++;
-    try {
-      sync();
-      onBase(atom, prevBase, nextBase);
-    } finally {
-      endBatch(sc);
-    }
+    });
   }
 }
 
@@ -177,9 +175,11 @@ export function getCommittedVersion(atom: AtomNode<any>): number {
 }
 
 export function applyAtomEffectiveValue<T>(atom: AtomNode<T>, nextEff: T): void {
-  const prevEff = atom._val;
-  const eq = atom._eq;
-  if (eq === undefined ? Object.is(prevEff, nextEff) : eq(prevEff, nextEff)) return;
+  if (valuesEqual(atom._eq, atom._val, nextEff)) return;
+  publishEffective(atom, nextEff);
+}
+
+function publishEffective<T>(atom: AtomNode<T>, nextEff: T): void {
   const ext = atom._ext;
   if (ext === undefined || ext.onValueChange === undefined) {
     emitAtom(atom, nextEff);
@@ -194,8 +194,10 @@ export function applyAtomEffectiveValue<T>(atom: AtomNode<T>, nextEff: T): void 
 }
 
 export function foldAtomIntents<T>(ext: SharedAtomExt<T>): T {
-  let val = ext.baseVal;
-  const intents = ext.intents;
+  return reduceIntents(ext.baseVal, ext.intents);
+}
+
+function reduceIntents<T>(val: T, intents: LayerIntentRecord<T>[] | undefined): T {
   if (intents !== undefined) {
     for (let i = 0; i < intents.length; i++) {
       val = intents[i]!.updater(val);
@@ -236,8 +238,7 @@ export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: 
   const ext = atom._ext as SharedAtomExt<T> | undefined;
   if (ext !== undefined) {
     const eq = atom._eq;
-    const baseSame =
-      eq === undefined ? Object.is(ext.baseVal, prevBase) : eq(ext.baseVal, prevBase);
+    const baseSame = valuesEqual(eq, ext.baseVal, prevBase);
     if (!baseSame) {
       ext.baseVal = prevBase;
       ext.baseVer++;
@@ -247,7 +248,7 @@ export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: 
   }
   const prevEff = atom._val;
   const eq = atom._eq;
-  if (eq === undefined ? Object.is(prevEff, prevBase) : eq(prevEff, prevBase)) {
+  if (valuesEqual(eq, prevEff, prevBase)) {
     syncRollbackEffects(atom, prevBaseVer);
     return;
   }
@@ -314,7 +315,7 @@ export function registerKeyedSignal<T>(
     if (hyd.size === 0) scope._hydrated = undefined;
     writeSignalBase(scope, sig, val);
   }
-  (scope._keyed ??= new Map()).set(key, sig);
+  scope.registerKey(key, sig);
 }
 
 export function resolveScope(scope?: ReactiveScope): ScopeImpl {
@@ -335,11 +336,19 @@ export interface WriteCaptureHandle {
   synced: boolean;
 }
 
-const _instMux = /* @__PURE__ */ new WeakMap<ScopeImpl, WriteCaptureHandle>();
+const captureSlot: unique symbol = /* @__PURE__ */ Symbol();
+type CaptureScope = ScopeImpl & { [captureSlot]?: WriteCaptureHandle };
+
+export function getBaseInstrumentation(sc: CaptureScope): ScopeInstrumentation | undefined {
+  const mux = sc[captureSlot];
+  return mux?.captures.length ? mux.base : sc._inst;
+}
 
 function syncProxy(mux: WriteCaptureHandle): void {
   const b = mux.base;
   const p = mux.proxy;
+  p.onOptimisticLayer = b?.onOptimisticLayer;
+  p.onCreate = b?.onCreate;
   p.onCompute = b?.onCompute;
   p.onFlush = b?.onFlush;
   p.onError = b?.onError;
@@ -347,10 +356,10 @@ function syncProxy(mux: WriteCaptureHandle): void {
 }
 
 export function setBaseInstrumentation(
-  sc: ScopeImpl,
+  sc: CaptureScope,
   inst: ScopeInstrumentation | undefined,
 ): void {
-  const mux = _instMux.get(sc);
+  const mux = sc[captureSlot];
   if (mux === undefined) {
     sc._inst = inst;
     return;
@@ -364,8 +373,8 @@ export function setBaseInstrumentation(
   }
 }
 
-export function pushWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): WriteCaptureHandle {
-  let mux = _instMux.get(sc);
+export function pushWriteCapture(sc: CaptureScope, capture: WriteCaptureFn): WriteCaptureHandle {
+  let mux = sc[captureSlot];
   if (mux === undefined) {
     const captures: WriteCaptureFn[] = [capture];
     const m: WriteCaptureHandle = {
@@ -388,7 +397,7 @@ export function pushWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): WriteC
         onError: undefined,
       },
     };
-    _instMux.set(sc, m);
+    Object.defineProperty(sc, captureSlot, { value: m });
     mux = m;
   } else {
     if (mux.captures.length === 0 && sc._inst !== mux.proxy) mux.base = sc._inst;

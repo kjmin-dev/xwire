@@ -50,6 +50,10 @@
       "types": "./dist/protocol/index.d.ts",
       "default": "./dist/protocol/index.js"
     },
+    "./protocol/transports": {
+      "types": "./dist/protocol/transports/index.d.ts",
+      "default": "./dist/protocol/transports/index.js"
+    },
     "./store": {
       "types": "./dist/store/index.d.ts",
       "default": "./dist/store/index.js"
@@ -57,6 +61,18 @@
     "./optics": {
       "types": "./dist/optics/index.d.ts",
       "default": "./dist/optics/index.js"
+    },
+    "./resource": {
+      "types": "./dist/resource/index.d.ts",
+      "default": "./dist/resource/index.js"
+    },
+    "./devtools": {
+      "types": "./dist/devtools/index.d.ts",
+      "default": "./dist/devtools/index.js"
+    },
+    "./protocol/wasm": {
+      "types": "./dist/protocol/wasm.d.ts",
+      "default": "./dist/protocol/wasm.js"
     },
     "./package.json": "./package.json"
   },

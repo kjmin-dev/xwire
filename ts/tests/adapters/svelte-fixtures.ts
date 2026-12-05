@@ -25,6 +25,18 @@ export function box(initial) {
 `;
 
 const COMPONENTS = {
+  Managed: `
+<script>
+  import { useAtom } from '$ADAPTER';
+  import { useDraft, useOptimistic, useCollectionTopK } from '$ADAPTER/hooks';
+  import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
+  let { count, rows, expose } = $props();
+  const model = useAtom(count);
+  const top = useCollectionTopK(rows, 1);
+  expose({ layer: useOptimistic(createOptimisticLayer), draft: useDraft(createDraft), set: (n) => { model.current = n; } });
+</script>
+<span>{model.current}:{top.current.join()}</span>
+`,
   ScopeProbe: `
 <script>
   import { useStoreScope } from '$ADAPTER';
@@ -34,11 +46,10 @@ const COMPONENTS = {
 `,
   Provider: `
 <script>
-  import { provideScope } from '$ADAPTER';
-  let { scope, Child, childProps = {} } = $props();
-  provideScope(scope);
+  import ScopeProvider from './ScopeProvider.js';
+  let { scope, activeScope, Child, childProps = {} } = $props();
 </script>
-<Child {...childProps} />
+<ScopeProvider scope={activeScope?.value ?? scope}><Child {...childProps} /></ScopeProvider>
 `,
   SignalView: `
 <script>
@@ -164,6 +175,15 @@ export async function loadFixtures(generate: 'client' | 'server', dev: boolean):
     const stateModule = await load(
       'state.svelte',
       compileModule(STATE_MODULE, { generate, dev, filename: 'state.svelte.js' }).js.code,
+    );
+
+    const provider = fs.readFileSync(
+      fileURLToPath(import.meta.resolve('@zwire/svelte/ScopeProvider.svelte')),
+      'utf8',
+    );
+    await load(
+      'ScopeProvider',
+      compile(provider, { generate, dev, filename: 'ScopeProvider.svelte' }).js.code,
     );
 
     const components = {} as Record<FixtureName, Component<any>>;

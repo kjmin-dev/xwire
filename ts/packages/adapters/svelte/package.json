@@ -31,8 +31,20 @@
   "sideEffects": false,
   "exports": {
     ".": {
+      "svelte": {
+        "types": "./dist/svelte.d.ts",
+        "default": "./dist/svelte.js"
+      },
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./ScopeProvider.svelte": {
+      "types": "./dist/provider.d.ts",
+      "default": "./dist/ScopeProvider.svelte"
+    },
+    "./hooks": {
+      "types": "./dist/hooks.d.ts",
+      "default": "./dist/hooks.js"
     },
     "./package.json": "./package.json"
   },

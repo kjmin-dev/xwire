@@ -25,14 +25,14 @@ export interface AtomRef<T> {
 const SCOPE_KEY: unique symbol = /* @__PURE__ */ Symbol('zwire.scope');
 
 /** Provides `scope` to every descendant of the current component (call during component init). */
-export function provideScope(scope: ReactiveScope): void {
-  setContext(SCOPE_KEY, scope);
+export function provideScope(scope: ReactiveScope | (() => ReactiveScope)): void {
+  setContext(SCOPE_KEY, typeof scope === 'function' ? scope : () => scope);
 }
 
 export function useStoreScope(override?: ReactiveScope): ReactiveScope {
   if (override !== undefined) return override;
   try {
-    return getContext<ReactiveScope | undefined>(SCOPE_KEY) ?? defaultScope;
+    return getContext<(() => ReactiveScope) | undefined>(SCOPE_KEY)?.() ?? defaultScope;
   } catch {
     // Outside component initialisation there is no context to read.
     return defaultScope;

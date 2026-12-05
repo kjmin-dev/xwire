@@ -1,6 +1,6 @@
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -18,7 +18,30 @@ use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 use crate::ssr::WireRegistry;
 use crate::wire::{JsonError, WireCodec, WireError, WireValue};
 
-const MAX_SENT_TX_IDS: usize = 64;
+pub(crate) const MAX_SENT_TX_IDS: usize = 64;
+
+/// Select distinct new transaction IDs before applying any patch from a delivery.
+pub(crate) fn accept_transactions(
+    received: &mut VecDeque<String>,
+    sent: &VecDeque<String>,
+    patches: &[StatePatch],
+) -> BTreeSet<String> {
+    let fresh: Vec<_> = patches
+        .iter()
+        .map(|patch| &patch.tx_id)
+        .filter(|id| !sent.contains(id) && !received.contains(id))
+        .collect();
+    let mut accepted = BTreeSet::new();
+    for id in fresh {
+        if accepted.insert(id.clone()) {
+            if received.len() == MAX_SENT_TX_IDS {
+                received.pop_front();
+            }
+            received.push_back(id.clone());
+        }
+    }
+    accepted
+}
 
 /// Origin of a [`StatePatch`], wire-compatible with `@zwire/core/protocol`'s `'local' | 'remote'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,9 +307,18 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         f
     } else {
         let seq = Rc::clone(&tx_seq);
+        #[cfg(feature = "std")]
+        let prefix = {
+            use core::hash::BuildHasher;
+            use std::hash::RandomState;
+            format!("rs_{:016x}", RandomState::new().hash_one(()))
+        };
+        // Embedded callers supply create_tx_id with a stable peer namespace.
+        #[cfg(not(feature = "std"))]
+        let prefix = "tx";
         Rc::new(move || {
             seq.update(|n| n + 1);
-            format!("tx_{}", seq.get())
+            format!("{prefix}_{}", seq.get())
         })
     };
 
@@ -383,20 +415,22 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         let sent_tx_ids = Rc::clone(&sent_tx_ids);
         let reg = Rc::clone(&reg);
 
-        adapter.subscribe(Box::new(move |patches: &[StatePatch]| {
-            if disposed.get() || patches.is_empty() {
+        let received = RefCell::new(VecDeque::new());
+        let apply = move |sc: &Scope, patches: &[StatePatch]| {
+            let accepted =
+                accept_transactions(&mut received.borrow_mut(), &sent_tx_ids.borrow(), patches);
+            if accepted.is_empty() {
                 return;
             }
-            let Some(sc) = weak_sc.upgrade() else {
-                return;
-            };
-
+            let failed = DropGuard::new(&accepted, |ids| {
+                received.borrow_mut().retain(|id| !ids.contains(id));
+            });
             sc.batch(|| {
                 let prev_applying = applying_remote.replace(true);
                 let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
 
                 for patch in patches {
-                    if sent_tx_ids.borrow().iter().any(|id| id == &patch.tx_id) {
+                    if !accepted.contains(&patch.tx_id) {
                         continue;
                     }
                     if let Some(f) = &filter
@@ -407,16 +441,16 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     let target = explicit_by_key
                         .get(&patch.key)
                         .copied()
-                        .or_else(|| find_keyed_atom(&sc, &patch.key));
+                        .or_else(|| find_keyed_atom(sc, &patch.key));
                     if let Some(id) = target {
                         reg.remove_pending(&patch.key);
-                        delete_hydrated_key(&sc, &patch.key);
+                        delete_hydrated_key(sc, &patch.key);
                         match reg.decode(id, &patch.value) {
-                            Ok(Some(typed_val)) => write_atom_base_raw(&sc, id, typed_val),
+                            Ok(Some(typed_val)) => write_atom_base_raw(sc, id, typed_val),
                             Ok(None) => {}
                             Err(err) => {
                                 report_error(
-                                    &sc,
+                                    sc,
                                     &format!(
                                         "zwire-protocol: remote patch decode error for key '{}': {err}",
                                         patch.key
@@ -430,6 +464,32 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     }
                 }
             });
+            DropGuard::dismiss(failed);
+        };
+        let receiving = Cell::new(false);
+        let inbox = RefCell::new(VecDeque::new());
+        adapter.subscribe(Box::new(move |patches: &[StatePatch]| {
+            if disposed.get() || patches.is_empty() {
+                return;
+            }
+            let Some(sc) = weak_sc.upgrade() else { return };
+            if receiving.replace(true) {
+                inbox.borrow_mut().push_back(patches.to_vec());
+                return;
+            }
+            let _guard = DropGuard::new((), |()| receiving.set(false));
+            if inbox.borrow().is_empty() {
+                apply(&sc, patches);
+            } else {
+                // A previous user callback unwound with further deliveries queued.
+                inbox.borrow_mut().push_back(patches.to_vec());
+            }
+            while !disposed.get() {
+                let Some(batch) = inbox.borrow_mut().pop_front() else {
+                    break;
+                };
+                apply(&sc, &batch);
+            }
         }))
     };
 

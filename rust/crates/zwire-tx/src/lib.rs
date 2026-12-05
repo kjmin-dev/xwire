@@ -9,6 +9,11 @@
 
 extern crate alloc;
 
+mod async_tx;
+pub use async_tx::run_optimistic;
+#[cfg(feature = "sync")]
+pub use async_tx::run_sync_optimistic;
+
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -25,6 +30,11 @@ use zwire_core::internal::{
     should_forward_captured_write, strip_layer_intents, with_draft, write_atom_base_raw,
 };
 use zwire_core::{Atom, CoreError, NodeId, Scope, Signal};
+
+#[cfg(feature = "sync")]
+mod sync_transactions;
+#[cfg(feature = "sync")]
+pub use sync_transactions::{SyncDraft, SyncOptimisticGuard, SyncOptimisticLayer, SyncSettlement};
 
 /// Base view mode for a speculative [`Draft`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

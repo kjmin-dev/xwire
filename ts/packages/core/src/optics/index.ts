@@ -107,7 +107,7 @@ export type DeepValue<T, P extends readonly (string | number)[]> = P extends rea
 const UNSET = /* @__PURE__ */ Symbol();
 const FOCUS_CACHE = /* @__PURE__ */ new WeakMap<
   WritableSignal<any>,
-  Map<string, FocusedSignal<any, any>>
+  Map<string, LensSignal<any, any>>
 >();
 const MAX_FOCUS_CACHE = 256;
 
@@ -349,55 +349,58 @@ function setAt<T>(root: T, path: readonly (string | number)[], val: unknown): T 
   return setRec(root, path, 0, val) as T;
 }
 
-class FocusedSignal<T extends object, V>
-  extends ComputedNode<V>
-  implements Atom<V>, LiftedWritableSignal<V>
-{
-  declare _rt: WritableSignal<T>;
-  declare _p: readonly (string | number)[];
+/** A pure bidirectional projection. set returns the updated source value. */
+export interface Lens<S, V> {
+  get(source: S): V;
+  set(source: S, value: V): S;
+}
 
-  constructor(scope: ScopeImpl, root: WritableSignal<T>, path: readonly (string | number)[]) {
-    super(scope, () => getAt(root.get(), path) as V);
+class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritableSignal<V> {
+  declare _rt: LiftedWritableSignal<S>;
+  declare _lens: Lens<S, V>;
+
+  constructor(root: WritableSignal<S>, projection: Lens<S, V>) {
+    super(resolveDepNode(root)?._scope ?? (defaultScope as ScopeImpl), () =>
+      projection.get(root.get()),
+    );
     this._rt = root;
-    this._p = path;
+    this._lens = projection;
   }
 
   set(next: V | ((prev: V) => V)): void {
-    const p = this._p;
-    this._rt.set((prevRoot: T) => {
-      const cur = getAt(prevRoot, p) as V;
-      const nextVal = typeof next === 'function' ? (next as (prev: V) => V)(cur) : next;
-      return setAt(prevRoot, p, nextVal);
-    });
+    if (typeof next === 'function') {
+      this._rt.set(this._projectUpdate(next as (prev: V) => V));
+    } else this.setValue(next);
   }
 
   setValue(value: V): void {
-    const p = this._p;
-    this._rt.set((prevRoot: T) => setAt(prevRoot, p, value));
+    this._rt.set((source) => this._lens.set(source, value));
   }
 
-  _lift(
-    updater: (prev: V) => V,
-  ): { atom: AtomNode<any>; updater: (prevRoot: any) => any } | undefined {
-    const p = this._p;
-    const liftUp = (prevRoot: T): T => setAt(prevRoot, p, updater(getAt(prevRoot, p) as V));
-    const r = this._rt;
-    if (r instanceof AtomNode) {
-      return { atom: r, updater: liftUp };
-    }
-    return (r as LiftedWritableSignal<T>)._lift?.(liftUp);
+  _projectUpdate(updater: (prev: V) => V): (source: S) => S {
+    return (source) => this._lens.set(source, updater(this._lens.get(source)));
+  }
+
+  _lift(updater: (prev: V) => V): { atom: AtomNode<any>; updater: (prev: any) => any } | undefined {
+    const update = this._projectUpdate(updater);
+    return this._rt instanceof AtomNode
+      ? { atom: this._rt, updater: update }
+      : this._rt._lift?.(update);
   }
 
   _rootSignal(): WritableSignal<any> {
-    const r = this._rt as LiftedWritableSignal<T>;
-    return typeof r._rootSignal === 'function' ? r._rootSignal() : r;
+    return this._rt._rootSignal?.() ?? this._rt;
   }
 
   _readFromRoot(rootVal: unknown): V {
-    const r = this._rt as LiftedWritableSignal<T>;
-    const parentVal = typeof r._readFromRoot === 'function' ? r._readFromRoot(rootVal) : rootVal;
-    return getAt(parentVal, this._p) as V;
+    return this._lens.get(
+      this._rt._readFromRoot ? this._rt._readFromRoot(rootVal) : (rootVal as S),
+    );
   }
+}
+
+export function lens<S, V>(root: WritableSignal<S>, projection: Lens<S, V>): Atom<V> {
+  return new LensSignal(root, projection);
 }
 
 export function focus<T extends object, const P extends DeepPath<T>>(
@@ -416,7 +419,7 @@ export function focus<T extends object, V = unknown>(
   let cache = FOCUS_CACHE.get(root);
   if (cache !== undefined) {
     const hit = cache.get(key);
-    if (hit !== undefined) return hit as FocusedSignal<T, V>;
+    if (hit !== undefined) return hit as LensSignal<T, V>;
   } else {
     cache = new Map();
     FOCUS_CACHE.set(root, cache);
@@ -431,9 +434,10 @@ export function focus<T extends object, V = unknown>(
     }
   }
 
-  const dep = resolveDepNode(root);
-  const sc = dep !== undefined ? dep._scope : (defaultScope as ScopeImpl);
-  const sig = new FocusedSignal<T, V>(sc, root, path);
+  const sig = new LensSignal<T, V>(root, {
+    get: (source) => getAt(source, path) as V,
+    set: (source, value) => setAt(source, path, value),
+  });
   cache.set(key, sig);
   return sig;
 }

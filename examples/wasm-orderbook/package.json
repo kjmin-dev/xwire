@@ -1,0 +1,5 @@
+{
+  "name": "zwire-example-wasm-orderbook",
+  "private": true,
+  "type": "module"
+}

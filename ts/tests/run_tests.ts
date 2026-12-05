@@ -37,6 +37,7 @@ import { test20CrossLanguageConformanceSpec } from './conformance.test.ts';
 import { test21DifferentialReactiveGraphFuzz } from './fuzz.test.ts';
 import { test22Vue3Adapter } from './vue.test.ts';
 import { test23Solid2Adapter } from './solid.test.ts';
+import { testCorePrimitives } from './core_primitives.test.ts';
 import { test24Svelte5Adapter } from './svelte.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
@@ -1762,6 +1763,11 @@ const SUITES: readonly Suite[] = [
     id: 24,
     name: 'Svelte 5: provideScope + useSignal + useAtom + useSelector + stores (SSR + hydration + client DOM)',
     fn: test24Svelte5Adapter,
+  },
+  {
+    id: 25,
+    name: 'Core child scopes, peek, lenses, resources and graph snapshots',
+    fn: testCorePrimitives,
   },
 ];
 

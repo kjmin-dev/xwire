@@ -1,6 +1,6 @@
 name: Release
 
-# Releases `@zwire/{core,react,vue,solid,svelte}` (npm) and the five `zwire*` crates (crates.io)
+# Releases `@zwire/{core,react,vue,solid,svelte}` (npm) and the `zwire*` crates (crates.io)
 # from a single tag matching every `ts/packages/{core,adapters/*}/package.json` and `rust/Cargo.toml`:
 #
 #   mise run release:changelog
@@ -120,6 +120,13 @@ jobs:
 
       - name: Verify cross-language example
         run: node ./examples/rust-ts-sync/run.ts
+
+      - uses: ./.github/actions/setup-wasm-bindgen
+
+      - name: Verify WASM bindings and React order book
+        run: |
+          node ./examples/wasm-orderbook/build.mjs
+          node ./examples/wasm-orderbook/smoke.mjs
 
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@v7
