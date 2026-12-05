@@ -4,7 +4,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import * as esbuild from 'esbuild';
+import { rolldown } from 'rolldown';
 
 import type {
   BenchScope,
@@ -1512,14 +1512,25 @@ function benchB9Collection50kUpdate(cand: CandidateModule) {
 
 async function benchB10BundleAndMemory(cand: CandidateModule) {
   const entryPath = path.resolve(BENCH_DIR, cand.coreEntryFile);
-  const built = await esbuild.build({
-    entryPoints: [entryPath],
-    bundle: true,
-    minify: true,
-    format: 'esm',
-    write: false,
+  const bundle = await rolldown({
+    input: entryPath,
+    cwd: BENCH_DIR,
+    treeshake: true,
+    resolve: {
+      modules: [path.join(BENCH_DIR, 'node_modules'), 'node_modules'],
+    },
   });
-  const code = built.outputFiles[0]!.contents;
+  let code: Buffer;
+  try {
+    const generated = await bundle.generate({
+      format: 'esm',
+      minify: true,
+      comments: false,
+    });
+    code = Buffer.from(generated.output[0]!.code, 'utf8');
+  } finally {
+    await bundle.close();
+  }
   const minifiedBytes = code.byteLength;
   const gzippedBytes = zlib.gzipSync(code, { level: 9 }).byteLength;
 
