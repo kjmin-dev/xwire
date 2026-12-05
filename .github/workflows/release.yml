@@ -140,7 +140,7 @@ jobs:
           VERSION: ${{ needs.verify-release.outputs.version }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          tarball="release-artifacts/xwire-core-${VERSION}.tgz"
+          tarball="./release-artifacts/xwire-core-${VERSION}.tgz"
           test -f "$tarball"
           if npm view "@xwire/core@${VERSION}" version >/dev/null 2>&1; then
             echo "@xwire/core@${VERSION} is already published on npm; skipping."
