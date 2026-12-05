@@ -8,5 +8,7 @@
 
 ## Toolchain & Verification
 
-- Runtime versions are pinned in `mise.toml` (`node`, `bun`).
-- Run `npm run check` (`oxfmt --check`, `oxlint` with `tsrs`, `tsrs` typecheck), `npm run typecheck:bench`, `npm run build`, `npm run verify:dist`, `npm run verify:dist:bun`, `npm test`, and `npm run test:bun` before committing or opening/updating a PR.
+- JavaScript/TypeScript runtime versions are pinned in `mise.toml` (`node`, `bun`), and the Rust workspace toolchain is pinned in `crates/rust-toolchain.toml` (`1.100.0`, Edition 2024).
+- Before committing or opening/updating a PR, run:
+  - TypeScript: `npm run check` (`oxfmt --check`, `oxlint` with `tsrs`, `tsrs` typecheck), `npm run typecheck:bench`, `npm run build`, `npm run verify:dist`, `npm run verify:dist:bun`, `npm test`, and `npm run test:bun`.
+  - Rust (`crates/`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-targets --all-features`, `cargo test --workspace --doc`, and `cargo check --workspace --target wasm32-unknown-unknown --no-default-features`.

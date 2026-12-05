@@ -1,0 +1,336 @@
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+use crate::Collection;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    id: u32,
+    score: i32,
+    active: bool,
+    tag: String,
+}
+
+fn mulberry32(state: &mut u32) -> u32 {
+    *state = state.wrapping_add(0x6D2B_79F5);
+    let mut t = (*state ^ (*state >> 15)).wrapping_mul(1 | *state);
+    t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(0x3D | t)) ^ t;
+    t ^ (t >> 14)
+}
+
+#[test]
+fn basic_filter_sort_and_deterministic_tie_break() {
+    let mut col = Collection::with_filter(
+        |r: &Row| r.id,
+        |a, b| b.score.cmp(&a.score),
+        |r: &Row| r.active,
+    );
+
+    col.upsert_many([
+        Row {
+            id: 3,
+            score: 100,
+            active: true,
+            tag: "c".into(),
+        },
+        Row {
+            id: 1,
+            score: 100,
+            active: true,
+            tag: "a".into(),
+        },
+        Row {
+            id: 2,
+            score: 100,
+            active: true,
+            tag: "b".into(),
+        },
+        Row {
+            id: 4,
+            score: 500,
+            active: false,
+            tag: "inactive".into(),
+        },
+        Row {
+            id: 5,
+            score: 200,
+            active: true,
+            tag: "leader".into(),
+        },
+    ]);
+
+    assert_eq!(col.len(), 5);
+    assert_eq!(col.indexed_len(), 4);
+
+    let top4: Vec<u32> = col.top_k_refs(4).into_iter().map(|r| r.id).collect();
+    assert_eq!(top4, vec![5, 1, 2, 3]); // score desc, tie-break by id asc
+}
+
+#[test]
+fn top_k_boundary_pruning_skips_irrelevant_updates() {
+    let mut col = Collection::new(|r: &Row| r.id, |a, b| b.score.cmp(&a.score));
+    col.upsert_many((0..500u32).map(|i| Row {
+        id: i,
+        score: i32::try_from(i).unwrap() * 10,
+        active: true,
+        tag: format!("r{i}"),
+    }));
+
+    let top5 = col.watch_top_k(5);
+    assert!(!col.is_view_dirty(top5));
+    let ids: Vec<u32> = col.view_items(top5).into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![499, 498, 497, 496, 495]);
+
+    // Update a row strictly outside Top-5 that stays outside Top-5 -> O(1) pruned!
+    col.upsert(Row {
+        id: 10,
+        score: 250,
+        active: true,
+        tag: "still-outside".into(),
+    });
+    assert!(
+        !col.is_view_dirty(top5),
+        "update outside Top-K boundary must be pruned"
+    );
+
+    // Delete a row strictly outside Top-5 -> O(1) pruned!
+    assert!(col.delete(&11).is_some());
+    assert!(
+        !col.is_view_dirty(top5),
+        "delete outside Top-K boundary must be pruned"
+    );
+
+    // Update a row outside Top-5 so it enters Top-5 -> marks dirty!
+    col.upsert(Row {
+        id: 10,
+        score: 9_999,
+        active: true,
+        tag: "new-leader".into(),
+    });
+    assert!(col.is_view_dirty(top5));
+    assert!(col.sync_view(top5));
+    let ids2: Vec<u32> = col.view_items(top5).into_iter().map(|r| r.id).collect();
+    assert_eq!(ids2, vec![10, 499, 498, 497, 496]);
+
+    // In-place payload update inside Top-5 (same score, different tag) -> marks dirty & changes!
+    col.mutate(&10, |r| r.tag = "updated-leader".to_string());
+    assert!(col.is_view_dirty(top5));
+    assert!(col.sync_view(top5));
+    assert_eq!(col.view_items(top5)[0].tag, "updated-leader");
+
+    // Deleting the exact boundary item (496) marks dirty and pulls in 495
+    assert!(col.delete(&496).is_some());
+    assert!(col.is_view_dirty(top5));
+    assert!(col.sync_view(top5));
+    let ids3: Vec<u32> = col.view_items(top5).into_iter().map(|r| r.id).collect();
+    assert_eq!(ids3, vec![10, 499, 498, 497, 495]);
+}
+
+#[test]
+fn non_clone_in_place_mutation_and_key_migration() {
+    struct NonCloneItem {
+        id: u32,
+        weight: i32,
+    }
+
+    let mut col = Collection::new(|x: &NonCloneItem| x.id, |a, b| b.weight.cmp(&a.weight));
+    col.insert(NonCloneItem { id: 1, weight: 10 });
+    col.insert(NonCloneItem { id: 2, weight: 20 });
+    col.insert(NonCloneItem { id: 3, weight: 30 });
+
+    let view = col.watch_top_k(2);
+    assert_eq!(
+        col.view_items(view)
+            .into_iter()
+            .map(|x| x.id)
+            .collect::<Vec<_>>(),
+        vec![3, 2]
+    );
+
+    // Mutate weight & migrate id 1 -> id 2 (displacing old id 2!)
+    assert!(col.mutate(&1, |x| {
+        x.id = 2;
+        x.weight = 100;
+    }));
+    assert!(!col.contains_key(&1));
+    assert_eq!(col.len(), 2);
+    assert!(col.sync_view(view));
+    assert_eq!(
+        col.view_items(view)
+            .into_iter()
+            .map(|x| (x.id, x.weight))
+            .collect::<Vec<_>>(),
+        vec![(2, 100), (3, 30)]
+    );
+}
+
+#[test]
+fn filtered_top_k_view_and_unwatch_generation_safety() {
+    let mut col = Collection::new(|r: &Row| r.id, |a, b| b.score.cmp(&a.score));
+    for i in 0..50u32 {
+        col.insert(Row {
+            id: i,
+            score: i32::try_from(i).unwrap(),
+            active: i % 2 == 0,
+            tag: String::new(),
+        });
+    }
+
+    let even_top3 = col.watch_top_k_filtered(3, |r| r.active);
+    let ids: Vec<u32> = col
+        .view_items(even_top3)
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids, vec![48, 46, 44]);
+
+    // Odd high score should not dirty the even-only view
+    col.insert(Row {
+        id: 99,
+        score: 999,
+        active: false,
+        tag: String::new(),
+    });
+    assert!(!col.is_view_dirty(even_top3));
+
+    // Even high score dirties it
+    col.insert(Row {
+        id: 100,
+        score: 1000,
+        active: true,
+        tag: String::new(),
+    });
+    assert!(col.is_view_dirty(even_top3));
+    assert!(col.sync_view(even_top3));
+    assert_eq!(
+        col.view_items(even_top3)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![100, 48, 46]
+    );
+
+    // Unwatch and verify stale TopKViewId cannot alias a newly created view
+    assert!(col.unwatch_top_k(even_top3));
+    assert!(!col.unwatch_top_k(even_top3));
+    let new_view = col.watch_top_k(2);
+    assert_ne!(even_top3, new_view);
+    assert!(!col.unwatch_top_k(even_top3));
+    assert_eq!(col.active_view_count(), 1);
+}
+
+#[test]
+fn randomized_parity_against_naive_filter_sort_with_block_splits_and_merges() {
+    let mut rng = 0xDEAD_BEEFu32;
+    let mut oracle: BTreeMap<u32, Row> = BTreeMap::new();
+    let mut col = Collection::with_filter(
+        |r: &Row| r.id,
+        |a, b| b.score.cmp(&a.score),
+        |r: &Row| r.active && r.score >= 300,
+    );
+
+    let v_top20 = col.watch_top_k(20);
+    let v_top5_even = col.watch_top_k_filtered(5, |r| r.id % 2 == 0);
+
+    // Seed 1,200 rows (forces multiple block splits > 256)
+    let mut initial = Vec::with_capacity(1200);
+    for id in 0..1200u32 {
+        let score = i32::try_from(mulberry32(&mut rng) % 1000).unwrap();
+        let active = (mulberry32(&mut rng) % 10) < 7;
+        let row = Row {
+            id,
+            score,
+            active,
+            tag: format!("init-{id}"),
+        };
+        oracle.insert(id, row.clone());
+        initial.push(row);
+    }
+    col.upsert_many(initial);
+    col.sync_dirty_views();
+
+    // 3,000 random inserts, updates, deletes, and filter flips
+    for step in 0..3000u32 {
+        let op = mulberry32(&mut rng) % 10;
+        let id = mulberry32(&mut rng) % 1500;
+        if op < 5 {
+            let row = Row {
+                id,
+                score: i32::try_from(mulberry32(&mut rng) % 1000).unwrap(),
+                active: (mulberry32(&mut rng) % 10) < 7,
+                tag: format!("s{step}"),
+            };
+            oracle.insert(id, row.clone());
+            col.upsert(row);
+        } else if op < 8 {
+            let new_score = i32::try_from(mulberry32(&mut rng) % 1000).unwrap();
+            let new_active = (mulberry32(&mut rng) % 10) < 7;
+            if let Some(r) = oracle.get_mut(&id) {
+                r.score = new_score;
+                r.active = new_active;
+                r.tag = format!("m{step}");
+            }
+            col.mutate(&id, |r| {
+                r.score = new_score;
+                r.active = new_active;
+                r.tag = format!("m{step}");
+            });
+        } else {
+            oracle.remove(&id);
+            col.delete(&id);
+        }
+
+        if step % 150 == 149 {
+            col.sync_dirty_views();
+            let mut expected: Vec<&Row> = oracle
+                .values()
+                .filter(|r| r.active && r.score >= 300)
+                .collect();
+            expected.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+
+            assert_eq!(col.len(), oracle.len());
+            assert_eq!(col.indexed_len(), expected.len());
+
+            let exp20: Vec<&Row> = expected.iter().take(20).copied().collect();
+            assert_eq!(col.view_items(v_top20), exp20);
+            assert_eq!(col.top_k_refs(20), exp20);
+
+            let exp5_even: Vec<&Row> = expected
+                .iter()
+                .copied()
+                .filter(|r| r.id % 2 == 0)
+                .take(5)
+                .collect();
+            assert_eq!(col.view_items(v_top5_even), exp5_even);
+        }
+    }
+
+    // Mass delete down to < 30 rows to exercise block merges (< BLOCK_MIN)
+    for id in 30..1500u32 {
+        oracle.remove(&id);
+        col.delete(&id);
+    }
+    col.sync_dirty_views();
+
+    let mut expected: Vec<&Row> = oracle
+        .values()
+        .filter(|r| r.active && r.score >= 300)
+        .collect();
+    expected.sort_by(|a, b| {
+        let ord = b.score.cmp(&a.score);
+        if ord == Ordering::Equal {
+            a.id.cmp(&b.id)
+        } else {
+            ord
+        }
+    });
+    assert_eq!(col.iter_sorted().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        col.view_items(v_top20),
+        expected.iter().take(20).copied().collect::<Vec<_>>()
+    );
+}

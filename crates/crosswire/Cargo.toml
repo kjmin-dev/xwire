@@ -1,0 +1,34 @@
+[package]
+name = "crosswire"
+description = "Zero-dependency, no_std-compatible transactional reactive state engine: scoped push-pull arena, rebaseable optimistic layers + STM drafts, exact incremental Top-K collections, and open @xwire/core wire protocols"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["std", "core", "sync", "tx", "collections", "protocol"]
+std = [
+  "crosswire-core?/std",
+  "crosswire-tx?/std",
+  "crosswire-collections?/std",
+  "crosswire-protocol?/std",
+]
+core = ["dep:crosswire-core"]
+sync = ["std", "core", "crosswire-core/sync"]
+tx = ["core", "dep:crosswire-tx"]
+collections = ["dep:crosswire-collections"]
+protocol = ["core", "dep:crosswire-protocol"]
+
+[dependencies]
+crosswire-core = { path = "../crosswire-core", version = "0.1.0", default-features = false, optional = true }
+crosswire-tx = { path = "../crosswire-tx", version = "0.1.0", default-features = false, optional = true }
+crosswire-collections = { path = "../crosswire-collections", version = "0.1.0", default-features = false, optional = true }
+crosswire-protocol = { path = "../crosswire-protocol", version = "0.1.0", default-features = false, optional = true }
+
+[lints]
+workspace = true

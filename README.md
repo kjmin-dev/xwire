@@ -270,6 +270,30 @@ Measured on Apple M1 (`darwin/arm64`) against real `@tanstack/store@0.11.3` (`ta
 
 ---
 
+## Native Rust Workspace (`crosswire`)
+
+This monorepo also includes a **zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`), Rust 1.100 (Edition 2024)** pure-Rust workspace under [`crates/`](crates/crosswire/README.md), sharing cross-language conformance vectors in [`spec/conformance.json`](spec/conformance.json) and wire-format parity with `@xwire/core/protocol` & `@xwire/core/ssr`:
+
+```text
+crates/
+├── crosswire/              # Umbrella facade crate + ReactiveCollection (feature-gated)
+├── crosswire-core/         # Zero-global generational arena Scope + Copy handles + deadlock-free SyncScope
+├── crosswire-tx/           # Rebaseable OptimisticLayer + RAII OptimisticGuard + atomic try_settle + STM Draft
+├── crosswire-collections/  # Standalone exact 2-level Chunked B-Tree + O(1) Top-K boundary pruning
+└── crosswire-protocol/     # Zero-dep JSON WireValue, out-of-order hydrate/dehydrate, ExternalSource, SyncBridge, Inspector
+```
+
+```bash
+cd crates
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-targets --all-features
+cargo test --workspace --doc
+cargo run -p crosswire --example orderbook_optimistic
+```
+
+---
+
 ## Development & Scripts
 
 Runtime versions (`node 26.14.0`, `bun 1.3.11`) are pinned in [`mise.toml`](mise.toml), and the TypeScript toolchain is powered by [Oxc](https://oxc.rs) (`tsrs`, `oxlint` with `tsrs` type-aware linting, and `oxfmt`). Running `npm install` automatically configures Git hooks in [`.githooks/`](.githooks) (`pre-commit`: format + lint, `pre-push`: full check + build + tests).

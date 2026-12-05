@@ -2,6 +2,8 @@ node_modules/
 bench/node_modules/
 dist/
 coverage/
+crates/target/
+crates/Cargo.lock
 .DS_Store
 *.log
 .probe_*

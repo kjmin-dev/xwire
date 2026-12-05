@@ -1,0 +1,172 @@
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use core::any::Any;
+use core::cell::RefCell;
+
+use crosswire_core::internal::{
+    AnyVal, delete_hydrated_key, find_keyed_atom, get_committed_val, get_or_init_scope_ext,
+    keyed_atoms, register_keyed_atom, write_atom_base_raw,
+};
+use crosswire_core::{Atom, NodeId, Scope};
+
+use crate::wire::{JsonError, WireCodec, WireError, WireValue};
+
+/// Deterministic JSON-compatible hydration payload (`Record<string, unknown>` in `@xwire/core/ssr`).
+pub type HydratedState = BTreeMap<String, WireValue>;
+
+type EncodeFn = Rc<dyn Fn(&dyn Any) -> WireValue>;
+type DecodeFn = Rc<dyn Fn(&WireValue) -> Result<AnyVal, WireError>>;
+
+pub(crate) struct WireRegistry {
+    encoders: RefCell<BTreeMap<NodeId, EncodeFn>>,
+    decoders: RefCell<BTreeMap<NodeId, DecodeFn>>,
+    pending_wire: RefCell<BTreeMap<String, WireValue>>,
+}
+
+impl WireRegistry {
+    pub(crate) fn for_scope(scope: &Scope) -> Rc<Self> {
+        get_or_init_scope_ext(scope, || Self {
+            encoders: RefCell::new(BTreeMap::new()),
+            decoders: RefCell::new(BTreeMap::new()),
+            pending_wire: RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    pub(crate) fn register_codec<T: WireCodec>(&self, id: NodeId) {
+        self.encoders.borrow_mut().insert(
+            id,
+            Rc::new(|any: &dyn Any| {
+                any.downcast_ref::<T>()
+                    .map_or(WireValue::Null, WireCodec::to_wire)
+            }),
+        );
+        self.decoders.borrow_mut().insert(
+            id,
+            Rc::new(|wire: &WireValue| {
+                let typed = T::from_wire(wire)?;
+                Ok(Rc::new(typed) as AnyVal)
+            }),
+        );
+    }
+
+    pub(crate) fn encode(&self, id: NodeId, val: &AnyVal) -> Option<WireValue> {
+        let enc = self.encoders.borrow().get(&id).map(Rc::clone)?;
+        Some(enc(&**val))
+    }
+
+    pub(crate) fn decode(&self, id: NodeId, wire: &WireValue) -> Result<Option<AnyVal>, WireError> {
+        let Some(dec) = self.decoders.borrow().get(&id).map(Rc::clone) else {
+            return Ok(None);
+        };
+        dec(wire).map(Some)
+    }
+
+    pub(crate) fn take_pending(&self, key: &str) -> Option<WireValue> {
+        self.pending_wire.borrow_mut().remove(key)
+    }
+
+    pub(crate) fn put_pending(&self, key: String, val: WireValue) {
+        self.pending_wire.borrow_mut().insert(key, val);
+    }
+
+    pub(crate) fn remove_pending(&self, key: &str) {
+        self.pending_wire.borrow_mut().remove(key);
+    }
+}
+
+/// Creates a keyed, hydratable [`Atom<T>`] bound to `key` inside `scope`.
+///
+/// If [`hydrate`] was already called with a payload containing `key`, the buffered value is
+/// immediately decoded and consumed (delete-on-consume), overriding `initial`.
+pub fn hydratable<T: WireCodec + PartialEq + 'static>(
+    scope: &Scope,
+    key: impl Into<String>,
+    initial: T,
+) -> Atom<T> {
+    let key = key.into();
+    let reg = WireRegistry::for_scope(scope);
+    let init_val = match reg.take_pending(&key) {
+        Some(wire) => T::from_wire(&wire).unwrap_or(initial),
+        None => initial,
+    };
+    let atom = scope.atom(init_val);
+    reg.register_codec::<T>(atom.id());
+    register_keyed_atom(scope, &key, atom.id());
+    atom
+}
+
+/// Registers an existing [`Atom<T>`] under `key` for hydration and sync protocols.
+pub fn register_hydratable<T: WireCodec + 'static>(
+    scope: &Scope,
+    atom: Atom<T>,
+    key: impl Into<String>,
+) {
+    let key = key.into();
+    let reg = WireRegistry::for_scope(scope);
+    reg.register_codec::<T>(atom.id());
+    if let Some(wire) = reg.take_pending(&key)
+        && let Ok(decoded) = T::from_wire(&wire)
+    {
+        write_atom_base_raw(scope, atom.id(), Rc::new(decoded));
+    }
+    register_keyed_atom(scope, &key, atom.id());
+}
+
+/// Serializes all keyed atoms' committed base values into a deterministic [`HydratedState`] map
+/// wire-compatible with `@xwire/core/ssr`'s `dehydrate()`.
+pub fn dehydrate(scope: &Scope) -> HydratedState {
+    let reg = WireRegistry::for_scope(scope);
+    let mut out = HydratedState::new();
+    for (key, id) in keyed_atoms(scope) {
+        if let Ok(committed) = get_committed_val(scope, id)
+            && let Some(wire) = reg.encode(id, &committed)
+        {
+            out.insert(key, wire);
+        }
+    }
+    out
+}
+
+/// Serializes [`dehydrate`] directly into compact JSON compatible with `@xwire/core/ssr`.
+pub fn dehydrate_json(scope: &Scope) -> String {
+    WireValue::Object(dehydrate(scope)).to_json()
+}
+
+/// Hydrates `scope` from a [`HydratedState`] snapshot inside a single batch.
+///
+/// Keys whose atoms are already registered update their committed base immediately (auto-rebasing
+/// any active optimistic layers). Unregistered keys are buffered out-of-order until
+/// [`hydratable`] registers them.
+pub fn hydrate(scope: &Scope, state: HydratedState) {
+    let reg = WireRegistry::for_scope(scope);
+    scope.batch(|| {
+        for (key, wire) in state {
+            if let Some(id) = find_keyed_atom(scope, &key) {
+                reg.remove_pending(&key);
+                delete_hydrated_key(scope, &key);
+                if let Ok(Some(typed_val)) = reg.decode(id, &wire) {
+                    write_atom_base_raw(scope, id, typed_val);
+                }
+            } else {
+                reg.put_pending(key, wire);
+            }
+        }
+    });
+}
+
+/// Parses a JSON object produced by `@xwire/core/ssr` (or [`dehydrate_json`]) and hydrates
+/// `scope`.
+pub fn hydrate_json(scope: &Scope, json: &str) -> Result<(), JsonError> {
+    let parsed = WireValue::from_json(json)?;
+    match parsed {
+        WireValue::Object(map) => {
+            hydrate(scope, map);
+            Ok(())
+        }
+        _ => Err(JsonError {
+            offset: 0,
+            message: "hydrated state JSON must be an object".to_string(),
+        }),
+    }
+}

@@ -1,0 +1,405 @@
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::cell::RefCell;
+
+use crate::internal::{dep_link_count, is_unwatched, is_watching, sub_link_count};
+use crate::{AtomOptions, Computed, CoreError, Scope};
+
+#[test]
+fn basic_atom_computed_subscribe_batch_and_untracked() {
+    let scope = Scope::new();
+    let a = scope.atom(1);
+    let b = scope.atom(10);
+    let prev_seen = Rc::new(RefCell::new(Vec::<Option<i32>>::new()));
+    let prev_seen_c = Rc::clone(&prev_seen);
+
+    let sum = scope.computed_with_prev(move |cx, prev: Option<&i32>| {
+        prev_seen_c.borrow_mut().push(prev.copied());
+        cx.get(a) + cx.get(b)
+    });
+
+    assert_eq!(scope.get(a), 1);
+    assert_eq!(scope.get(sum), 11);
+    assert_eq!(*prev_seen.borrow(), vec![None]);
+
+    let seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let seen_c = Rc::clone(&seen);
+    let mut sub = scope.subscribe(sum, move |v| seen_c.borrow_mut().push(*v));
+    assert!(seen.borrow().is_empty(), "subscribe must not fire eagerly");
+
+    scope.set(a, 2);
+    assert_eq!(scope.get(sum), 12);
+    assert_eq!(*seen.borrow(), vec![12]);
+    assert_eq!(*prev_seen.borrow(), vec![None, Some(11)]);
+
+    scope.update(a, |prev| prev + 3);
+    assert_eq!(scope.get(a), 5);
+    assert_eq!(scope.get(sum), 15);
+    assert_eq!(*seen.borrow(), vec![12, 15]);
+
+    // batch coalesces and returns inner value
+    let ret = scope.batch(|| {
+        scope.set(a, 10);
+        scope.set(b, 20);
+        "batch-result"
+    });
+    assert_eq!(ret, "batch-result");
+    assert_eq!(scope.get(sum), 30);
+    assert_eq!(*seen.borrow(), vec![12, 15, 30]);
+
+    sub.unsubscribe();
+    sub.unsubscribe(); // idempotent
+    scope.set(a, 100);
+    assert_eq!(*seen.borrow(), vec![12, 15, 30]);
+
+    // untracked read does not create dependency
+    let u = scope.atom(1);
+    let u_runs = Rc::new(Cell::new(0usize));
+    let u_runs_c = Rc::clone(&u_runs);
+    let cu = scope.computed(move |cx| {
+        u_runs_c.set(u_runs_c.get() + 1);
+        cx.get(a) + cx.untracked(|ucx| ucx.get(u))
+    });
+    let _sub_u = scope.subscribe(cu, |_| {});
+    assert_eq!(scope.get(cu), 101);
+    assert_eq!(u_runs.get(), 1);
+    scope.set(u, 999);
+    assert_eq!(u_runs.get(), 1);
+    assert_eq!(sub_link_count(&scope, u.id()), 0);
+}
+
+#[test]
+fn non_clone_zero_copy_with_and_rc_reads() {
+    struct Payload {
+        label: String,
+        count: usize,
+    }
+
+    let scope = Scope::new();
+    let atom = scope.atom_with(
+        Payload {
+            label: String::from("alpha"),
+            count: 3,
+        },
+        AtomOptions::new()
+            .equals(|a: &Payload, b: &Payload| a.label == b.label && a.count == b.count),
+    );
+    let len = scope.computed(move |cx| cx.with(atom, |p| p.label.len() + p.count));
+    assert_eq!(scope.get(len), 8);
+
+    // Re-entrant read inside `.with(...)` never panics with BorrowMutError
+    let combined = scope.with(atom, |p| p.count + scope.get(len));
+    assert_eq!(combined, 11);
+
+    let rc1 = scope.get_rc(atom);
+    let rc2 = scope.get_rc(atom);
+    assert!(Rc::ptr_eq(&rc1, &rc2));
+}
+
+#[test]
+fn deep_50_layer_diamond_glitch_free() {
+    let scope = Scope::new();
+    let root = scope.atom(1i64);
+    let mut cur_l: Computed<i64> = scope.computed(move |cx| cx.get(root) + 1);
+    let mut cur_r: Computed<i64> = scope.computed(move |cx| cx.get(root) + 1);
+
+    for _ in 0..49 {
+        let pl = cur_l;
+        let pr = cur_r;
+        let next_l = scope.computed(move |cx| {
+            let lv = cx.get(pl);
+            let rv = cx.get(pr);
+            assert_eq!(lv, rv, "glitch observed on left branch");
+            lv + 1
+        });
+        let next_r = scope.computed(move |cx| {
+            let lv = cx.get(pl);
+            let rv = cx.get(pr);
+            assert_eq!(lv, rv, "glitch observed on right branch");
+            rv + 1
+        });
+        cur_l = next_l;
+        cur_r = next_r;
+    }
+
+    let join = scope.computed(move |cx| {
+        let lv = cx.get(cur_l);
+        let rv = cx.get(cur_r);
+        assert_eq!(lv, rv, "glitch observed at join");
+        lv + rv
+    });
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen_c = Rc::clone(&seen);
+    let _sub = scope.subscribe(join, move |v| seen_c.borrow_mut().push(*v));
+    assert_eq!(scope.get(join), 102);
+
+    scope.set(root, 2);
+    scope.set(root, 10);
+    assert_eq!(*seen.borrow(), vec![104, 120]);
+}
+
+#[test]
+fn early_cutoff_suppresses_downstream_recomputation() {
+    let scope = Scope::new();
+    let n = scope.atom(1);
+    let parity = scope.computed(move |cx| cx.get(n) % 2);
+    let downstream_runs = Rc::new(Cell::new(0usize));
+    let dr = Rc::clone(&downstream_runs);
+    let label = scope.computed(move |cx| {
+        dr.set(dr.get() + 1);
+        if cx.get(parity) == 0 { "even" } else { "odd" }
+    });
+
+    let seen = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let seen_c = Rc::clone(&seen);
+    let _sub = scope.subscribe(label, move |v| seen_c.borrow_mut().push(*v));
+    assert_eq!(scope.get(label), "odd");
+    assert_eq!(downstream_runs.get(), 1);
+
+    // Same parity (1 -> 3 -> 5): downstream must NOT recompute!
+    scope.set(n, 3);
+    scope.set(n, 5);
+    assert_eq!(downstream_runs.get(), 1);
+    assert!(seen.borrow().is_empty());
+
+    // Parity changes (5 -> 6): downstream recomputes once!
+    scope.set(n, 6);
+    assert_eq!(downstream_runs.get(), 2);
+    assert_eq!(*seen.borrow(), vec!["even"]);
+}
+
+#[test]
+fn forward_only_unwatched_links_lazy_promotion_and_cascading_unwatch() {
+    let scope = Scope::new();
+    let a = scope.atom(1);
+    let c1 = scope.computed(move |cx| cx.get(a) * 2);
+    let c2 = scope.computed(move |cx| cx.get(c1) + 1);
+
+    // Unwatched reads create forward-only links (0 upstream sub links!)
+    assert_eq!(scope.get(c2), 3);
+    assert!(is_unwatched(&scope, c1.id()));
+    assert!(is_unwatched(&scope, c2.id()));
+    assert_eq!(sub_link_count(&scope, a.id()), 0);
+    assert_eq!(sub_link_count(&scope, c1.id()), 0);
+
+    // Subscribing lazily promotes the entire chain to bidirectional watched links
+    let sub = scope.subscribe(c2, |_| {});
+    assert!(is_watching(&scope, a.id()));
+    assert!(is_watching(&scope, c1.id()));
+    assert!(is_watching(&scope, c2.id()));
+    assert_eq!(sub_link_count(&scope, a.id()), 1);
+    assert_eq!(sub_link_count(&scope, c1.id()), 1);
+
+    // Dropping subscription cascades unwatch all the way upstream
+    drop(sub);
+    assert!(!is_watching(&scope, a.id()));
+    assert!(is_unwatched(&scope, c1.id()));
+    assert!(is_unwatched(&scope, c2.id()));
+    assert_eq!(sub_link_count(&scope, a.id()), 0);
+    assert_eq!(sub_link_count(&scope, c1.id()), 0);
+
+    // Still reads fresh while unwatched
+    scope.set(a, 10);
+    assert_eq!(scope.get(c2), 21);
+    assert_eq!(sub_link_count(&scope, a.id()), 0);
+}
+
+#[test]
+fn nested_reread_c1_a_c2_a_has_zero_duplicate_links() {
+    let scope = Scope::new();
+    let a = scope.atom(5);
+    let c2 = scope.computed(move |cx| cx.get(a) * 10);
+    let c1 = scope.computed(move |cx| cx.get(a) + cx.get(c2) + cx.get(a));
+
+    let _sub = scope.subscribe(c1, |_| {});
+    assert_eq!(scope.get(c1), 60);
+    assert_eq!(
+        dep_link_count(&scope, c1.id()),
+        2,
+        "C1 must have exactly 2 deps (a, c2)"
+    );
+    assert_eq!(
+        sub_link_count(&scope, a.id()),
+        2,
+        "a must have exactly 2 subs (c1, c2)"
+    );
+}
+
+#[test]
+fn dynamic_dependency_switching_trims_stale_links() {
+    let scope = Scope::new();
+    let toggle = scope.atom(true);
+    let left = scope.atom(10);
+    let right = scope.atom(20);
+    let derived = scope.computed(move |cx| {
+        if cx.get(toggle) {
+            cx.get(left)
+        } else {
+            cx.get(right)
+        }
+    });
+
+    let _sub = scope.subscribe(derived, |_| {});
+    assert_eq!(scope.get(derived), 10);
+    assert_eq!(sub_link_count(&scope, left.id()), 1);
+    assert_eq!(sub_link_count(&scope, right.id()), 0);
+
+    scope.set(toggle, false);
+    assert_eq!(scope.get(derived), 20);
+    assert_eq!(sub_link_count(&scope, left.id()), 0);
+    assert_eq!(sub_link_count(&scope, right.id()), 1);
+}
+
+#[test]
+fn cycle_detection_returns_err_and_recovers_cleanly() {
+    let scope = Scope::new();
+    let cell: Rc<RefCell<Option<Computed<i32>>>> = Rc::new(RefCell::new(None));
+    let cell_c = Rc::clone(&cell);
+
+    let cyclic = scope.computed(move |cx| {
+        let me = cell_c.borrow().expect("set before read");
+        match cx.try_get(me) {
+            Ok(v) => v + 1,
+            Err(CoreError::Cycle) => -999,
+            Err(_) => -1,
+        }
+    });
+    *cell.borrow_mut() = Some(cyclic);
+    assert_eq!(scope.get(cyclic), -999);
+
+    // Direct fallible cycle error check
+    let cell2: Rc<RefCell<Option<Computed<Result<i32, CoreError>>>>> = Rc::new(RefCell::new(None));
+    let cell2_c = Rc::clone(&cell2);
+    let direct_cycle = scope.computed(move |cx| {
+        let me = cell2_c.borrow().expect("set");
+        cx.try_get(me)?
+    });
+    *cell2.borrow_mut() = Some(direct_cycle);
+    assert_eq!(scope.get(direct_cycle), Err(CoreError::Cycle));
+}
+
+#[test]
+fn watched_and_unwatched_lifecycle_hooks_with_cleanup() {
+    let scope = Scope::new();
+    let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let e1 = Rc::clone(&events);
+    let e2 = Rc::clone(&events);
+
+    let a = scope.atom(0);
+    let _g1 = scope.on_watched(a, move || {
+        e1.borrow_mut().push("watched");
+        let e1_clean = Rc::clone(&e1);
+        Some(alloc::boxed::Box::new(move || {
+            e1_clean.borrow_mut().push("cleanup");
+        }))
+    });
+    let _g2 = scope.on_unwatched(a, move || {
+        e2.borrow_mut().push("unwatched");
+    });
+
+    let mut s1 = scope.subscribe(a, |_| {});
+    let mut s2 = scope.subscribe(a, |_| {});
+    assert_eq!(*events.borrow(), vec!["watched"]);
+    s1.unsubscribe();
+    assert_eq!(*events.borrow(), vec!["watched"]);
+    s2.unsubscribe();
+    assert_eq!(*events.borrow(), vec!["watched", "cleanup", "unwatched"]);
+}
+
+#[test]
+fn ssr_mode_isolates_scopes_and_silences_subscriptions() {
+    let ssr1 = Scope::ssr();
+    let ssr2 = Scope::ssr();
+    let a1 = ssr1.atom(1);
+    let a2 = ssr2.atom(2);
+    let fired = Rc::new(Cell::new(false));
+    let f_c = Rc::clone(&fired);
+    let _sub = ssr1.subscribe(a1, move |_| f_c.set(true));
+
+    ssr1.set(a1, 10);
+    assert_eq!(ssr1.get(a1), 10);
+    assert_eq!(ssr2.get(a2), 2);
+    assert!(!fired.get(), "SSR scope must never invoke subscribers");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn panicking_subscriber_does_not_poison_queue_or_skip_siblings() {
+    let scope = Scope::new();
+    let a = scope.atom(0);
+    let sibling_seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let s_c = Rc::clone(&sibling_seen);
+
+    let _bad = scope.subscribe(a, |v| {
+        assert!(*v != 1, "boom in subscriber 1");
+    });
+    let _good = scope.subscribe(a, move |v| {
+        s_c.borrow_mut().push(*v);
+    });
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scope.set(a, 1);
+    }));
+    assert!(res.is_err());
+    // Sibling subscriber STILL received 1!
+    assert_eq!(*sibling_seen.borrow(), vec![1]);
+
+    // Subsequent writes work cleanly (queue not poisoned!)
+    scope.set(a, 2);
+    assert_eq!(*sibling_seen.borrow(), vec![1, 2]);
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_multithreaded_concurrent_updates_and_reentrant_subscribers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    use crate::SyncScope;
+
+    let scope = SyncScope::new();
+    let a = scope.atom(0i64);
+    let b = scope.atom(0i64);
+    let sum = scope.computed(move |cx| cx.get(a) + cx.get(b));
+    let doubled = scope.computed(move |cx| cx.get(sum) * 2);
+
+    // Re-entrant subscriber reading `sum` inside callback must NEVER deadlock!
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let notif_c = Arc::clone(&notifications);
+    let sc_sub = scope.clone();
+    let _sub = scope.subscribe(doubled, move |v| {
+        assert_eq!(*v % 2, 0);
+        let _reentrant = sc_sub.get(sum);
+        notif_c.fetch_add(1, Ordering::Relaxed);
+    });
+
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let sc = scope.clone();
+        handles.push(thread::spawn(move || {
+            for i in 1..=100 {
+                if t % 2 == 0 {
+                    sc.set(a, i);
+                } else {
+                    sc.set(b, i);
+                }
+                let d = sc.get(doubled);
+                assert_eq!(d % 2, 0);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    assert!(notifications.load(Ordering::Relaxed) > 0);
+    // Once writers quiesce, derived graph must be 100% consistent with final atom values!
+    let final_sum = scope.get(a) + scope.get(b);
+    assert_eq!(scope.get(sum), final_sum);
+    assert_eq!(scope.get(doubled), final_sum * 2);
+}
