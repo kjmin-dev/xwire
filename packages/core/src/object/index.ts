@@ -32,6 +32,17 @@ export interface ObjectStore<T extends Record<string, any>> extends Atom<T> {
 const UNSET = /* @__PURE__ */ Symbol();
 const EMPTY_TARGET = /* @__PURE__ */ Object.create(null);
 
+function setKeyOnObj<T extends Record<string, any>>(
+  prev: T,
+  dk: string | symbol,
+  value: unknown,
+): T {
+  if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
+  const copy = { ...prev } as Record<PropertyKey, unknown>;
+  defineProp(copy, dk, value);
+  return copy as T;
+}
+
 function normKey(key: PropertyKey): string | symbol {
   return typeof key === 'string' || typeof key === 'symbol' ? key : String(key);
 }
@@ -297,6 +308,10 @@ class ObjectStoreImpl<T extends Record<string, any>>
     applyFullSet(this, next);
   }
 
+  _draftSetKey(prev: T, key: string | symbol, val: unknown): T {
+    return setKeyOnObj(prev, key, val);
+  }
+
   get(): T {
     const d = this._sc._draft;
     if (d !== undefined) return d.readStore(this);
@@ -328,12 +343,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
     const d = this._sc._draft;
     if (d !== undefined) {
       const dk = normKey(key);
-      d.writeStore(this, (prev) => {
-        if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
-        const copy = { ...prev } as Record<PropertyKey, unknown>;
-        defineProp(copy, dk, value);
-        return copy as T;
-      });
+      d.writeStore(this, (prev) => setKeyOnObj(prev, dk, value));
       return;
     }
     const k = normKey(key);
@@ -416,6 +426,8 @@ class ObjectStoreImpl<T extends Record<string, any>>
     const k = normKey(key);
     const atom = ensureKeyAtom(this, k, true) as AtomNode<T[K]>;
     const ext = ensureAtomExt(atom);
+    ext.storeParent = this;
+    ext.storeKey = k;
     if (ext.onValueChange === undefined) {
       ext.onValueChange = (_a, nextEff) => {
         syncFieldChange(this, k, nextEff);

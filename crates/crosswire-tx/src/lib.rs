@@ -20,7 +20,7 @@ use core::mem::DropGuard;
 use crosswire_core::internal::{
     AnyVal, DraftInterceptor, LayerIntentRecord, alloc_token, emit_captured_write,
     eval_computed_for_draft, get_committed_val, get_committed_ver, get_effective_val_and_ver,
-    is_external_node, poll_external_if_needed, pop_write_capture, push_layer_intent,
+    has_atom_ext, is_external_node, poll_external_if_needed, pop_write_capture, push_layer_intent,
     push_write_capture, recompute_atom_effective_value, restore_atom_snapshot,
     should_forward_captured_write, strip_layer_intents, with_draft, write_atom_base_raw,
 };
@@ -196,9 +196,13 @@ impl OptimisticLayer {
 
     /// Atomically strips this layer and applies `server_update` in a single zero-flicker batch.
     ///
+    /// No-op if the layer is already inactive (matching `@xwire/core/transactions`'s `settle()`).
     /// If `server_update` panics, every touched or written atom is atomically rolled back to its
     /// exact pre-settle base and effective snapshot.
     pub fn settle_with(&mut self, server_update: impl FnOnce()) {
+        if !self.active {
+            return;
+        }
         let Ok(()) = self.try_settle::<(), !>(|| {
             server_update();
             Ok(())
@@ -216,7 +220,7 @@ impl OptimisticLayer {
         server_update: impl FnOnce() -> Result<R, E>,
     ) -> Result<R, E> {
         if !self.active {
-            return server_update();
+            return atomic_writes(&self.scope, &[], None, server_update);
         }
         self.active = false;
         let touched = core::mem::take(&mut self.touched);
@@ -270,8 +274,12 @@ fn atomic_writes<R, E>(
                 {
                     let mut map = undo_cap.borrow_mut();
                     map.entry(id).or_insert_with(|| {
-                        let (pe, pev) = get_effective_val_and_ver(&sc_cap, id)
-                            .unwrap_or_else(|_| (Rc::clone(prev_base), prev_base_ver));
+                        let (pe, pev) = if has_atom_ext(&sc_cap, id) {
+                            get_effective_val_and_ver(&sc_cap, id)
+                                .unwrap_or_else(|_| (Rc::clone(prev_base), prev_base_ver))
+                        } else {
+                            (Rc::clone(prev_base), prev_base_ver)
+                        };
                         UndoEntry {
                             base_val: Rc::clone(prev_base),
                             base_ver: prev_base_ver,

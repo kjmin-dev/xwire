@@ -2,6 +2,7 @@ import {
   computed,
   customRef,
   defineComponent,
+  getCurrentScope,
   hasInjectionContext,
   inject,
   provide,
@@ -29,23 +30,35 @@ export interface ScopeProviderProps {
 /** Injection key carrying the active `ReactiveScope`; usable with `app.provide(ScopeKey, scope)`. */
 export const ScopeKey: InjectionKey<ReactiveScope> = /* @__PURE__ */ Symbol('xwire.scope');
 
+const SCOPE_GET: InjectionKey<(() => ReactiveScope) | undefined> = /* @__PURE__ */ Symbol();
+
 /** Provides `scope` to every descendant of the current component (call inside `setup()`). */
 export function provideScope(scope: ReactiveScope): void {
   provide(ScopeKey, scope);
+  provide(SCOPE_GET, undefined);
 }
 
 export const ScopeProvider: DefineSetupFnComponent<ScopeProviderProps> =
   /* @__PURE__ */ defineComponent(
     (props: ScopeProviderProps, { slots }) => {
       provide(ScopeKey, props.scope);
+      provide(SCOPE_GET, () => props.scope);
       return () => slots.default?.();
     },
     { name: 'ScopeProvider', props: ['scope'] },
   );
 
+function scopeSource(override?: ReactiveScope): MaybeRefOrGetter<ReactiveScope> {
+  return (
+    override ??
+    (hasInjectionContext()
+      ? (inject(SCOPE_GET, undefined) ?? inject(ScopeKey, defaultScope))
+      : defaultScope)
+  );
+}
+
 export function useStoreScope(override?: ReactiveScope): ReactiveScope {
-  if (override !== undefined) return override;
-  return hasInjectionContext() ? inject(ScopeKey, defaultScope) : defaultScope;
+  return toValue(scopeSource(override));
 }
 
 /** Resolves a possibly reactive source and strips any Vue proxy wrapped around the signal. */
@@ -55,27 +68,26 @@ function resolve<Sig extends object>(signal: MaybeRefOrGetter<Sig>): Sig {
 
 function bridge<T>(
   signal: MaybeRefOrGetter<ReadableSignal<T>>,
-  scope: ReactiveScope,
-  write: (value: T) => void,
+  scope: ReactiveScope | undefined,
+  write?: (value: T) => void,
 ): Ref<T> {
+  const sc = scopeSource(scope);
   return customRef<T>((track, trigger) => {
-    // Subscription lifetime follows the surrounding effect scope. During SSR component setup Vue
-    // stops this watcher right after its first run, so no subscription outlives the request.
-    watchEffect((onCleanup) => {
-      onCleanup(scope.subscribe(resolve(signal), trigger));
-    });
+    if (getCurrentScope()) {
+      watchEffect((onCleanup) => onCleanup(toValue(sc).subscribe(resolve(signal), trigger)), {
+        flush: 'sync',
+      });
+    }
     return {
       get(): T {
         track();
         return resolve(signal).get();
       },
-      set: write,
+      set(value: T): void {
+        write?.(value);
+      },
     };
   });
-}
-
-function readonlyWrite(): void {
-  // Read-only bridge: writes are ignored, matching Vue's `readonly()` runtime behavior.
 }
 
 /**
@@ -86,7 +98,7 @@ export function useSignal<T>(
   signal: MaybeRefOrGetter<ReadableSignal<T>>,
   scope?: ReactiveScope,
 ): Readonly<Ref<T>> {
-  return bridge(signal, useStoreScope(scope), readonlyWrite);
+  return bridge(signal, scope);
 }
 
 export const useAtomValue: typeof useSignal = useSignal;
@@ -96,7 +108,7 @@ export function useAtom<T>(
   signal: MaybeRefOrGetter<WritableSignal<T>>,
   scope?: ReactiveScope,
 ): Ref<T> {
-  return bridge(signal, useStoreScope(scope), (value) => {
+  return bridge(signal, scope, (value) => {
     resolve(signal).set(() => value);
   });
 }

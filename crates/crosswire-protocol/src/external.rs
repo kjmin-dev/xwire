@@ -72,8 +72,6 @@ where
             watch_live.set(false);
         });
         watch_live.set(true);
-        let snap = watch_src.get_snapshot();
-        update_external_silent(&sc_now, id, snap);
 
         let active_cb = Rc::clone(&active);
         let sc_cb = sc_watch.clone();
@@ -85,6 +83,8 @@ where
                 emit_external(&sc, id, next);
             }
         }));
+        let snap = watch_src.get_snapshot();
+        update_external_silent(&sc_now, id, snap);
 
         DropGuard::dismiss(reset);
         let live_clean = Rc::clone(&watch_live);

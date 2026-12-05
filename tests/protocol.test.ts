@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createScope, type Unsubscribe } from '../packages/core/src/index.ts';
 import type { AtomNode, Link, ScopeImpl } from '../packages/core/src/core/internal.ts';
-import { hydratable } from '../packages/core/src/ssr/index.ts';
+import { hydratable, hydrate } from '../packages/core/src/ssr/index.ts';
 import {
   StmConflictError,
   createDraft,
@@ -688,9 +688,109 @@ function testSettleInstrumentationPreservation(): void {
   assert.strictEqual((scE as ScopeImpl)._inst, undefined);
 }
 
-export function test17ProtocolAndInstrumentation(): void {
+async function testP0ProtocolRegressions(): Promise<void> {
+  // 1) fromExternalSource signal rejects runtime writes
+  {
+    const sc = createScope();
+    const ext = fromExternalSource(
+      { getSnapshot: () => 1, subscribe: () => () => {} },
+      { scope: sc },
+    ) as unknown as { set(v: number): void; setValue(v: number): void };
+    assert.throws(() => ext.set(2), TypeError);
+    assert.throws(() => ext.setValue(2), TypeError);
+  }
+
+  // 2) createSyncBridge cleans up instrumentation if adapter.subscribe throws
+  {
+    const sc = createScope();
+    assert.throws(() => {
+      createSyncBridge(sc, {
+        push: () => {},
+        subscribe: () => {
+          throw new Error('sub-init-boom');
+        },
+      });
+    }, /sub-init-boom/);
+    assert.strictEqual((sc as ScopeImpl)._inst, undefined);
+  }
+
+  // 3) hydrate() does NOT echo through SyncBridge, txId loopback echo is deduped,
+  //    async push rejection routes to onPushError (no unhandled rejection),
+  //    and attachInspector observes ObjectStore & DeepStore writes.
+  {
+    const sc = createScope();
+    const a = hydratable('a', 1, { scope: sc });
+    const obj = hydratable(createObjectStore(sc, { n: 1 }), 'obj');
+    const deep = hydratable(createDeepStore(sc, { nested: { k: 'x' } }), 'deep');
+
+    const pushed: StatePatch[][] = [];
+    const pushErrors: unknown[] = [];
+    let remoteCb: ((patches: readonly StatePatch[]) => void) | undefined;
+    let failPush = false;
+
+    const bridge = createSyncBridge(
+      sc,
+      {
+        push(patches) {
+          pushed.push([...patches]);
+          if (failPush) return Promise.reject(new Error('push-net-fail'));
+          return undefined;
+        },
+        subscribe(cb) {
+          remoteCb = cb;
+          return () => {
+            remoteCb = undefined;
+          };
+        },
+      },
+      {
+        onPushError: (err) => pushErrors.push(err),
+      },
+    );
+
+    const inspectorKeys: (string | undefined)[] = [];
+    const stopInsp = attachInspector(sc, {
+      onWrite: (ev) => inspectorKeys.push(ev.key),
+    });
+
+    // hydrate() must NOT push local patches through SyncBridge
+    hydrate(sc, { a: 5, obj: { n: 2 } });
+    assert.strictEqual(a.get(), 5);
+    assert.strictEqual(obj.get().n, 2);
+    assert.strictEqual(pushed.length, 0);
+
+    // attachInspector observes ObjectStore & DeepStore writes
+    obj.setKey('n', 3);
+    deep.setKey('nested', { k: 'y' });
+    assert.ok(inspectorKeys.includes('obj'));
+    assert.ok(inspectorKeys.includes('deep'));
+
+    // Loopback echo with same txId is ignored even after local overwrite
+    const lastBatch = pushed[pushed.length - 1]!;
+    const echoedTxId = lastBatch[0]!.txId;
+    a.set(10);
+    const aTxId = pushed[pushed.length - 1]![0]!.txId;
+    a.set(20);
+    remoteCb!([{ key: 'a', value: 10, origin: 'remote', txId: aTxId }]);
+    assert.strictEqual(a.get(), 20);
+    assert.ok(echoedTxId.length > 0);
+
+    // Async push rejection routed to onPushError cleanly
+    failPush = true;
+    a.set(30);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.strictEqual(pushErrors.length, 1);
+    assert.match(String(pushErrors[0]), /push-net-fail/);
+
+    stopInsp();
+    bridge.dispose();
+  }
+}
+
+export async function test17ProtocolAndInstrumentation(): Promise<void> {
   testFromExternalSource();
   testCreateSyncBridge();
   testAttachInspectorAndErrorSources();
   testSettleInstrumentationPreservation();
+  await testP0ProtocolRegressions();
 }

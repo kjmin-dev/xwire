@@ -265,3 +265,86 @@ fn optimistic_layer_update_reverts_cleanly_after_subscriber_panic() {
     layer.revert();
     assert_eq!(scope.get(a), 0);
 }
+
+#[test]
+fn failed_try_settle_rollback_avoids_aba_collision_and_preserves_zero_flicker() {
+    let scope = Scope::new();
+    let x = scope.atom(10i32);
+    let other = scope.atom(1i32);
+    let derived = scope.computed(move |cx| cx.get(x) * 2);
+    assert_eq!(scope.get(derived), 20);
+
+    let x_seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let x_seen_c = Rc::clone(&x_seen);
+    let _sub = scope.subscribe(x, move |v| x_seen_c.borrow_mut().push(*v));
+
+    let mut layer = OptimisticLayer::new(&scope);
+    layer.update(other, |v| v + 1);
+
+    let res: Result<(), &'static str> = layer.try_settle(|| {
+        scope.set(x, 999);
+        assert_eq!(scope.get(derived), 1998);
+        Err("abort")
+    });
+    assert_eq!(res, Err("abort"));
+    assert_eq!(scope.get(x), 10);
+    assert_eq!(
+        scope.get(derived),
+        20,
+        "rollback version must remain strictly monotonic to prevent ABA stale reads"
+    );
+    assert!(
+        x_seen.borrow().is_empty(),
+        "direct subscriber on rolled-back atom must see zero flicker"
+    );
+}
+
+#[test]
+fn inactive_layer_settle_with_is_noop_and_try_settle_rolls_back_atomically() {
+    let scope = Scope::new();
+    let a = scope.atom(10i32);
+    let mut layer = OptimisticLayer::new(&scope);
+    layer.update(a, |v| v + 5);
+    layer.revert();
+    assert!(!layer.is_active());
+
+    let mut ran = false;
+    layer.settle_with(|| {
+        ran = true;
+        scope.set(a, 99);
+    });
+    assert!(!ran, "settle_with on inactive layer must be a no-op");
+    assert_eq!(scope.get(a), 10);
+
+    let res: Result<(), &'static str> = layer.try_settle(|| {
+        scope.set(a, 99);
+        Err("inactive-boom")
+    });
+    assert_eq!(res, Err("inactive-boom"));
+    assert_eq!(
+        scope.get(a),
+        10,
+        "try_settle on inactive layer must still roll back atomically on Err"
+    );
+}
+
+#[test]
+fn try_settle_rolls_back_plain_atom_attached_to_optimistic_layer_mid_closure() {
+    let scope = Scope::new();
+    let plain = scope.atom(10i32);
+    let other = scope.atom(1i32);
+
+    let mut l1 = OptimisticLayer::new(&scope);
+    l1.update(other, |v| v + 1);
+    let mut l2 = OptimisticLayer::new(&scope);
+
+    let res: Result<(), &'static str> = l1.try_settle(|| {
+        scope.set(plain, 20);
+        l2.update(plain, |v| v + 5);
+        Err("rollback-plain")
+    });
+    assert_eq!(res, Err("rollback-plain"));
+    assert_eq!(scope.get(plain), 15);
+    l2.revert();
+    assert_eq!(scope.get(plain), 10);
+}

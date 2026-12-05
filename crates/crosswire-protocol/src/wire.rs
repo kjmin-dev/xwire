@@ -4,6 +4,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_SAFE_JSON_ABS: u64 = 1 << 53;
+
 /// Language-neutral JSON-compatible value used for hydration snapshots and [`crate::StatePatch`]
 /// payloads shared with `@xwire/core`.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,14 +104,32 @@ impl WireCodec for bool {
 }
 
 impl WireCodec for i64 {
-    #[inline]
     fn to_wire(&self) -> WireValue {
-        WireValue::Int(*self)
+        // Preserve all bits across JavaScript JSON.parse / JSON.stringify.
+        if self.unsigned_abs() < MAX_SAFE_JSON_ABS {
+            WireValue::Int(*self)
+        } else {
+            let mut buf = fmt::NumBuffer::new();
+            WireValue::String(self.format_into(&mut buf).to_owned())
+        }
     }
-    #[inline]
+
     fn from_wire(value: &WireValue) -> Result<Self, WireError> {
         match value {
             WireValue::Int(i) => Ok(*i),
+            WireValue::String(s) if is_signed_decimal(s) => {
+                s.parse().map_err(|_| WireError::OutOfRange)
+            }
+            WireValue::Float(f) if f.is_finite() && f % 1.0 == 0.0 => {
+                // Reject floats outside exact i64 range (e.g. 2^63 rounds to i64::MAX on `as i64`).
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "finiteness and exact bounds checked via i128"
+                )]
+                let integer = *f as i128;
+                Self::try_from(integer).map_err(|_| WireError::OutOfRange)
+            }
+            WireValue::Float(_) => Err(WireError::OutOfRange),
             _ => Err(WireError::TypeMismatch { expected: "i64" }),
         }
     }
@@ -142,13 +163,17 @@ impl WireCodec for u64 {
     fn from_wire(value: &WireValue) -> Result<Self, WireError> {
         match value {
             WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
-            WireValue::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+            WireValue::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
                 s.parse().map_err(|_| WireError::OutOfRange)
             }
             // Older senders encoded the upper half of the range as a float.
             // Widen before range checking to reject a rounded u64::MAX (2^64).
-            WireValue::Float(f) if *f >= 0.0 && f % 1.0 == 0.0 => {
-                #[expect(clippy::cast_sign_loss, reason = "range checked above")]
+            WireValue::Float(f) if f.is_finite() && *f >= 0.0 && f % 1.0 == 0.0 => {
+                #[expect(
+                    clippy::cast_sign_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "finiteness, non-negativity, and integrality checked above"
+                )]
                 let integer = *f as u128;
                 Self::try_from(integer).map_err(|_| WireError::OutOfRange)
             }
@@ -317,43 +342,70 @@ impl WireValue {
     }
 
     fn write_json(&self, out: &mut String) {
-        match self {
-            Self::Null => out.push_str("null"),
-            Self::Bool(true) => out.push_str("true"),
-            Self::Bool(false) => out.push_str("false"),
-            Self::Int(i) => {
-                let mut buf = fmt::NumBuffer::new();
-                out.push_str(i.format_into(&mut buf));
-            }
-            Self::Float(f) => {
-                if f.is_finite() {
-                    let _ = write!(out, "{f}");
-                } else {
-                    out.push_str("null");
-                }
-            }
-            Self::String(s) => write_json_string(s, out),
-            Self::Array(arr) => {
-                out.push('[');
-                for (i, item) in arr.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write_json(out);
-                }
-                out.push(']');
-            }
-            Self::Object(map) => {
-                out.push('{');
-                for (i, (k, v)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
+        enum Frame<'a> {
+            Value(&'a WireValue),
+            Comma,
+            Key(&'a str),
+            CloseArray,
+            CloseObject,
+        }
+
+        let mut stack = Vec::new();
+        stack.push(Frame::Value(self));
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Comma => out.push(','),
+                Frame::Key(k) => {
                     write_json_string(k, out);
                     out.push(':');
-                    v.write_json(out);
                 }
-                out.push('}');
+                Frame::CloseArray => out.push(']'),
+                Frame::CloseObject => out.push('}'),
+                Frame::Value(val) => match val {
+                    Self::Null => out.push_str("null"),
+                    Self::Bool(true) => out.push_str("true"),
+                    Self::Bool(false) => out.push_str("false"),
+                    Self::Int(i) => {
+                        let mut buf = fmt::NumBuffer::new();
+                        out.push_str(i.format_into(&mut buf));
+                    }
+                    Self::Float(f) => {
+                        if !f.is_finite() {
+                            out.push_str("null");
+                        } else if *f == 0.0 {
+                            out.push_str("0.0");
+                        } else {
+                            let start = out.len();
+                            let _ = write!(out, "{f}");
+                            if !out[start..].contains(['.', 'e', 'E']) {
+                                out.push_str(".0");
+                            }
+                        }
+                    }
+                    Self::String(s) => write_json_string(s, out),
+                    Self::Array(arr) => {
+                        out.push('[');
+                        stack.push(Frame::CloseArray);
+                        for (i, item) in arr.iter().enumerate().rev() {
+                            stack.push(Frame::Value(item));
+                            if i > 0 {
+                                stack.push(Frame::Comma);
+                            }
+                        }
+                    }
+                    Self::Object(map) => {
+                        out.push('{');
+                        stack.push(Frame::CloseObject);
+                        for (i, (k, v)) in map.iter().enumerate().rev() {
+                            stack.push(Frame::Value(v));
+                            stack.push(Frame::Key(k));
+                            if i > 0 {
+                                stack.push(Frame::Comma);
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -363,6 +415,7 @@ impl WireValue {
         let mut parser = JsonParser {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let val = parser.parse_value()?;
         parser.skip_ws();
@@ -371,6 +424,11 @@ impl WireValue {
         }
         Ok(val)
     }
+}
+
+fn is_signed_decimal(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn write_json_string(s: &str, out: &mut String) {
@@ -396,6 +454,7 @@ fn write_json_string(s: &str, out: &mut String) {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl JsonParser<'_> {
@@ -580,50 +639,95 @@ impl JsonParser<'_> {
         let f = slice
             .parse::<f64>()
             .map_err(|_| self.err("invalid float literal"))?;
+        if !f.is_finite() {
+            return Err(self.err("number out of f64 range"));
+        }
         Ok(WireValue::Float(f))
     }
 
     fn parse_array(&mut self) -> Result<WireValue, JsonError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err("maximum JSON nesting depth exceeded"));
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut out = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(WireValue::Array(out));
         }
         loop {
-            out.push(self.parse_value()?);
+            let item = match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
+            out.push(item);
             self.skip_ws();
             match self.bump() {
                 Some(b',') => {}
-                Some(b']') => return Ok(WireValue::Array(out)),
-                _ => return Err(self.err("expected ',' or ']' in array")),
+                Some(b']') => {
+                    self.depth -= 1;
+                    return Ok(WireValue::Array(out));
+                }
+                _ => {
+                    self.depth -= 1;
+                    return Err(self.err("expected ',' or ']' in array"));
+                }
             }
         }
     }
 
     fn parse_object(&mut self) -> Result<WireValue, JsonError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err("maximum JSON nesting depth exceeded"));
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(WireValue::Object(map));
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = match self.parse_string() {
+                Ok(k) => k,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
             self.skip_ws();
             if self.bump() != Some(b':') {
+                self.depth -= 1;
                 return Err(self.err("expected ':' after object key"));
             }
-            let val = self.parse_value()?;
+            let val = match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
             map.insert(key, val);
             self.skip_ws();
             match self.bump() {
                 Some(b',') => {}
-                Some(b'}') => return Ok(WireValue::Object(map)),
-                _ => return Err(self.err("expected ',' or '}' in object")),
+                Some(b'}') => {
+                    self.depth -= 1;
+                    return Ok(WireValue::Object(map));
+                }
+                _ => {
+                    self.depth -= 1;
+                    return Err(self.err("expected ',' or '}' in object"));
+                }
             }
         }
     }

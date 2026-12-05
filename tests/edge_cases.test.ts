@@ -1277,6 +1277,324 @@ function testP1LifecycleEffectsAndGuards(): void {
   }
 }
 
+function testP0CoreStoreAndTxRegressions(): void {
+  // 1) Single-root `_r` / `_rv` stale-read regression (Path 1: watched -> unwatched dep expansion)
+  {
+    const sc = createScope();
+    const flag = sc.atom(true);
+    const b = sc.atom(10);
+    const c = sc.computed(() => (flag.get() ? 1 : b.get()));
+    assert.strictEqual(c.get(), 1); // unwatched: caches _r = flag
+    const stop = c.subscribe(() => {});
+    flag.set(false); // watched: expands deps to [flag, b]
+    assert.strictEqual(c.get(), 10);
+    stop(); // unwatched: must clear stale _r
+    assert.strictEqual(c.get(), 10);
+    b.set(999);
+    assert.strictEqual(c.get(), 999);
+  }
+
+  // 2) Single-root `_r` / `_rv` stale-read regression (Path 2: pure unwatched transitive multi-root)
+  {
+    const sc = createScope();
+    const a = sc.atom(1);
+    const b = sc.atom(1);
+    const c1 = sc.computed(() => (a.get() > 0 ? 1 : b.get()));
+    const c2 = sc.computed(() => c1.get());
+    assert.strictEqual(c2.get(), 1); // c1._r = a, c2._r = a
+    a.set(0);
+    assert.strictEqual(c1.get(), 1); // c1 expands to [a, b] with early cutoff (version unchanged)
+    assert.strictEqual(c2.get(), 1); // pullSlow must NOT refresh stale c2._r = a
+    b.set(999);
+    assert.strictEqual(c2.get(), 999);
+  }
+
+  // 3) Rollback ABA version collision: unwatched computed read mid-failed-settle must never go stale
+  {
+    const sc = createScope();
+    const a = sc.atom(1);
+    const b = sc.atom(10);
+    const cb = sc.computed(() => b.get() * 2);
+    const seenB: number[] = [];
+    const stopB = b.subscribe((v) => seenB.push(v));
+
+    const layer = createOptimisticLayer(sc);
+    layer.update(a, (v) => v + 1);
+    assert.throws(() => {
+      layer.settle(() => {
+        b.set(30);
+        assert.strictEqual(cb.get(), 60); // reads speculative value at bumped version
+        throw new Error('settle-abort');
+      });
+    }, /settle-abort/);
+
+    // Direct subscriber must observe zero flicker on rollback
+    assert.deepStrictEqual(seenB, []);
+    assert.strictEqual(b.get(), 10);
+    assert.strictEqual(cb.get(), 20);
+
+    // Subsequent normal write must advance past all prior versions (zero ABA collision)
+    b.set(99);
+    assert.strictEqual(cb.get(), 198);
+    assert.deepStrictEqual(seenB, [99]);
+    stopB();
+  }
+
+  // 4) propagate() F_ERROR diamond recovery stays O(V+E), never exponential O(2^D)
+  {
+    const sc = createScope();
+    const src = sc.atom(1);
+    const flaky = sc.computed(() => {
+      const v = src.get();
+      if (v === 0) throw new Error('boom');
+      return v;
+    });
+    let left = flaky;
+    let right = flaky;
+    for (let i = 0; i < 32; i++) {
+      const l = left;
+      const r = right;
+      left = sc.computed(() => l.get() + r.get() - r.get());
+      right = sc.computed(() => r.get() + l.get() - l.get());
+    }
+    const tail = sc.computed(() => left.get() + right.get());
+    const seen: number[] = [];
+    const stop = tail.subscribe((v) => seen.push(v));
+    assert.throws(() => src.set(0), /boom/);
+    src.set(5);
+    assert.strictEqual(tail.get(), 10);
+    assert.deepStrictEqual(seen, [10]);
+    stop();
+  }
+
+  // 5) Throwing onUnwatched hooks & self-unregistering onWatched hooks never corrupt/leak links
+  {
+    const sc = createScope();
+    const a = sc.atom(1);
+    const b = sc.atom(2);
+    let watchedOrder: string[] = [];
+    let stopW1!: () => void;
+    stopW1 = onWatched(a, () => {
+      watchedOrder.push('w1');
+      stopW1();
+    });
+    const stopW2 = onWatched(a, () => {
+      watchedOrder.push('w2');
+    });
+    const stopA = a.subscribe(() => {});
+    assert.deepStrictEqual(watchedOrder, ['w1', 'w2']);
+    stopA();
+    stopW2();
+
+    // Throwing onUnwatched on dep `a` must still unlink sibling dep `b` and fire comp's own hook
+    const flag = sc.atom(true);
+    let compUnwatched = false;
+    const stopBadA = onUnwatched(a, () => {
+      throw new Error('unwatch-a-boom');
+    });
+    const c = sc.computed(() => (flag.get() ? a.get() + b.get() : 42), {
+      onUnwatched: () => {
+        compUnwatched = true;
+      },
+    });
+    const stopC = c.subscribe(() => {});
+    assert.throws(() => stopC(), /unwatch-a-boom/);
+    assert.strictEqual(subLinkCount(a), 0);
+    assert.strictEqual(subLinkCount(b), 0);
+    assert.strictEqual(compUnwatched, true);
+
+    // Dynamic dep drop throwing onUnwatched must still commit new value & unlink remaining stale deps
+    const stopC2 = c.subscribe(() => {});
+    assert.throws(() => flag.set(false), /unwatch-a-boom/);
+    assert.strictEqual(c.get(), 42);
+    assert.strictEqual(subLinkCount(a), 0);
+    assert.strictEqual(subLinkCount(b), 0);
+    stopC2();
+    stopBadA();
+  }
+
+  // 6) ObjectStore.set(updater) passes committed base & syncFieldChange re-entrancy stays consistent
+  {
+    const sc = createScope();
+    const store = createObjectStore(sc, { count: 1, name: 'ada' });
+    const countField = store.field('count');
+    const layer = createOptimisticLayer(sc);
+    layer.update(countField, (n) => n + 10);
+    assert.strictEqual(store.get().count, 11);
+
+    // Functional store.set(prev => ...) must read committed base (count=1), not optimistic 11
+    store.set((prev) => ({ ...prev, name: 'grace' }));
+    assert.strictEqual(store.get().name, 'grace');
+    assert.strictEqual(store.get().count, 11); // rebased: 1 + 10
+    layer.revert();
+    assert.strictEqual(store.get().count, 1);
+
+    // Re-entrant write to field inside store.subscribe() during optimistic layer update must win
+    let reentered = false;
+    const stopStore = store.subscribe((snap) => {
+      if (!reentered && snap.count === 6) {
+        reentered = true;
+        countField.set(99);
+      }
+    });
+    const layer2 = createOptimisticLayer(sc);
+    layer2.update(countField, (n) => n + 5);
+    assert.strictEqual(reentered, true);
+    assert.strictEqual(store.get().count, 104); // base 99 + optimistic +5
+    assert.strictEqual(countField.get(), 104);
+    layer2.revert();
+    assert.strictEqual(store.get().count, 99);
+    assert.strictEqual(countField.get(), 99);
+    stopStore();
+  }
+
+  // 7) Draft + ObjectStore / field() interop, diamond memoization, atomic rollback & cross-scope rejection
+  {
+    const sc = createScope();
+    const other = createScope();
+    const foreign = other.atom(1);
+    const store = createObjectStore(sc, { a: 1, b: 2 });
+    const aField = store.field('a');
+
+    // Cross-scope target rejected by both OptimisticLayer and Draft
+    const layer = createOptimisticLayer(sc);
+    assert.throws(() => layer.update(foreign, (v) => v + 1), /different scope/);
+    const dForeign = createDraft(sc);
+    assert.throws(() => dForeign.get(foreign), /different scope/);
+    dForeign.discard();
+
+    // Draft sees cross-reads and preserves chronological write order between store and field()
+    const d1 = createDraft(sc);
+    d1.set(aField, 10);
+    assert.strictEqual(d1.get(store).a, 10);
+    d1.run(() => store.setKey('a', 20));
+    assert.strictEqual(d1.get(aField), 20);
+    d1.commit({ verifyReads: true });
+    assert.strictEqual(store.get().a, 20);
+    assert.strictEqual(aField.get(), 20);
+
+    // STM conflict across store.field() read vs store.setKey() write
+    const d2 = createDraft(sc);
+    assert.strictEqual(d2.get(aField), 20);
+    store.setKey('a', 30);
+    assert.throws(() => d2.commit({ verifyReads: true }), StmConflictError);
+
+    // Diamond computed inside Draft evaluates each node once (not O(2^D))
+    const root = sc.atom(1);
+    let evals = 0;
+    let cur = sc.computed(() => {
+      evals++;
+      return root.get();
+    });
+    for (let i = 0; i < 20; i++) {
+      const prev = cur;
+      cur = sc.computed(() => {
+        evals++;
+        return prev.get() + prev.get() - prev.get();
+      });
+    }
+    const dDia = createDraft(sc);
+    dDia.set(root, 7);
+    evals = 0;
+    assert.strictEqual(dDia.get(cur), 7);
+    assert.strictEqual(evals, 21);
+    dDia.discard();
+
+    // Draft commit rolls back atomically if a mid-commit write throws
+    const okAtom = sc.atom(1);
+    let boomEq = false;
+    const badAtom = sc.atom(1, {
+      equals(x, y) {
+        if (boomEq) throw new Error('commit-eq-boom');
+        return Object.is(x, y);
+      },
+    });
+    const dRollback = createDraft(sc);
+    dRollback.set(okAtom, 100);
+    dRollback.set(badAtom, 200);
+    boomEq = true;
+    assert.throws(() => dRollback.commit(), /commit-eq-boom/);
+    boomEq = false;
+    assert.strictEqual(okAtom.get(), 1);
+    assert.strictEqual(badAtom.get(), 1);
+  }
+
+  // 8) OptimisticLayer.settle() rolls back ObjectStore & DeepStore writes on failure
+  {
+    const sc = createScope();
+    const obj = createObjectStore(sc, { v: 1 });
+    const deep = createDeepStore(sc, { nested: { v: 10 } });
+    const flag = sc.atom(0);
+    const layer = createOptimisticLayer(sc);
+    layer.update(flag, (n) => n + 1);
+    assert.throws(() => {
+      layer.settle(() => {
+        obj.setKey('v', 99);
+        deep.setKey('nested', { v: 999 });
+        throw new Error('store-settle-boom');
+      });
+    }, /store-settle-boom/);
+    assert.strictEqual(obj.get().v, 1);
+    assert.strictEqual(deep.get().nested.v, 10);
+    assert.strictEqual(flag.get(), 0);
+  }
+
+  // 9) DeepStore.select() honors untracked(), Collection TopKSignal is read-only & throws atomically,
+  //    AtomMap handles NaN delete & focus() guards array __proto__
+  {
+    const sc = createScope();
+    const deep = createDeepStore(sc, { tracked: { x: 1 }, ignored: { y: 2 } });
+    let runs = 0;
+    const sel = deep.select((s) => {
+      runs++;
+      const y = sc.untracked(() => s.ignored.y);
+      return s.tracked.x + y;
+    });
+    const stop = sel.subscribe(() => {});
+    assert.strictEqual(sel.get(), 3);
+    assert.strictEqual(runs, 1);
+    deep.setKey('ignored', { y: 99 });
+    assert.strictEqual(runs, 1); // untracked object access must NOT trigger recompute
+    deep.setKey('tracked', { x: 2 });
+    assert.strictEqual(runs, 2);
+    assert.strictEqual(sel.get(), 101);
+    stop();
+
+    let throwCmp = false;
+    const col = createCollection<{ id: number; score: number }, number>({
+      scope: sc,
+      getId: (r) => r.id,
+      compare: (a, b) => {
+        if (throwCmp) throw new Error('cmp-boom');
+        return b.score - a.score;
+      },
+    });
+    col.upsert({ id: 1, score: 10 });
+    const top1 = col.topK(1) as unknown as WritableSignal<unknown>;
+    assert.throws(() => top1.set([]), TypeError);
+    assert.throws(() => top1.setValue?.([]), TypeError);
+    throwCmp = true;
+    assert.throws(() => col.upsert({ id: 2, score: 20 }), /cmp-boom/);
+    throwCmp = false;
+    assert.strictEqual(col.has(2), false);
+    assert.strictEqual(col.size, 1);
+    assert.strictEqual(col.indexedSize, 1);
+
+    const map = createAtomMap<number, number>(sc, () => 0);
+    const nanAtom = map.get(Number.NaN);
+    nanAtom.set(42);
+    assert.strictEqual(map.delete(Number.NaN), true);
+    assert.strictEqual(map.has(Number.NaN), false);
+    assert.notStrictEqual(map.get(Number.NaN), nanAtom);
+
+    const arrAtom = sc.atom<unknown[]>([1, 2]);
+    const protoLens = focus(arrAtom, '__proto__' as unknown as number);
+    protoLens.set({ polluted: true });
+    assert.strictEqual(Array.isArray(arrAtom.get()), true);
+    assert.strictEqual(({} as Record<string, unknown>).polluted, undefined);
+  }
+}
+
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
@@ -1285,4 +1603,5 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testThrowingErrorReporterIsolation();
   testP0CoreAndSubpathDefectRegressions();
   testP1LifecycleEffectsAndGuards();
+  testP0CoreStoreAndTxRegressions();
 }

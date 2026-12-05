@@ -330,11 +330,30 @@ pub fn node_version(scope: &Scope, id: NodeId) -> u64 {
     scope.node_version_impl(id)
 }
 
-/// Returns `true` if `id` refers to a live node in `scope`.
+/// Returns `true` if the atom `id` currently has an allocated [`AtomExt`] slot.
+pub fn has_atom_ext(scope: &Scope, id: NodeId) -> bool {
+    scope.has_atom_ext_impl(id)
+}
+
+/// Returns `true` if `id` refers to a live (non-disposed) node in `scope`.
 pub fn is_node_alive(scope: &Scope, id: NodeId) -> bool {
     scope.is_node_alive_impl(id)
 }
 
+/// Forwards a diagnostic error message to any attached instrumentation `on_error` hooks.
+pub fn report_error(scope: &Scope, message: &str, source: ErrorSource) {
+    scope.report_error_impl(message, source);
+}
+
+/// Runs `f` with the scope's hydrating flag active so sync bridges do not echo hydrated writes.
+pub fn with_hydrating<R>(scope: &Scope, f: impl FnOnce() -> R) -> R {
+    scope.with_hydrating_impl(f)
+}
+
+/// Returns `true` while `scope` is inside a [`with_hydrating`] block.
+pub fn is_hydrating(scope: &Scope) -> bool {
+    scope.is_hydrating_impl()
+}
 /// Gets or lazily initializes a typed per-scope extension object (the zero-global, leak-free
 /// Rust equivalent of `WeakMap<Scope, E>`).
 pub fn get_or_init_scope_ext<E: 'static>(scope: &Scope, init: impl FnOnce() -> E) -> Rc<E> {

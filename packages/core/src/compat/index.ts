@@ -149,7 +149,7 @@ function getOrCreateProxy(node: PathTrieNode, raw: object): object {
 
   const proxy = new Proxy(target, {
     get(_t, prop, receiver) {
-      const ctx = activeCtx;
+      const ctx = node._sc._sub !== undefined ? activeCtx : undefined;
       if (ctx !== undefined) markTraversed(ctx, node);
       const val = Reflect.get(raw, prop, receiver);
       if (ctx === undefined) return val;
@@ -165,7 +165,7 @@ function getOrCreateProxy(node: PathTrieNode, raw: object): object {
       return val;
     },
     has(_t, prop) {
-      const ctx = activeCtx;
+      const ctx = node._sc._sub !== undefined ? activeCtx : undefined;
       if (ctx !== undefined) {
         markTraversed(ctx, node);
         getOrCreateChild(node, prop)._sig.get();
@@ -173,7 +173,7 @@ function getOrCreateProxy(node: PathTrieNode, raw: object): object {
       return prop in raw;
     },
     ownKeys() {
-      const ctx = activeCtx;
+      const ctx = node._sc._sub !== undefined ? activeCtx : undefined;
       if (ctx !== undefined) {
         markTraversed(ctx, node);
         node._sig.get();
@@ -181,7 +181,7 @@ function getOrCreateProxy(node: PathTrieNode, raw: object): object {
       return Reflect.ownKeys(raw);
     },
     getOwnPropertyDescriptor(_t, prop) {
-      const ctx = activeCtx;
+      const ctx = node._sc._sub !== undefined ? activeCtx : undefined;
       if (ctx !== undefined) {
         markTraversed(ctx, node);
         getOrCreateChild(node, prop)._sig.get();
@@ -321,8 +321,8 @@ function unwrapContainer(
     }
   }
 
-  if (copy !== undefined && cyc.v) {
-    const map = clones ?? new Map<object, object>();
+  if (copy !== undefined && cyc.v && clones === undefined) {
+    const map = new Map<object, object>();
     map.set(val, copy);
     populateClone(val, copy, visiting, map, cyc);
   }

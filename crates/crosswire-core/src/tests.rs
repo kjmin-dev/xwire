@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -1038,6 +1039,100 @@ fn unwatched_single_root_clears_across_watched_dynamic_dep_expansion() {
     assert_eq!(scope.get(c), 999);
 }
 
+#[test]
+fn single_root_fast_path_invalidation_paths() {
+    let scope = Scope::new();
+
+    // Path 1: Watched computed transitions from single-dep to multi-dep, then becomes unwatched.
+    let src_a = scope.atom(1i32);
+    let src_b = scope.atom(10i32);
+    let mid = scope.computed(move |cx| {
+        if cx.get(src_a) == 1 {
+            100
+        } else {
+            cx.get(src_b)
+        }
+    });
+    assert_eq!(scope.get(mid), 100);
+    let sub = scope.subscribe(mid, |_| {});
+    scope.set(src_a, 2);
+    assert_eq!(scope.get(mid), 10);
+    drop(sub);
+    scope.set(src_b, 20);
+    assert_eq!(
+        scope.get(mid),
+        20,
+        "stale root_dep must not suppress unwatched read after dep expansion"
+    );
+
+    // Path 2: Pure unwatched transitive multi-root chain.
+    let left_x = scope.atom(1i32);
+    let right_y = scope.atom(10i32);
+    let sum_xy = scope.computed(move |cx| cx.get(left_x) + cx.get(right_y));
+    let top = scope.computed(move |cx| cx.get(sum_xy) * 2);
+    assert_eq!(scope.get(top), 22);
+    scope.set(right_y, 20);
+    assert_eq!(scope.get(top), 42);
+
+    // Path 2b: Transitive single-root expands dynamically to two roots while unwatched.
+    let a2 = scope.atom(1i32);
+    let b2 = scope.atom(10i32);
+    let m2 = scope.computed(move |cx| if cx.get(a2) == 1 { 1 } else { cx.get(b2) });
+    let top2 = scope.computed(move |cx| cx.get(m2) + 1);
+    assert_eq!(scope.get(top2), 2);
+    scope.set(a2, 2);
+    assert_eq!(scope.get(top2), 11);
+    scope.set(b2, 50);
+    assert_eq!(scope.get(top2), 51);
+}
+
+#[test]
+fn scope_drop_runs_active_on_watched_cleanups() {
+    let started = Rc::new(Cell::new(0usize));
+    let cleaned = Rc::new(Cell::new(0usize));
+    {
+        let scope = Scope::new();
+        let start_c = Rc::clone(&started);
+        let clean_c = Rc::clone(&cleaned);
+        let atom = scope.atom_with(
+            0i32,
+            AtomOptions::new().on_watched(move || {
+                start_c.set(start_c.get() + 1);
+                let clean_inner = Rc::clone(&clean_c);
+                Some(Box::new(move || {
+                    clean_inner.set(clean_inner.get() + 1);
+                }))
+            }),
+        );
+        scope.subscribe(atom, |_| {}).detach();
+        assert_eq!(started.get(), 1);
+        assert_eq!(cleaned.get(), 0);
+    }
+    assert_eq!(
+        cleaned.get(),
+        1,
+        "dropping a Scope with detached subscriptions must invoke active cleanups"
+    );
+}
+
+#[test]
+fn register_keyed_atom_rebind_clears_previous_owner_key() {
+    let scope = Scope::new();
+    let a = scope.atom(1i32);
+    let b = scope.atom(2i32);
+    crate::internal::register_keyed_atom(&scope, "shared", a.id());
+    assert_eq!(
+        crate::internal::find_atom_key(&scope, a.id()).as_deref(),
+        Some("shared")
+    );
+    crate::internal::register_keyed_atom(&scope, "shared", b.id());
+    assert_eq!(crate::internal::find_atom_key(&scope, a.id()), None);
+    assert_eq!(
+        crate::internal::find_atom_key(&scope, b.id()).as_deref(),
+        Some("shared")
+    );
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn error_recovery_over_deep_diamond_stays_linear() {
@@ -1182,6 +1277,165 @@ fn scope_effect_auto_tracks_cleans_up_and_drops_without_cycles() {
         weak.upgrade().is_none(),
         "Scope leaked with detached effect"
     );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn deep_32_layer_diamond_error_recovery_is_linear() {
+    let scope = Scope::new();
+    let root = scope.atom(1i64);
+    let gate = scope.computed(move |cx| {
+        let v = cx.get(root);
+        assert!(v != 0, "gate boom");
+        v
+    });
+    let evals = Rc::new(Cell::new(0usize));
+    let mut cur_l = gate;
+    let mut cur_r = gate;
+    for _ in 0..32 {
+        let pl = cur_l;
+        let pr = cur_r;
+        let el = Rc::clone(&evals);
+        let er = Rc::clone(&evals);
+        cur_l = scope.computed(move |cx| {
+            el.set(el.get() + 1);
+            let l = cx.get(pl);
+            let r = cx.get(pr);
+            assert_eq!(l, r);
+            l + 1
+        });
+        cur_r = scope.computed(move |cx| {
+            er.set(er.get() + 1);
+            let l = cx.get(pl);
+            let r = cx.get(pr);
+            assert_eq!(l, r);
+            r + 1
+        });
+    }
+    let leaf = scope.computed(move |cx| cx.get(cur_l) + cx.get(cur_r));
+    let seen = Rc::new(RefCell::new(Vec::<i64>::new()));
+    let seen_c = Rc::clone(&seen);
+    let _sub = scope.subscribe(leaf, move |v| seen_c.borrow_mut().push(*v));
+    assert_eq!(scope.get(leaf), 66);
+
+    let err = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        scope.set(root, 0);
+    }));
+    assert!(err.is_err());
+
+    evals.set(0);
+    scope.set(root, 5);
+    assert_eq!(scope.get(leaf), 74);
+    assert_eq!(*seen.borrow(), vec![74]);
+    assert_eq!(
+        evals.get(),
+        64,
+        "error recovery must visit each node linearly without exponential blowup"
+    );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn reentrant_equals_and_unwatch_panic_preserve_core_invariants() {
+    // 1. Re-entrant write / AtomExt attachment inside atom custom equals stays consistent.
+    {
+        let scope = Scope::new();
+        let holder: Rc<RefCell<Option<crate::Atom<i32>>>> = Rc::new(RefCell::new(None));
+        let holder_c = Rc::clone(&holder);
+        let weak = scope.downgrade();
+        let seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let seen_c = Rc::clone(&seen);
+        let did_reenter = Rc::new(Cell::new(false));
+        let did_reenter_c = Rc::clone(&did_reenter);
+        let did_attach = Rc::new(Cell::new(false));
+        let did_attach_c = Rc::clone(&did_attach);
+        let a = scope.atom_with(
+            1i32,
+            AtomOptions::new().equals(move |prev, next| {
+                if *prev == 1
+                    && *next == 2
+                    && !did_reenter_c.replace(true)
+                    && let (Some(sc), Some(handle)) = (weak.upgrade(), *holder_c.borrow())
+                {
+                    sc.set(handle, 2);
+                } else if *prev == 2
+                    && *next == 3
+                    && !did_attach_c.replace(true)
+                    && let (Some(sc), Some(handle)) = (weak.upgrade(), *holder_c.borrow())
+                {
+                    crate::internal::register_keyed_atom(&sc, "reentrant_ext", handle.id());
+                }
+                prev == next
+            }),
+        );
+        *holder.borrow_mut() = Some(a);
+        let _sub = scope.subscribe(a, move |v| seen_c.borrow_mut().push(*v));
+        scope.set(a, 2);
+        assert_eq!(scope.get(a), 2);
+        assert_eq!(
+            *seen.borrow(),
+            vec![2],
+            "re-entrant same-value set during equals must not fire duplicate notification"
+        );
+
+        scope.set(a, 3);
+        assert_eq!(scope.get(a), 3);
+        let committed = crate::internal::get_committed_val(&scope, a.id())
+            .expect("committed val")
+            .downcast::<i32>()
+            .expect("i32");
+        assert_eq!(
+            *committed, 3,
+            "AtomExt attached mid-equals must receive the committed base write"
+        );
+    }
+
+    // 2. Re-entrant dependency mutation inside computed equals keeps computed dirty.
+    {
+        let scope = Scope::new();
+        let src = scope.atom(1i32);
+        let weak = scope.downgrade();
+        let triggered = Rc::new(Cell::new(false));
+        let trig_c = Rc::clone(&triggered);
+        let c = scope.computed_with(
+            move |cx, _prev: Option<&i32>| cx.get(src) * 10,
+            crate::ComputedOptions::new().equals(move |prev, next| {
+                if *next == 20
+                    && !trig_c.replace(true)
+                    && let Some(sc) = weak.upgrade()
+                {
+                    sc.set(src, 3);
+                }
+                prev == next
+            }),
+        );
+        assert_eq!(scope.get(c), 10);
+        scope.set(src, 2);
+        assert_eq!(scope.get(c), 30);
+    }
+
+    // 3. Panic in on_unwatched during dynamic dep pruning leaves computed value committed.
+    {
+        let scope = Scope::new();
+        let cond = scope.atom(true);
+        let a = scope.atom_with(
+            1i32,
+            AtomOptions::new().on_unwatched(|| {
+                panic!("unwatch boom");
+            }),
+        );
+        let b = scope.atom(20i32);
+        let c = scope.computed(move |cx| if cx.get(cond) { cx.get(a) } else { cx.get(b) });
+        let _sub = scope.subscribe(c, |_| {});
+        assert_eq!(scope.get(c), 1);
+        let err = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            scope.set(cond, false);
+        }));
+        assert!(err.is_err());
+        assert_eq!(scope.get(c), 20);
+        scope.set(b, 30);
+        assert_eq!(scope.get(c), 30);
+    }
 }
 
 #[cfg(feature = "sync")]
@@ -1404,4 +1658,187 @@ fn sync_scope_per_thread_batch_does_not_block_unrelated_threads() {
     // After Thread A exits its batch, both `a` and `shared_comp` reflect the final coalesced values
     assert_eq!(seen_a.load(Ordering::SeqCst), 20);
     assert_eq!(seen_shared.load(Ordering::SeqCst), 25);
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_p0_concurrency_and_algorithm_regressions() {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+
+    use crate::SyncScope;
+
+    // 1. Serialized flush_scope: subscriber never executes concurrently across writer threads.
+    {
+        let scope = SyncScope::new();
+        let a = scope.atom(0usize);
+        let in_callback = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let in_cb = Arc::clone(&in_callback);
+        let max_c = Arc::clone(&max_concurrent);
+        let _sub = scope.subscribe(a, move |_| {
+            let cur = in_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            max_c.fetch_max(cur, Ordering::SeqCst);
+            thread::yield_now();
+            in_cb.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        let bar = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2usize)
+            .map(|tid| {
+                let sc = scope.clone();
+                let b = Arc::clone(&bar);
+                thread::spawn(move || {
+                    b.wait();
+                    for i in 1..=100usize {
+                        sc.set(a, tid * 1000 + i);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "SyncScope flush must serialize subscriber callbacks"
+        );
+    }
+
+    // 2. 32-layer unwatched diamond pull runs in linear time (EvalSnapshot memoization).
+    {
+        let scope = SyncScope::new();
+        let root = scope.atom(1i64);
+        let evals = Arc::new(AtomicUsize::new(0));
+        let mut cur_l = scope.computed(move |cx| cx.get(root) + 1);
+        let mut cur_r = scope.computed(move |cx| cx.get(root) + 1);
+        for _ in 0..31 {
+            let pl = cur_l;
+            let pr = cur_r;
+            let el = Arc::clone(&evals);
+            let er = Arc::clone(&evals);
+            cur_l = scope.computed(move |cx| {
+                el.fetch_add(1, Ordering::Relaxed);
+                let l = cx.get(pl);
+                let r = cx.get(pr);
+                assert_eq!(l, r);
+                l + 1
+            });
+            cur_r = scope.computed(move |cx| {
+                er.fetch_add(1, Ordering::Relaxed);
+                let l = cx.get(pl);
+                let r = cx.get(pr);
+                assert_eq!(l, r);
+                r + 1
+            });
+        }
+        let leaf = scope.computed(move |cx| cx.get(cur_l) + cx.get(cur_r));
+        assert_eq!(scope.get(leaf), 66);
+        assert_eq!(evals.load(Ordering::Relaxed), 62);
+        scope.set(root, 10);
+        assert_eq!(scope.get(leaf), 84);
+        assert_eq!(evals.load(Ordering::Relaxed), 124);
+    }
+
+    // 3. Unwatched diamond reads remain glitch-free under concurrent writes.
+    {
+        let scope = SyncScope::new();
+        let root = scope.atom(1i64);
+        let left = scope.computed(move |cx| cx.get(root) * 2);
+        let right = scope.computed(move |cx| cx.get(root) * 3);
+        let join = scope.computed(move |cx| {
+            let l = cx.get(left);
+            let r = cx.get(right);
+            assert_eq!(l * 3, r * 2, "unwatched diamond torn read detected");
+            l + r
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let sc_w = scope.clone();
+        let writer = thread::spawn(move || {
+            let mut v = 2i64;
+            while !stop_w.load(Ordering::Relaxed) {
+                sc_w.set(root, v);
+                v += 1;
+            }
+        });
+        for _ in 0..400 {
+            let val = scope.get(join);
+            assert_eq!(val % 5, 0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
+    // 4. Per-thread batch() on Thread A must not block Thread B from flushing immediately.
+    {
+        let scope = SyncScope::new();
+        let a = scope.atom(0i32);
+        let b = scope.atom(0i32);
+        let a_seen = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let b_seen = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let a_s = Arc::clone(&a_seen);
+        let b_s = Arc::clone(&b_seen);
+        let _sa = scope.subscribe(a, move |v| a_s.lock().unwrap().push(*v));
+        let _sb = scope.subscribe(b, move |v| b_s.lock().unwrap().push(*v));
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let sc_a = scope.clone();
+        let ent_a = Arc::clone(&entered);
+        let rel_a = Arc::clone(&release);
+        let t_a = thread::spawn(move || {
+            sc_a.batch(|| {
+                sc_a.set(a, 1);
+                ent_a.wait();
+                rel_a.wait();
+            });
+        });
+
+        entered.wait();
+        scope.set(b, 42);
+        assert_eq!(
+            *b_seen.lock().unwrap(),
+            vec![42],
+            "unbatched write on another thread must flush immediately"
+        );
+        assert!(
+            a_seen.lock().unwrap().is_empty(),
+            "batched write on Thread A must remain deferred until Thread A exits batch"
+        );
+        release.wait();
+        t_a.join().unwrap();
+        assert_eq!(*a_seen.lock().unwrap(), vec![1]);
+    }
+
+    // 5. Self-mutating SyncComputed terminates at the bounded retry limit instead of livelocking.
+    {
+        let scope = SyncScope::new();
+        let counter = scope.atom(0i64);
+        let sc_c = scope.clone();
+        let self_mutating = scope.computed(move |cx| {
+            let v = cx.get(counter);
+            sc_c.set(counter, v + 1);
+            v
+        });
+        let val = scope.get(self_mutating);
+        assert_eq!(val, 127);
+        assert_eq!(scope.get(counter), 128);
+    }
+
+    // 6. SyncScope::update on foreign or disposed handle is a clean no-op.
+    {
+        let scope = SyncScope::new();
+        let other = SyncScope::new();
+        let foreign = other.atom(10i32);
+        scope.update(foreign, |v| v + 1);
+        assert_eq!(other.get(foreign), 10);
+
+        let local = scope.atom(5i32);
+        assert!(scope.dispose(local));
+        scope.update(local, |v| v + 1);
+    }
 }

@@ -329,6 +329,65 @@ try {
   assert.strictEqual(subLinkCount(clientTitle), 0);
   assert.strictEqual(subLinkCount(clientClicks), 0);
 
+  // 9) Reactive ScopeProvider `:scope` swap, sync reactive source switch, and no orphan leaks
+  const dynScope = ref<ReactiveScope>(sc1);
+  const ssrScope = createScope({ mode: 'ssr' });
+  const scopedAtom = sc1.atom(1);
+  const dynProviderView = mountInto(
+    defineComponent({
+      setup() {
+        return () =>
+          h(ScopeProvider, { scope: dynScope.value }, () =>
+            h(
+              defineComponent({
+                setup() {
+                  const val = useSignal(scopedAtom);
+                  return () => h('span', String(val.value));
+                },
+              }),
+            ),
+          );
+      },
+    }),
+  );
+  assert.strictEqual(dynProviderView.el.textContent, '1');
+  assert.strictEqual(subLinkCount(scopedAtom), 1);
+  dynScope.value = ssrScope;
+  await nextTick();
+  assert.strictEqual(subLinkCount(scopedAtom), 0); // switched to SSR scope -> unsubscribed
+  dynScope.value = sc1;
+  await nextTick();
+  assert.strictEqual(subLinkCount(scopedAtom), 1); // re-subscribed on client scope
+  dynProviderView.unmount();
+  assert.strictEqual(subLinkCount(scopedAtom), 0);
+
+  // Sync source switch catches immediate synchronous write before microtask flush
+  const sigA = sc1.atom('a0');
+  const sigB = sc1.atom('b0');
+  const curSig = ref<Atom<string>>(sigA);
+  const syncSwitchView = mountInto(
+    defineComponent({
+      setup() {
+        const val = useSignal(curSig);
+        return () => h('span', val.value);
+      },
+    }),
+  );
+  assert.strictEqual(syncSwitchView.el.textContent, 'a0');
+  curSig.value = sigB;
+  sigB.set('b1'); // synchronous write before nextTick!
+  await nextTick();
+  assert.strictEqual(syncSwitchView.el.textContent, 'b1');
+  syncSwitchView.unmount();
+  assert.strictEqual(subLinkCount(sigA), 0);
+  assert.strictEqual(subLinkCount(sigB), 0);
+
+  // Calling useSignal outside any effect scope must not leak an orphan subscription
+  const orphanAtom = sc1.atom(42);
+  const orphanRef = useSignal(orphanAtom, sc1);
+  assert.strictEqual(orphanRef.value, 42);
+  assert.strictEqual(subLinkCount(orphanAtom), 0);
+
   // Vue's development build must not have reported any warning (hydration mismatch, misuse, ...)
   assert.deepStrictEqual(diagnostics.messages, []);
 } finally {

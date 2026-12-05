@@ -205,3 +205,67 @@ fn reactive_collection_disposes_and_prunes_top_k_signals() {
     col.upsert(Entry { id: 2, score: 20 });
     assert!(scope.try_get(top2).is_err());
 }
+
+#[test]
+fn reactive_collection_mid_batch_read_sees_subsequent_same_batch_writes() {
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |e: &Entry| e.id, |a, b| b.score.cmp(&a.score));
+    let top2 = col.top_k_signal(2);
+
+    let seen = Rc::new(RefCell::new(Vec::<Vec<u32>>::new()));
+    let seen_c = Rc::clone(&seen);
+    let _sub = scope.subscribe(top2, move |rows| {
+        seen_c
+            .borrow_mut()
+            .push(rows.iter().map(|e| e.id).collect());
+    });
+
+    scope.batch(|| {
+        col.upsert(Entry { id: 1, score: 10 });
+        assert_eq!(
+            scope
+                .get(top2)
+                .into_iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        col.upsert(Entry { id: 2, score: 20 });
+        assert_eq!(
+            scope
+                .get(top2)
+                .into_iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+    });
+
+    assert_eq!(*seen.borrow(), vec![vec![2, 1]]);
+}
+
+#[test]
+fn reactive_collection_caches_top_k_signal_and_prunes_disposed_views() {
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |e: &Entry| e.id, |a, b| b.score.cmp(&a.score));
+    col.upsert(Entry { id: 1, score: 10 });
+
+    let s1 = col.top_k_signal(3);
+    let s2 = col.top_k_signal(3);
+    assert_eq!(s1.id(), s2.id(), "top_k_signal(k) should cache live signal");
+    assert_eq!(scope.get(s1).len(), 1);
+
+    assert!(scope.dispose(s1));
+    col.upsert(Entry { id: 2, score: 20 });
+
+    let s3 = col.top_k_signal(3);
+    assert_ne!(
+        s3.id(),
+        s1.id(),
+        "disposed cached top_k_signal must be replaced with a fresh signal"
+    );
+    assert_eq!(
+        scope.get(s3).into_iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+}

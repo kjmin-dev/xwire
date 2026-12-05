@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { StrictMode, act, createElement, startTransition, type ReactElement } from 'react';
+import fs from 'node:fs';
+import {
+  StrictMode,
+  act,
+  createElement,
+  startTransition,
+  useInsertionEffect,
+  type ReactElement,
+} from 'react';
 import { renderToString } from 'react-dom/server';
 import { Window } from 'happy-dom';
 import { createScope, defaultScope, type Atom, type ReactiveScope } from '@xwire/core';
@@ -438,6 +446,63 @@ async function testClientHooksWithDom(): Promise<void> {
     assert.strictEqual(stab.shouldNotify({ a: 1, b: 200 }), false);
     // Mutation to `a` MUST wake the still-committed `selectPairA` UI
     assert.strictEqual(stab.shouldNotify({ a: 2, b: 200 }), true);
+
+    // 7b) 'use client' directive present in @xwire/react source & useSelector catches child
+    //     useInsertionEffect mutation after selector swap (before parent's useInsertionEffect runs).
+    const reactSrc = fs.readFileSync(
+      new URL('../packages/react/src/index.ts', import.meta.url),
+      'utf8',
+    );
+    assert.ok(reactSrc.startsWith("'use client';"));
+
+    const swapScope = createScope();
+    const pair = swapScope.atom({ a: 'a1', b: 'b1' });
+    const swapRoot = createRoot(container as unknown as Element);
+
+    function MutatingChild(props: { mode: 'a' | 'b' }): ReactElement | null {
+      useInsertionEffect(() => {
+        if (props.mode === 'b') {
+          pair.set((prev) => ({ ...prev, b: 'b2' }));
+        }
+      }, [props.mode]);
+      return null;
+    }
+
+    function SwapParent(props: { mode: 'a' | 'b' }): ReactElement {
+      const selected = useSelector(pair, (p) => (props.mode === 'a' ? p.a : p.b));
+      return createElement(
+        'div',
+        null,
+        selected,
+        createElement(MutatingChild, { mode: props.mode }),
+      );
+    }
+
+    await act(async () => {
+      swapRoot.render(
+        createElement(
+          ScopeProvider,
+          { scope: swapScope },
+          createElement(SwapParent, { mode: 'a' }),
+        ),
+      );
+    });
+    assert.strictEqual(container.textContent, 'a1');
+
+    await act(async () => {
+      swapRoot.render(
+        createElement(
+          ScopeProvider,
+          { scope: swapScope },
+          createElement(SwapParent, { mode: 'b' }),
+        ),
+      );
+    });
+    assert.strictEqual(container.textContent, 'b2');
+    await act(async () => {
+      swapRoot.unmount();
+    });
+    assert.strictEqual(subLinkCount(pair), 0);
 
     // 8) Full SSR renderToString -> dehydrate -> JSON -> client hydrate -> hydrateRoot E2E
     const { hydrateRoot } = await import('react-dom/client');

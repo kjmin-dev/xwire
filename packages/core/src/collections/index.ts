@@ -371,7 +371,6 @@ function populateBulk<T, K>(col: CollectionImpl<T, K>, items: Iterable<T> | read
 }
 
 function replaceSameId<T, K>(col: CollectionImpl<T, K>, id: K, prev: T, next: T): void {
-  col._by.set(id, next);
   const fl = col._fl;
   const oldIn = fl === undefined || fl(prev);
   const newIn = fl === undefined || fl(next);
@@ -380,13 +379,19 @@ function replaceSameId<T, K>(col: CollectionImpl<T, K>, id: K, prev: T, next: T)
       indexReplaceInPlace(col, prev, next);
     } else {
       indexRemove(col, prev);
-      indexInsert(col, next);
+      try {
+        indexInsert(col, next);
+      } catch (err) {
+        indexInsert(col, prev);
+        throw err;
+      }
     }
   } else if (oldIn) {
     indexRemove(col, prev);
   } else if (newIn) {
     indexInsert(col, next);
   }
+  col._by.set(id, next);
   col._ver++;
   if ((oldIn || newIn) && col._wv.size > 0) notifyDelta(col, prev, next, oldIn, newIn);
 }
@@ -430,6 +435,14 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;
   }
+
+  override set(): void {
+    throw new TypeError('[@xwire/core/collections] TopK signal is read-only');
+  }
+
+  override setValue(): void {
+    throw new TypeError('[@xwire/core/collections] TopK signal is read-only');
+  }
 }
 
 class CollectionImpl<T, K> implements Collection<T, K> {
@@ -444,7 +457,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   declare _ver: number;
   declare _ko: Map<K, number> | undefined;
   declare _ks: number;
-  declare _vc: Map<number, TopKSignal<T, K>>;
+  declare _vc: Map<number, WeakRef<TopKSignal<T, K>>>;
   declare _wv: Set<TopKSignal<T, K>>;
   declare _fs: boolean;
   declare _fb: () => void;
@@ -461,7 +474,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     this._ver = 0;
     this._ko = undefined;
     this._ks = 0;
-    this._vc = new Map<number, TopKSignal<T, K>>();
+    this._vc = new Map<number, WeakRef<TopKSignal<T, K>>>();
     this._wv = new Set<TopKSignal<T, K>>();
     this._fs = false;
     this._fb = () => {
@@ -502,9 +515,9 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const prev = by.get(id);
     const fl = this._fl;
     if (prev === undefined) {
-      by.set(id, item);
       const newIn = fl === undefined || fl(item);
       if (newIn) indexInsert(this, item);
+      by.set(id, item);
       this._ver++;
       if (newIn && this._wv.size > 0) notifyDelta(this, undefined, item, false, true);
       return;
@@ -600,9 +613,9 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const by = this._by;
     const prev = by.get(id);
     if (prev === undefined) return false;
-    by.delete(id);
     const oldIn = this._fl === undefined || this._fl(prev);
     if (oldIn) indexRemove(this, prev);
+    by.delete(id);
     this._ver++;
     if (oldIn && this._wv.size > 0) notifyDelta(this, prev, undefined, true, false);
     if (this._ko !== undefined) this._ko.delete(id);
@@ -618,6 +631,15 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     this._in = 0;
     if (this._ko !== undefined) this._ko.clear();
     this._ver++;
+    for (const [k, ref] of this._vc) {
+      const sig = ref.deref();
+      if (sig === undefined) {
+        this._vc.delete(k);
+      } else if (!sig._w) {
+        sig._val = EMPTY;
+        sig._rv = -1;
+      }
+    }
     if (hadIdx) notifyAll(this);
   }
 
@@ -625,18 +647,19 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const nk = normK(k);
     const ef = options?.filter;
     if (ef !== undefined) return new TopKSignal<T, K>(this, nk, ef);
-    let sig = this._vc.get(nk);
+    let sig = this._vc.get(nk)?.deref();
     if (sig === undefined) {
       if (this._vc.size >= MAX_TOPK_CACHE) {
-        for (const [ck, cs] of this._vc) {
-          if (!cs._w) {
+        for (const [ck, ref] of this._vc) {
+          const cs = ref.deref();
+          if (cs === undefined || !cs._w) {
             this._vc.delete(ck);
             if (this._vc.size < MAX_TOPK_CACHE) break;
           }
         }
       }
       sig = new TopKSignal<T, K>(this, nk, undefined);
-      this._vc.set(nk, sig);
+      this._vc.set(nk, new WeakRef(sig));
     }
     return sig;
   }
@@ -645,7 +668,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const nk = normK(k);
     const ef = options?.filter;
     if (ef === undefined) {
-      const cached = this._vc.get(nk);
+      const cached = this._vc.get(nk)?.deref();
       if (cached !== undefined && !cached._d && cached._rv === this._ver) {
         return cached._val;
       }

@@ -321,6 +321,47 @@ try {
   assert.strictEqual(subLinkCount(clientTitle), 0);
   assert.strictEqual(subLinkCount(clientClicks), 0);
 
+  // 10) useSelector must not drop updates when an earlier FIFO xwire subscriber reads `.current`,
+  //     and toReadable() must clean up its subscription if the initial `run()` throws.
+  {
+    const fifoScope = createScope();
+    const fifoProfile = fifoScope.atom({ user: { name: 'Ada' }, unrelated: 0 });
+    const fifoPrefix = box('');
+    let exposedRef!: { readonly current: { name: string } };
+    const earlyReads: string[] = [];
+
+    // Registered BEFORE Svelte mounts so it runs first in xwire's FIFO flush queue
+    const stopEarly = fifoProfile.subscribe(() => {
+      if (exposedRef !== undefined) earlyReads.push(exposedRef.current.name);
+    });
+
+    const fifoView = provided(fifoScope, components.SelectorView, {
+      profile: fifoProfile,
+      prefix: fifoPrefix,
+      expose: (r: { readonly current: { name: string } }) => {
+        exposedRef = r;
+      },
+    });
+    assert.strictEqual(fifoView.el.textContent, 'Ada');
+
+    fifoProfile.set({ user: { name: 'Grace' }, unrelated: 1 });
+    flushSync();
+    assert.deepStrictEqual(earlyReads, ['Grace']);
+    assert.strictEqual(fifoView.el.textContent, 'Grace');
+    await fifoView.destroy();
+    stopEarly();
+    assert.strictEqual(subLinkCount(fifoProfile), 0);
+
+    const errAtom = fifoScope.atom(1);
+    const errReadable = toReadable(errAtom, fifoScope);
+    assert.throws(() => {
+      errReadable.subscribe(() => {
+        throw new Error('initial-run-boom');
+      });
+    }, /initial-run-boom/);
+    assert.strictEqual(subLinkCount(errAtom), 0);
+  }
+
   // Svelte's development build must not have reported any warning (hydration mismatch, ...)
   assert.deepStrictEqual(diagnostics.messages, []);
 } finally {

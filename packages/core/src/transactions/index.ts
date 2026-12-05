@@ -5,7 +5,6 @@ import {
   ScopeImpl,
   SharedAtomExt,
   applyAtomEffectiveValue,
-  emitCapturedStoreWrite,
   emitCapturedWrite,
   endBatch,
   ensureAtomExt,
@@ -20,14 +19,13 @@ import {
   resolveScope,
   restoreAtomBase,
   runUntracked,
-  shouldForwardCapturedStoreWrite,
   shouldForwardCapturedWrite,
+  syncRollbackEffects,
   writeAtomBase,
   type DraftInterceptor,
   type DraftStoreTarget,
   type LayerIntentRecord,
   type LiftedWritableSignal,
-  type StoreWriteCaptureFn,
   type WriteCaptureFn,
   type WriteCaptureHandle,
 } from '../core/internal.ts';
@@ -86,16 +84,15 @@ export class StmConflictError extends Error {
 }
 
 let _layerSeq = 0;
+const NO_ERR = {};
 
 type UndoEntry = [prevBase: unknown, prevBaseVer: number, prevEff: unknown, prevEffVer: number];
-type WriteRecord = [atom: AtomNode<any>, prevBase: unknown, nextBase: unknown, prevBaseVer: number];
-type StoreWriteRecord = [store: DraftStoreTarget<any>, prevBase: unknown, nextBase: unknown];
-
-function assertSameScope(expected: ScopeImpl, actual: ScopeImpl): void {
-  if (actual !== expected) {
-    throw new Error('[@xwire/core/transactions] Signal belongs to a different scope');
-  }
-}
+type WriteRecord = [
+  target: AtomNode<any> | DraftStoreTarget<any>,
+  prevBase: unknown,
+  nextBase: unknown,
+  prevBaseVer: number,
+];
 
 function resolveTarget<T>(
   sig: WritableSignal<T>,
@@ -127,6 +124,10 @@ function stripLayerIntents(
   if (w === 0 && !keepEmpty) ext.intents = undefined;
 }
 
+function isEq(eq: ((a: any, b: any) => boolean) | undefined, a: unknown, b: unknown): boolean {
+  return eq ? eq(a, b) : Object.is(a, b);
+}
+
 function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
   const [prevBase, prevBaseVer, prevEff, prevEffVer] = entry;
   const ext = atom._ext as SharedAtomExt<any> | undefined;
@@ -134,30 +135,21 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
     restoreAtomBase(atom, prevBase, prevBaseVer);
     return;
   }
-  if (ext.intents !== undefined && ext.intents.length === 0) {
-    ext.intents = undefined;
-  }
-  ext.baseVal = prevBase;
-  ext.baseVer = prevBaseVer;
-  let nextEff = prevBase;
-  const intents = ext.intents;
-  if (intents !== undefined) {
-    for (let i = 0; i < intents.length; i++) {
-      nextEff = intents[i]!.updater(nextEff);
-    }
-  }
+  if (ext.intents?.length === 0) ext.intents = undefined;
   const eq = atom._eq;
-  const sameAsPreSettle = eq === undefined ? Object.is(prevEff, nextEff) : eq(prevEff, nextEff);
-  if (sameAsPreSettle) {
-    const sameAsCur = eq === undefined ? Object.is(atom._val, nextEff) : eq(atom._val, nextEff);
-    atom._version = prevEffVer;
-    if (!sameAsCur) {
+  if (!isEq(eq, ext.baseVal, prevBase)) {
+    ext.baseVal = prevBase;
+    ext.baseVer++;
+  }
+  const nextEff = foldAtomIntents(ext);
+  if (isEq(eq, prevEff, nextEff)) {
+    if (!isEq(eq, atom._val, nextEff)) {
       atom._val = nextEff;
+      atom._version++;
+      if (atom._subs) propagate(atom, atom._subs, atom._scope);
       ext.onValueChange?.(atom, nextEff);
-      if (atom._subs !== undefined) {
-        propagate(atom, atom._subs, atom._scope);
-      }
     }
+    syncRollbackEffects(atom, prevEffVer);
     return;
   }
   restoreAtomBase(atom, prevBase, prevBaseVer);
@@ -170,36 +162,75 @@ function abortReason(sig: AbortSignal): unknown {
     : new Error('Aborted');
 }
 
-function snapshotAtom(atom: AtomNode<any>): UndoEntry {
+function snapAtom(atom: AtomNode<any>): UndoEntry {
   return [getCommittedValue(atom), getCommittedVersion(atom), atom._val, atom._version];
 }
 
-function rollbackStoresAndAtoms(
-  storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined,
-  atomUndo: Map<AtomNode<any>, UndoEntry> | undefined,
+function assertScope(actual: ScopeImpl, expected: ScopeImpl): void {
+  if (actual !== expected) throw new Error('different scope');
+}
+
+function runEachAtom(ts: Set<AtomNode<any>>, fn: (atom: AtomNode<any>) => void): void {
+  let firstErr: unknown = NO_ERR;
+  try {
+    for (const atom of ts) {
+      try {
+        fn(atom);
+      } catch (err) {
+        if (firstErr === NO_ERR) firstErr = err;
+      }
+    }
+  } finally {
+    ts.clear();
+  }
+  if (firstErr !== NO_ERR) throw firstErr;
+}
+
+function runAtomic(
+  sc: ScopeImpl,
+  fn: () => void,
+  undo?: Map<AtomNode<any>, UndoEntry>,
+  t0?: AtomNode<any>,
+  u0?: UndoEntry,
 ): void {
-  if (storeUndo !== undefined) {
-    for (const [store, prevSnap] of storeUndo) store._draftCommit(prevSnap);
+  let bw: WriteRecord[] | undefined;
+  let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
+  let mux!: WriteCaptureHandle;
+  const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer) => {
+    if (prevBaseVer < 0) {
+      const su = (storeUndo ??= new Map());
+      if (!su.has(target as DraftStoreTarget<any>))
+        su.set(target as DraftStoreTarget<any>, prevBase);
+    } else if (target !== t0) {
+      const m = (undo ??= new Map());
+      const a = target as AtomNode<any>;
+      if (!m.has(a)) {
+        const x = a._ext !== undefined;
+        m.set(a, [prevBase, prevBaseVer, x ? a._val : prevBase, x ? a._version : prevBaseVer]);
+      }
+    }
+    if (shouldForwardCapturedWrite(mux, prevBaseVer)) {
+      (bw ??= []).push([target, prevBase, nextBase, prevBaseVer]);
+    }
+  };
+  mux = pushWriteCapture(sc, capture);
+  try {
+    fn();
+  } catch (err) {
+    popWriteCapture(sc, mux, capture);
+    if (storeUndo) for (const [s, p] of storeUndo) s._draftCommit(p);
+    if (t0 && u0) rollbackAtom(t0, u0);
+    if (undo) for (const [a, e] of undo) rollbackAtom(a, e);
+    throw err;
   }
-  if (atomUndo !== undefined) {
-    for (const [atom, entry] of atomUndo) rollbackAtom(atom, entry);
-  }
+  popWriteCapture(sc, mux, capture);
+  if (bw) for (const r of bw) emitCapturedWrite(mux, ...r);
 }
 
 function finishSettleAtom(atom: AtomNode<any>): void {
   const ext = atom._ext as SharedAtomExt<any> | undefined;
   if (ext !== undefined) {
-    if (ext.intents !== undefined && ext.intents.length === 0) {
-      ext.intents = undefined;
-    }
-    recomputeAtomEffectiveValue(atom, ext);
-  }
-}
-
-function revertAtom(atom: AtomNode<any>, layer: OptimisticLayerImpl): void {
-  const ext = atom._ext as SharedAtomExt<any> | undefined;
-  if (ext !== undefined) {
-    stripLayerIntents(ext, layer, false);
+    if (ext.intents?.length === 0) ext.intents = undefined;
     recomputeAtomEffectiveValue(atom, ext);
   }
 }
@@ -226,7 +257,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
   update<T>(sig: WritableSignal<T>, updater: (prev: T) => T): void {
     if (!this._a) return;
     const { atom, updater: lifted } = resolveTarget(sig, updater);
-    assertSameScope(this._sc, atom._scope);
+    assertScope(atom._scope, this._sc);
     const ext = ensureAtomExt(atom);
     const rec: LayerIntentRecord<any> = { layer: this, updater: lifted };
     let intents = ext.intents;
@@ -269,13 +300,17 @@ class OptimisticLayerImpl implements OptimisticLayer {
     sc._batchDepth++;
     try {
       if (ts === undefined) {
-        revertAtom(t0, this);
-      } else {
-        try {
-          for (const atom of ts) revertAtom(atom, this);
-        } finally {
-          ts.clear();
+        const ext = t0._ext as SharedAtomExt<any> | undefined;
+        if (ext) {
+          stripLayerIntents(ext, this, false);
+          recomputeAtomEffectiveValue(t0, ext);
         }
+      } else {
+        for (const atom of ts) {
+          const ext = atom._ext as SharedAtomExt<any> | undefined;
+          if (ext) stripLayerIntents(ext, this, false);
+        }
+        runEachAtom(ts, finishSettleAtom);
       }
     } finally {
       endBatch(sc);
@@ -292,97 +327,37 @@ class OptimisticLayerImpl implements OptimisticLayer {
     const sc = this._sc;
     sc._batchDepth++;
     try {
-      let u0Base: unknown;
-      let u0BaseVer = 0;
-      let u0Eff: unknown;
-      let u0EffVer = 0;
+      let u0: UndoEntry | undefined;
       let undo: Map<AtomNode<any>, UndoEntry> | undefined;
 
       if (ts === undefined) {
         if (t0 !== undefined) {
-          u0Base = getCommittedValue(t0);
-          u0BaseVer = getCommittedVersion(t0);
-          u0Eff = t0._val;
-          u0EffVer = t0._version;
+          u0 = snapAtom(t0);
           const ext = t0._ext as SharedAtomExt<any> | undefined;
           if (ext !== undefined) stripLayerIntents(ext, this, true);
         }
       } else {
         undo = new Map();
         for (const atom of ts) {
-          undo.set(atom, snapshotAtom(atom));
+          undo.set(atom, snapAtom(atom));
           const ext = atom._ext as SharedAtomExt<any> | undefined;
           if (ext !== undefined) stripLayerIntents(ext, this, true);
         }
       }
 
       if (serverUpdate !== undefined) {
-        let bufferedWrites: WriteRecord[] | undefined;
-        let bufferedStoreWrites: StoreWriteRecord[] | undefined;
-        let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
-        let mux!: WriteCaptureHandle;
-        const capture: WriteCaptureFn = (atom, prevBase, nextBase, prevBaseVer) => {
-          if (ts !== undefined || atom !== t0) {
-            const map = (undo ??= new Map());
-            if (!map.has(atom)) {
-              const hasExt = atom._ext !== undefined;
-              map.set(atom, [
-                prevBase,
-                prevBaseVer,
-                hasExt ? atom._val : prevBase,
-                hasExt ? atom._version : prevBaseVer,
-              ]);
-            }
-          }
-          if (shouldForwardCapturedWrite(mux)) {
-            (bufferedWrites ??= []).push([atom, prevBase, nextBase, prevBaseVer]);
-          }
-        };
-        const storeCapture: StoreWriteCaptureFn = (store, prevBase, nextBase) => {
-          const su = (storeUndo ??= new Map());
-          if (!su.has(store)) su.set(store, prevBase);
-          if (shouldForwardCapturedStoreWrite(mux)) {
-            (bufferedStoreWrites ??= []).push([store, prevBase, nextBase]);
-          }
-        };
-        mux = pushWriteCapture(sc, capture, storeCapture);
-        let failed = false;
         try {
-          serverUpdate();
+          runAtomic(sc, serverUpdate, undo, ts === undefined ? t0 : undefined, u0);
         } catch (err) {
-          failed = true;
-          popWriteCapture(sc, mux, capture);
-          rollbackStoresAndAtoms(storeUndo, undo);
-          if (ts === undefined && t0 !== undefined) {
-            rollbackAtom(t0, [u0Base, u0BaseVer, u0Eff, u0EffVer]);
-          }
           ts?.clear();
           throw err;
-        } finally {
-          if (!failed) popWriteCapture(sc, mux, capture);
-        }
-        if (bufferedWrites !== undefined) {
-          for (let i = 0; i < bufferedWrites.length; i++) {
-            const r = bufferedWrites[i]!;
-            emitCapturedWrite(mux, r[0], r[1], r[2], r[3]);
-          }
-        }
-        if (bufferedStoreWrites !== undefined) {
-          for (let i = 0; i < bufferedStoreWrites.length; i++) {
-            const r = bufferedStoreWrites[i]!;
-            emitCapturedStoreWrite(mux, r[0], r[1], r[2]);
-          }
         }
       }
 
       if (ts === undefined) {
         if (t0 !== undefined) finishSettleAtom(t0);
       } else {
-        try {
-          for (const atom of ts) finishSettleAtom(atom);
-        } finally {
-          ts.clear();
-        }
+        runEachAtom(ts, finishSettleAtom);
       }
     } finally {
       endBatch(sc);
@@ -490,8 +465,9 @@ export function runOptimistic<R>(
   });
 }
 
-function assertOpen(d: DraftImpl): void {
+function assertOpen(d: DraftImpl, targetScope?: ScopeImpl): void {
   if (d._cl) throw new Error('[@xwire/core] Closed draft');
+  if (targetScope !== undefined) assertScope(targetScope, d._sc);
 }
 
 function refreshExternal(atom: AtomNode<any>): void {
@@ -513,6 +489,7 @@ class DraftImpl implements Draft, DraftInterceptor {
   declare _sw: Map<DraftStoreTarget<any>, unknown> | undefined;
   declare _rv: Map<AtomNode<any>, number>;
   declare _srv: Map<DraftStoreTarget<any>, number> | undefined;
+  declare _cm: Map<ComputedNode<any>, unknown> | undefined;
 
   constructor(scope: ScopeImpl, base: DraftBaseMode) {
     this.base = base;
@@ -522,6 +499,7 @@ class DraftImpl implements Draft, DraftInterceptor {
     this._sw = undefined;
     this._rv = new Map();
     this._srv = undefined;
+    this._cm = undefined;
   }
 
   get closed(): boolean {
@@ -529,28 +507,41 @@ class DraftImpl implements Draft, DraftInterceptor {
   }
 
   readAtom<T>(atom: AtomNode<T>): T {
-    assertOpen(this);
-    assertSameScope(this._sc, atom._scope);
+    assertOpen(this, atom._scope);
+    const ext = atom._ext as SharedAtomExt<T> | undefined;
+    if (ext?.storeParent) {
+      return (this.readStore(ext.storeParent) as Record<PropertyKey, T>)[ext.storeKey!]!;
+    }
     if (this._w.has(atom)) return this._w.get(atom) as T;
     if (atom.flags & F_EXTERNAL) refreshExternal(atom);
-    if (this.base === 'effective') {
-      if (!this._rv.has(atom)) this._rv.set(atom, atom._version);
-      return atom._val;
-    }
-    if (!this._rv.has(atom)) this._rv.set(atom, getCommittedVersion(atom));
-    return getCommittedValue(atom);
+    const eff = this.base === 'effective';
+    if (!this._rv.has(atom)) this._rv.set(atom, eff ? atom._version : getCommittedVersion(atom));
+    return eff ? atom._val : getCommittedValue(atom);
   }
 
   writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T)): void {
-    assertOpen(this);
-    assertSameScope(this._sc, atom._scope);
-    const val = typeof next === 'function' ? (next as (prev: T) => T)(this.readAtom(atom)) : next;
-    this._w.set(atom, val);
+    assertOpen(this, atom._scope);
+    const ext = atom._ext as SharedAtomExt<T> | undefined;
+    if (ext?.storeParent) {
+      const p = ext.storeParent;
+      const k = ext.storeKey!;
+      this.writeStore(p, (prev: Record<PropertyKey, any>) =>
+        p._draftSetKey!(
+          prev,
+          k,
+          typeof next === 'function' ? (next as (x: T) => T)(prev[k]) : next,
+        ),
+      );
+      return;
+    }
+    this._w.set(
+      atom,
+      typeof next === 'function' ? (next as (p: T) => T)(this.readAtom(atom)) : next,
+    );
   }
 
   readStore<T>(store: DraftStoreTarget<T>): T {
-    assertOpen(this);
-    assertSameScope(this._sc, store._dep._scope);
+    assertOpen(this, store._dep._scope);
     if (this._sw !== undefined && this._sw.has(store)) return this._sw.get(store) as T;
     const srv = (this._srv ??= new Map());
     if (!srv.has(store)) {
@@ -560,8 +551,7 @@ class DraftImpl implements Draft, DraftInterceptor {
   }
 
   writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void {
-    assertOpen(this);
-    assertSameScope(this._sc, store._dep._scope);
+    assertOpen(this, store._dep._scope);
     const val =
       !raw && typeof next === 'function'
         ? (next as (prev: T) => T)(this.readStore(store))
@@ -570,21 +560,26 @@ class DraftImpl implements Draft, DraftInterceptor {
   }
 
   readComputed<T>(comp: ComputedNode<T>): T {
-    assertOpen(this);
-    assertSameScope(this._sc, comp._scope);
+    assertOpen(this, comp._scope);
+    if (this._cm?.has(comp)) return this._cm.get(comp) as T;
     if (comp.flags & F_RECURSED_CHECK) throw new Error('Cycle');
     const sc = comp._scope;
     const prevDraft = sc._draft;
     const prevSub = sc._sub;
+    const owned = !this._cm;
+    const cm = (this._cm ??= new Map());
     sc._draft = this;
     sc._sub = undefined;
     comp.flags |= F_RECURSED_CHECK;
     try {
-      return comp._f(comp.flags & F_HAS_VALUE ? comp._val : undefined);
+      const val = comp._f(comp.flags & F_HAS_VALUE ? comp._val : undefined);
+      cm.set(comp, val);
+      return val;
     } finally {
       comp.flags &= ~F_RECURSED_CHECK;
       sc._draft = prevDraft;
       sc._sub = prevSub;
+      if (owned) this._cm = undefined;
     }
   }
 
@@ -657,23 +652,12 @@ class DraftImpl implements Draft, DraftInterceptor {
     sc._draft = undefined;
     try {
       sc.batch(() => {
-        const atomUndo = new Map<AtomNode<any>, UndoEntry>();
-        for (const atom of writes.keys()) atomUndo.set(atom, snapshotAtom(atom));
-        let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
-        if (storeWrites !== undefined) {
-          storeUndo = new Map();
-          for (const store of storeWrites.keys())
-            storeUndo.set(store, store._draftRead('committed'));
-        }
-        try {
+        runAtomic(sc, () => {
           if (storeWrites !== undefined) {
             for (const [store, val] of storeWrites) store._draftCommit(val);
           }
           for (const [atom, val] of writes) writeAtomBase(atom, val);
-        } catch (err) {
-          rollbackStoresAndAtoms(storeUndo, atomUndo);
-          throw err;
-        }
+        });
       });
     } finally {
       writes.clear();

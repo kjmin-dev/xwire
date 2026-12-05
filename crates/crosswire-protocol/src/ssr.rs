@@ -1,5 +1,6 @@
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use core::any::Any;
@@ -7,9 +8,10 @@ use core::cell::RefCell;
 
 use crosswire_core::internal::{
     AnyVal, delete_hydrated_key, find_keyed_atom, get_committed_val, get_or_init_scope_ext,
-    is_node_alive, keyed_atoms, register_keyed_atom, write_atom_base_raw,
+    is_node_alive, keyed_atoms, register_keyed_atom, report_error, with_hydrating,
+    write_atom_base_raw,
 };
-use crosswire_core::{Atom, NodeId, Scope};
+use crosswire_core::{Atom, ErrorSource, NodeId, Scope};
 
 use crate::wire::{JsonError, WireCodec, WireError, WireValue};
 
@@ -98,7 +100,17 @@ pub fn hydratable<T: WireCodec + PartialEq + 'static>(
     let key = key.into();
     let reg = WireRegistry::for_scope(scope);
     let init_val = match reg.take_pending(&key) {
-        Some(wire) => T::from_wire(&wire).unwrap_or(initial),
+        Some(wire) => match T::from_wire(&wire) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                report_error(
+                    scope,
+                    &format!("crosswire-protocol: hydration decode error for key '{key}': {err}"),
+                    ErrorSource::Effect,
+                );
+                initial
+            }
+        },
         None => initial,
     };
     let atom = scope.atom(init_val);
@@ -121,10 +133,21 @@ pub fn register_hydratable<T: WireCodec + 'static>(
     let reg = WireRegistry::for_scope(scope);
     reg.prune_disposed(scope);
     reg.register_codec::<T>(atom.id());
-    if let Some(wire) = reg.take_pending(&key)
-        && let Ok(decoded) = T::from_wire(&wire)
-    {
-        write_atom_base_raw(scope, atom.id(), Rc::new(decoded));
+    if let Some(wire) = reg.take_pending(&key) {
+        match T::from_wire(&wire) {
+            Ok(decoded) => {
+                with_hydrating(scope, || {
+                    write_atom_base_raw(scope, atom.id(), Rc::new(decoded));
+                });
+            }
+            Err(err) => {
+                report_error(
+                    scope,
+                    &format!("crosswire-protocol: hydration decode error for key '{key}': {err}"),
+                    ErrorSource::Effect,
+                );
+            }
+        }
     }
     register_keyed_atom(scope, &key, atom.id());
 }
@@ -158,17 +181,29 @@ pub fn dehydrate_json(scope: &Scope) -> String {
 pub fn hydrate(scope: &Scope, state: HydratedState) {
     let reg = WireRegistry::for_scope(scope);
     scope.batch(|| {
-        for (key, wire) in state {
-            if let Some(id) = find_keyed_atom(scope, &key) {
-                reg.remove_pending(&key);
-                delete_hydrated_key(scope, &key);
-                if let Ok(Some(typed_val)) = reg.decode(id, &wire) {
-                    write_atom_base_raw(scope, id, typed_val);
+        with_hydrating(scope, || {
+            for (key, wire) in state {
+                if let Some(id) = find_keyed_atom(scope, &key) {
+                    reg.remove_pending(&key);
+                    delete_hydrated_key(scope, &key);
+                    match reg.decode(id, &wire) {
+                        Ok(Some(typed_val)) => write_atom_base_raw(scope, id, typed_val),
+                        Ok(None) => {}
+                        Err(err) => {
+                            report_error(
+                                scope,
+                                &format!(
+                                    "crosswire-protocol: hydration decode error for key '{key}': {err}"
+                                ),
+                                ErrorSource::Effect,
+                            );
+                        }
+                    }
+                } else {
+                    reg.put_pending(key, wire);
                 }
-            } else {
-                reg.put_pending(key, wire);
             }
-        }
+        });
     });
 }
 

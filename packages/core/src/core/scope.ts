@@ -73,6 +73,7 @@ export interface DraftStoreTarget<T = any> {
   _draftRead(base: 'committed' | 'effective'): T;
   _draftVersion(base: 'committed' | 'effective'): number;
   _draftCommit(next: T): void;
+  _draftSetKey?(prev: T, key: string | symbol, val: unknown): T;
 }
 
 export interface DraftInterceptor {
@@ -107,7 +108,7 @@ const noop = (): void => {};
 const NO_ERR = {};
 
 let _syncEvalScope: ScopeImpl | undefined;
-let _flushHookScope: ScopeImpl | undefined;
+let _lastHookErr: unknown = NO_ERR;
 let _lastComputeErr: unknown = NO_ERR;
 
 function mkLink(d: DepNode, s: SubNode, v: number, p?: Link, n?: Link): Link {
@@ -288,7 +289,7 @@ export function propagate(source: DepNode, e: Link, scope: ScopeImpl): void {
   // Fast 1st-hop loop (avoids touching _stk on B1 1-hop & B6 already-dirty repeat writes)
   let stk: Link[] | undefined;
   let base = 0;
-  let forceStamp = 0;
+  let errStamp = 0;
 
   for (;;) {
     const sub = e.s;
@@ -304,11 +305,10 @@ export function propagate(source: DepNode, e: Link, scope: ScopeImpl): void {
       }
     } else {
       const comp = sub as ComputedNode<any>;
-      if ((f & F_ERROR) !== 0 && forceStamp === 0) forceStamp = ++scope._c;
+      if ((f & F_ERROR) !== 0 && !errStamp) errStamp = ++scope._c;
       const flag = e.d === source ? F_DIRTY : F_PENDING;
-      const clean =
-        (f & (F_DIRTY | F_PENDING)) === 0 || (forceStamp !== 0 && comp._m !== forceStamp);
-      if (forceStamp !== 0) comp._m = forceStamp;
+      const clean = !(f & (F_DIRTY | F_PENDING)) || (errStamp !== 0 && comp._m !== errStamp);
+      if (errStamp) comp._m = errStamp;
       if (clean || flag < (f & F_PENDING)) {
         sub.flags = (f & ~(F_PENDING | F_ERROR)) | (f & F_DIRTY || flag);
       }
@@ -347,7 +347,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   _syncEvalScope = scope;
   node._c = ++scope._c;
   node._u = undefined;
-  if (node._r) node._r = undefined;
+  node._r = undefined;
   node.flags = (pf & ~(F_PENDING | F_EXTERNAL)) | F_DIRTY | F_ERROR | F_RECURSED_CHECK;
 
   let next: T;
@@ -363,23 +363,6 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
     node.flags &= ~F_RECURSED_CHECK;
   }
 
-  node.flags &= ~(F_DIRTY | F_ERROR);
-  if ((node._r as DepNode | undefined) === node) node._r = undefined;
-
-  const tail = node._u as Link | undefined;
-  let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
-  if (stale !== undefined) {
-    if (tail !== undefined) tail.n = undefined;
-    else node._deps = undefined;
-    const watched = (node.flags & F_UNWATCHED) === 0;
-    do {
-      const nx: Link | undefined = stale.n;
-      stale.p = stale.n = undefined;
-      if (watched) unlinkSub(stale);
-      stale = nx;
-    } while (stale !== undefined);
-  }
-
   const eq = node._eq;
   let changed: boolean;
   try {
@@ -387,11 +370,13 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
       (pf & F_HAS_VALUE) === 0 ||
       !(eq !== undefined ? eq(node._val, next) : Object.is(node._val, next));
   } catch (err) {
-    node.flags |= F_DIRTY | F_ERROR;
     node._r = undefined;
     safeOnError(scope, err, 'compute', true);
     throw err;
   }
+
+  node.flags &= ~(F_DIRTY | F_ERROR);
+  if ((node._r as DepNode | undefined) === node) node._r = undefined;
   if (changed) {
     node.flags |= F_HAS_VALUE;
     node._val = next;
@@ -403,7 +388,30 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
       }
     }
   }
+
+  const tail = node._u as Link | undefined;
+  let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
+  let staleErr: unknown = NO_ERR;
+  if (stale !== undefined) {
+    if (tail !== undefined) tail.n = undefined;
+    else node._deps = undefined;
+    const watched = (node.flags & F_UNWATCHED) === 0;
+    do {
+      const nx: Link | undefined = stale.n;
+      stale.p = stale.n = undefined;
+      if (watched) {
+        try {
+          unlinkSub(stale);
+        } catch (err) {
+          if (staleErr === NO_ERR) staleErr = err;
+        }
+      }
+      stale = nx;
+    } while (stale !== undefined);
+  }
+
   if (onComp !== undefined) onComp(node, changed, performance.now() - t0);
+  if (staleErr !== NO_ERR) throw staleErr;
 }
 
 // Fast-path watched-only Pull (zero _m/_r/F_EXTERNAL/try-catch overhead in hot loop)
@@ -458,7 +466,6 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
   const stamp = ++scope._c;
   let cur = root;
   let l = root._deps;
-  let dirty = 0;
 
   outer: for (;;) {
     while (l !== undefined) {
@@ -467,7 +474,6 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
       if ((df & F_ATOM_EXT) === F_ATOM_EXT) runUntracked(scope, () => dep.get());
       if (dep._version !== l.v) break;
       if ((df & F_DIRTY) !== 0) {
-        dirty = 1;
         updateComputed(dep as ComputedNode<any>, scope);
         if (dep._version !== l.v) break;
       } else if ((df & F_UNWATCHED) !== 0 ? dep._m !== stamp : (df & F_PENDING) !== 0) {
@@ -487,10 +493,7 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
     if (l === undefined) {
       cur.flags &= ~F_PENDING;
       cur._m = stamp;
-      if (cur._r !== undefined) {
-        if (dirty === 0 && (cur.flags & F_EXTERNAL) === 0) cur._rv = cur._r._version;
-        else cur._r = undefined;
-      }
+      cur._r = undefined;
       if (stk.length === base) return;
       const pl = stk.pop()!;
       cur = pl.s as ComputedNode<any>;
@@ -498,7 +501,6 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
       continue;
     }
 
-    dirty = 1;
     while (stk.length > base) {
       const pl = stk.pop()!;
       const pc = pl.d as ComputedNode<any>;
@@ -529,14 +531,16 @@ function pull(root: ComputedNode<any>, f: number, scope: ScopeImpl): void {
   }
 }
 
-function drainHooks(scope: ScopeImpl, hooks: Set<() => void>): void {
-  const prevHookScope = _flushHookScope;
-  _flushHookScope = scope;
-  for (const fn of hooks) {
-    hooks.delete(fn);
-    fn();
+function drainHooks(hooks: Set<() => void>): void {
+  try {
+    for (const fn of hooks) {
+      hooks.delete(fn);
+      fn();
+    }
+  } catch (err) {
+    _lastHookErr = err;
+    throw err;
   }
-  _flushHookScope = prevHookScope;
 }
 
 // Zero-try happy-path drain for V8 TurboFan inlining (recovers ~20-25ns on B1)
@@ -545,7 +549,7 @@ function _drain(scope: ScopeImpl): number {
   for (;;) {
     const hooks = scope._flushHooks;
     if (hooks !== undefined && hooks.size > 0) {
-      drainHooks(scope, hooks);
+      drainHooks(hooks);
       continue;
     }
     const eff = scope._qh;
@@ -584,10 +588,10 @@ function safeOnError(
 }
 
 function reportDrainErr(scope: ScopeImpl, err: unknown): void {
-  const isHook = _flushHookScope === scope;
-  if (isHook) _flushHookScope = undefined;
+  const isHook = _lastHookErr === err;
+  if (isHook) _lastHookErr = NO_ERR;
   const wasComp = _lastComputeErr === err;
-  _lastComputeErr = NO_ERR;
+  if (wasComp) _lastComputeErr = NO_ERR;
   if (!wasComp) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
 }
 
@@ -607,7 +611,6 @@ function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
 export function flushScope(scope: ScopeImpl): void {
   scope._batchDepth++;
   const prevSub = scope._sub;
-  const prevHookScope = _flushHookScope;
   scope._sub = undefined;
   let count = 0;
   try {
@@ -634,11 +637,8 @@ export function flushScope(scope: ScopeImpl): void {
     throw err;
   } finally {
     scope._sub = prevSub;
-    _flushHookScope = prevHookScope;
-    scope._batchDepth--;
-    if (scope._batchDepth === 0) _lastComputeErr = NO_ERR;
-    const inst = scope._inst;
-    if (inst) inst.onFlush?.(count);
+    if (!--scope._batchDepth) _lastComputeErr = _lastHookErr = NO_ERR;
+    scope._inst?.onFlush?.(count);
   }
 }
 
@@ -969,6 +969,7 @@ export class ScopeImpl implements ReactiveScope {
   declare _cleanups: Set<CleanupFn> | undefined;
   declare _keyed: Map<string, WritableSignal<any>> | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
+  declare _hydrating: boolean | undefined;
   declare _inst: ScopeInstrumentation | undefined;
 
   constructor(options?: ScopeOptions) {

@@ -1,3 +1,4 @@
+import { F_IS_EFFECT } from './flags.ts';
 import {
   AtomNode,
   ComputedNode,
@@ -112,6 +113,8 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
   declare intents: LayerIntentRecord<T>[] | undefined;
   declare onValueChange: ((atom: AtomNode<T>, nextVal: T) => void) | undefined;
   declare onBaseChange: ((atom: AtomNode<T>, prevBase: T, nextBase: T) => void) | undefined;
+  declare storeParent: DraftStoreTarget<any> | undefined;
+  declare storeKey: string | symbol | undefined;
 
   constructor(atom: AtomNode<T>) {
     this.baseVal = atom._val;
@@ -120,6 +123,8 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
     this.intents = undefined;
     this.onValueChange = undefined;
     this.onBaseChange = undefined;
+    this.storeParent = undefined;
+    this.storeKey = undefined;
   }
 
   write(atom: AtomNode<T>, next: T | ((prev: T) => T)): void {
@@ -180,11 +185,11 @@ export function applyAtomEffectiveValue<T>(atom: AtomNode<T>, nextEff: T): void 
     emitAtom(atom, nextEff);
     return;
   }
+  const sc = atom._scope;
   atom._val = nextEff;
   atom._version++;
-  const sc = atom._scope;
-  ext.onValueChange(atom, nextEff);
   if (atom._subs !== undefined) propagate(atom, atom._subs, sc);
+  ext.onValueChange(atom, nextEff);
   if (sc._batchDepth === 0 && sc._qh !== undefined) flushScope(sc);
 }
 
@@ -218,22 +223,37 @@ export function writeAtomBase<T>(atom: AtomNode<T>, nextBase: T): void {
   }
 }
 
+export function syncRollbackEffects(atom: AtomNode<any>, prevEffVer: number): void {
+  const ver = atom._version;
+  for (let l = atom._subs; l !== undefined; l = l.b) {
+    if ((l.s.flags & F_IS_EFFECT) !== 0 && l.v === prevEffVer) {
+      l.v = ver;
+    }
+  }
+}
+
 export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: number): void {
   const ext = atom._ext as SharedAtomExt<T> | undefined;
   if (ext !== undefined) {
-    ext.baseVal = prevBase;
-    ext.baseVer = prevBaseVer;
+    const eq = atom._eq;
+    const baseSame =
+      eq === undefined ? Object.is(ext.baseVal, prevBase) : eq(ext.baseVal, prevBase);
+    if (!baseSame) {
+      ext.baseVal = prevBase;
+      ext.baseVer++;
+    }
     recomputeAtomEffectiveValue(atom, ext);
     return;
   }
   const prevEff = atom._val;
   const eq = atom._eq;
   if (eq === undefined ? Object.is(prevEff, prevBase) : eq(prevEff, prevBase)) {
-    atom._version = prevBaseVer;
+    syncRollbackEffects(atom, prevBaseVer);
     return;
   }
   atom._val = prevBase;
-  atom._version = prevBaseVer;
+  atom._version++;
+  syncRollbackEffects(atom, prevBaseVer);
   const subs = atom._subs;
   if (subs !== undefined) {
     const sc = atom._scope;
@@ -302,26 +322,15 @@ export function resolveScope(scope?: ReactiveScope): ScopeImpl {
 }
 
 export type WriteCaptureFn = (
-  atom: AtomNode<any>,
+  target: AtomNode<any> | DraftStoreTarget<any>,
   prevBase: unknown,
   nextBase: unknown,
   prevBaseVer: number,
 ) => void;
 
-export type StoreWriteCaptureFn = (
-  store: DraftStoreTarget<any>,
-  prevBase: unknown,
-  nextBase: unknown,
-) => void;
-
-export interface WriteCaptureEntry {
-  w: WriteCaptureFn;
-  s: StoreWriteCaptureFn | undefined;
-}
-
 export interface WriteCaptureHandle {
   base: ScopeInstrumentation | undefined;
-  captures: WriteCaptureEntry[];
+  captures: WriteCaptureFn[];
   proxy: ScopeInstrumentation;
   synced: boolean;
 }
@@ -355,29 +364,24 @@ export function setBaseInstrumentation(
   }
 }
 
-export function pushWriteCapture(
-  sc: ScopeImpl,
-  capture: WriteCaptureFn,
-  storeCapture?: StoreWriteCaptureFn,
-): WriteCaptureHandle {
-  const entry: WriteCaptureEntry = { w: capture, s: storeCapture };
+export function pushWriteCapture(sc: ScopeImpl, capture: WriteCaptureFn): WriteCaptureHandle {
   let mux = _instMux.get(sc);
   if (mux === undefined) {
-    const captures: WriteCaptureEntry[] = [entry];
+    const captures: WriteCaptureFn[] = [capture];
     const m: WriteCaptureHandle = {
       base: sc._inst,
       captures,
       synced: false,
       proxy: {
-        onWrite(atom, prevBase, nextBase, prevBaseVer) {
-          const cap = captures[captures.length - 1];
-          if (cap !== undefined) cap.w(atom, prevBase, nextBase, prevBaseVer);
-          else m.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
+        onWrite(a, p, n, v) {
+          const c = captures[captures.length - 1];
+          if (c !== undefined) c(a, p, n, v);
+          else m.base?.onWrite?.(a, p, n, v);
         },
-        onStoreWrite(store, prevBase, nextBase) {
-          const cap = captures[captures.length - 1];
-          if (cap?.s !== undefined) cap.s(store, prevBase, nextBase);
-          else m.base?.onStoreWrite?.(store, prevBase, nextBase);
+        onStoreWrite(s, p, n) {
+          const c = captures[captures.length - 1];
+          if (c !== undefined) c(s, p, n, -1);
+          else m.base?.onStoreWrite?.(s, p, n);
         },
         onCompute: undefined,
         onFlush: undefined,
@@ -388,7 +392,7 @@ export function pushWriteCapture(
     mux = m;
   } else {
     if (mux.captures.length === 0 && sc._inst !== mux.proxy) mux.base = sc._inst;
-    mux.captures.push(entry);
+    mux.captures.push(capture);
   }
   if (mux.captures.length === 1) {
     if (mux.base !== undefined || mux.synced) syncProxy(mux);
@@ -403,39 +407,28 @@ export function popWriteCapture(
   capture: WriteCaptureFn,
 ): void {
   const caps = mux.captures;
-  let idx = caps.length - 1;
-  while (idx >= 0 && caps[idx]!.w !== capture) idx--;
+  const idx = caps.lastIndexOf(capture);
   if (idx >= 0) caps.splice(idx, 1);
   if (caps.length === 0) sc._inst = mux.base;
 }
 
-export function shouldForwardCapturedWrite(mux: WriteCaptureHandle): boolean {
-  return mux.captures.length > 1 || mux.base?.onWrite !== undefined;
-}
-
-export function shouldForwardCapturedStoreWrite(mux: WriteCaptureHandle): boolean {
-  return mux.captures.length > 1 || mux.base?.onStoreWrite !== undefined;
+export function shouldForwardCapturedWrite(mux: WriteCaptureHandle, prevBaseVer: number): boolean {
+  return (
+    mux.captures.length > 1 ||
+    (prevBaseVer < 0 ? mux.base?.onStoreWrite : mux.base?.onWrite) !== undefined
+  );
 }
 
 export function emitCapturedWrite(
   mux: WriteCaptureHandle,
-  atom: AtomNode<any>,
+  target: AtomNode<any> | DraftStoreTarget<any>,
   prevBase: unknown,
   nextBase: unknown,
   prevBaseVer: number,
 ): void {
-  const cap = mux.captures[mux.captures.length - 1];
-  if (cap !== undefined) cap.w(atom, prevBase, nextBase, prevBaseVer);
-  else mux.base?.onWrite?.(atom, prevBase, nextBase, prevBaseVer);
-}
-
-export function emitCapturedStoreWrite(
-  mux: WriteCaptureHandle,
-  store: DraftStoreTarget<any>,
-  prevBase: unknown,
-  nextBase: unknown,
-): void {
-  const cap = mux.captures[mux.captures.length - 1];
-  if (cap?.s !== undefined) cap.s(store, prevBase, nextBase);
-  else mux.base?.onStoreWrite?.(store, prevBase, nextBase);
+  const c = mux.captures[mux.captures.length - 1];
+  if (c !== undefined) c(target, prevBase, nextBase, prevBaseVer);
+  else if (prevBaseVer < 0)
+    mux.base?.onStoreWrite?.(target as DraftStoreTarget<any>, prevBase, nextBase);
+  else mux.base?.onWrite?.(target as AtomNode<any>, prevBase, nextBase, prevBaseVer);
 }

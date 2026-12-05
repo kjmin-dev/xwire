@@ -15,7 +15,6 @@ import {
   scheduleFlushHook,
   setBaseInstrumentation,
   writeSignalBase,
-  type DraftStoreTarget,
   type LiftedWritableSignal,
   type ScopeInstrumentation,
 } from '../core/internal.ts';
@@ -57,6 +56,7 @@ export interface SyncBridgeOptions {
   atoms?: Record<string, WritableSignal<any>>;
   filter?: (key: string) => boolean;
   createTxId?: () => string;
+  onPushError?: (error: unknown, patches: readonly StatePatch[]) => void;
 }
 
 export interface SyncBridgeHandle {
@@ -117,22 +117,14 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
         try {
           this._sync(source.getSnapshot());
           const unsub = source.subscribe((nextView) => {
-            if (!active) return;
-            const eq2 = this._eq;
-            if (this._in && (eq2 ? eq2(this._val, nextView) : Object.is(this._val, nextView))) {
-              return;
-            }
-            this._in = true;
-            emitAtom(this, nextView);
+            if (active) this._sync(nextView, true);
           });
           return () => {
-            active = false;
-            this._lv = false;
+            active = this._lv = false;
             unsub();
           };
         } catch (err) {
-          active = false;
-          this._lv = false;
+          active = this._lv = false;
           throw err;
         }
       },
@@ -143,10 +135,12 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
     this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
   }
 
-  _sync(snap: TView): void {
+  _sync(snap: TView, emit?: boolean): void {
     const eq = this._eq;
-    if (!this._in || !(eq ? eq(this._val, snap) : Object.is(this._val, snap))) {
-      this._in = true;
+    if (this._in && (eq ? eq(this._val, snap) : Object.is(this._val, snap))) return;
+    this._in = true;
+    if (emit) emitAtom(this, snap);
+    else {
       this._val = snap;
       this._version++;
     }
@@ -160,6 +154,14 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
     }
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;
+  }
+
+  override set(): void {
+    throw new TypeError('Read-only');
+  }
+
+  override setValue(): void {
+    this.set();
   }
 }
 
@@ -191,37 +193,31 @@ interface InstHub {
 const _hubs = /* @__PURE__ */ new WeakMap<ScopeImpl, InstHub>();
 const _revKeyed = /* @__PURE__ */ new WeakMap<
   Map<string, WritableSignal<any>>,
-  { rev: WeakMap<object, string>; size: number }
+  { r: WeakMap<object, string>; s: number }
 >();
 
 function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
-  if (target instanceof AtomNode && target._ext?.key !== undefined) {
-    return target._ext.key;
-  }
+  if (target instanceof AtomNode && target._ext?.key !== undefined) return target._ext.key;
   const keyed = sc._keyed;
-  if (keyed === undefined) return undefined;
-  let cache = _revKeyed.get(keyed);
-  if (cache === undefined || cache.size !== keyed.size) {
-    const rev = new WeakMap<object, string>();
-    for (const [k, s] of keyed) rev.set(s, k);
-    cache = { rev, size: keyed.size };
-    _revKeyed.set(keyed, cache);
+  if (!keyed) return undefined;
+  let c = _revKeyed.get(keyed);
+  if (!c || c.s !== keyed.size) {
+    const r = new WeakMap<object, string>();
+    for (const [k, s] of keyed) r.set(s, k);
+    _revKeyed.set(keyed, (c = { r, s: keyed.size }));
   }
-  const hit = cache.rev.get(target);
-  if (hit !== undefined && keyed.get(hit) === target) return hit;
-  return undefined;
+  const hit = c.r.get(target);
+  return hit !== undefined && keyed.get(hit) === target ? hit : undefined;
 }
 
 function syncHub(sc: ScopeImpl, hub: InstHub): void {
   let active = false;
-  for (let k = 0; k < HOOK_KEYS.length; k++) {
-    const key = HOOK_KEYS[k]!;
+  for (const key of HOOK_KEYS) {
     const fns = hub.h[key];
     if (fns.length > 0) {
       active = true;
       (hub.inst as Record<HookKey, AnyFn | undefined>)[key] = (...args: unknown[]) => {
-        const list = fns.slice();
-        for (let i = 0; i < list.length; i++) list[i]!(...args);
+        for (const fn of fns.slice()) fn(...args);
       };
     } else {
       hub.inst[key] = undefined;
@@ -237,17 +233,14 @@ function syncHub(sc: ScopeImpl, hub: InstHub): void {
 
 function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Unsubscribe {
   let hub = _hubs.get(sc);
-  if (hub === undefined) {
-    hub = {
-      h: { onWrite: [], onStoreWrite: [], onCompute: [], onFlush: [], onError: [] },
-      inst: {},
-    };
-    _hubs.set(sc, hub);
+  if (!hub) {
+    const h = {} as Record<HookKey, AnyFn[]>;
+    for (const k of HOOK_KEYS) h[k] = [];
+    _hubs.set(sc, (hub = { h, inst: {} }));
   }
-  for (let k = 0; k < HOOK_KEYS.length; k++) {
-    const key = HOOK_KEYS[k]!;
+  for (const key of HOOK_KEYS) {
     const fn = hooks[key] as AnyFn | undefined;
-    if (fn !== undefined) hub.h[key].push(fn);
+    if (fn) hub.h[key].push(fn);
   }
   syncHub(sc, hub);
 
@@ -257,13 +250,13 @@ function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentation): Un
     active = false;
     unregScope();
     const cur = _hubs.get(sc);
-    if (cur === undefined) return;
-    for (let k = 0; k < HOOK_KEYS.length; k++) {
-      const key = HOOK_KEYS[k]!;
+    if (!cur) return;
+    for (const key of HOOK_KEYS) {
       const fn = hooks[key] as AnyFn | undefined;
-      if (fn !== undefined) {
-        const i = cur.h[key].indexOf(fn);
-        if (i >= 0) cur.h[key].splice(i, 1);
+      if (fn) {
+        const fns = cur.h[key];
+        const i = fns.indexOf(fn);
+        if (i >= 0) fns.splice(i, 1);
       }
     }
     syncHub(sc, cur);
@@ -283,61 +276,39 @@ export function attachInspector(
   const insp = (isScope ? maybeInspector : scopeOrInspector) as InspectorHook;
 
   const hooks: ScopeInstrumentation = {};
-  if (insp.onWrite !== undefined) {
+  if (insp.onWrite) {
     const fn = insp.onWrite;
-    hooks.onWrite = (atom, prevBase, nextBase, prevBaseVer) => {
+    const emit = (t: object, prevValue: unknown, nextValue: unknown, version: number): void =>
       fn({
         type: 'write',
         scope: sc,
-        target: atom,
-        key: findSignalKey(sc, atom),
-        prevValue: prevBase,
-        nextValue: nextBase,
-        version: prevBaseVer + 1,
+        target: t as ReadableSignal<unknown>,
+        key: findSignalKey(sc, t),
+        prevValue,
+        nextValue,
+        version,
       });
-    };
-    hooks.onStoreWrite = (store, prevBase, nextBase) => {
-      fn({
-        type: 'write',
-        scope: sc,
-        target: store as unknown as ReadableSignal<unknown>,
-        key: findSignalKey(sc, store),
-        prevValue: prevBase,
-        nextValue: nextBase,
-        version: store._draftVersion('committed'),
-      });
-    };
+    hooks.onWrite = (a, p, n, v) => emit(a, p, n, v + 1);
+    hooks.onStoreWrite = (s, p, n) => emit(s, p, n, s._draftVersion('committed'));
   }
-  if (insp.onCompute !== undefined) {
+  if (insp.onCompute) {
     const fn = insp.onCompute;
-    hooks.onCompute = (comp: ComputedNode<any>, changed, durationMs) => {
+    hooks.onCompute = (c: ComputedNode<any>, changed, durationMs) =>
       fn({
         type: 'compute',
         scope: sc,
-        target: comp,
-        value: comp._val,
+        target: c,
+        value: c._val,
         changed,
         durationMs,
-        version: comp._version,
+        version: c._version,
       });
-    };
   }
-  if (insp.onFlush !== undefined) {
+  if (insp.onFlush) {
     const fn = insp.onFlush;
-    hooks.onFlush = (effectCount) => {
-      fn({
-        type: 'flush',
-        scope: sc,
-        effectCount,
-      });
-    };
+    hooks.onFlush = (effectCount) => fn({ type: 'flush', scope: sc, effectCount });
   }
-  if (insp.onError !== undefined) {
-    const fn = insp.onError;
-    hooks.onError = (err, source) => {
-      fn(err, source);
-    };
-  }
+  if (insp.onError) hooks.onError = insp.onError;
   return registerInstrumentation(sc, hooks);
 }
 
@@ -365,54 +336,45 @@ export function createSyncBridge(
   const mkTxId = opts?.createTxId ?? (() => `tx_${++txSeq}`);
 
   let explicitByKey: Map<string, WritableSignal<any>> | undefined;
-  let explicitByAtom: Map<AtomNode<any>, string> | undefined;
-  let explicitByStore: Map<DraftStoreTarget<any>, string> | undefined;
+  let explicitByTarget: Map<object, string> | undefined;
   let derivedByRoot: Map<object, { key: string; sig: LiftedWritableSignal<any> }[]> | undefined;
-  if (opts?.atoms !== undefined) {
+  if (opts?.atoms) {
     explicitByKey = new Map();
-    explicitByAtom = new Map();
-    const keys = Object.keys(opts.atoms);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      const sig = opts.atoms[k]!;
+    explicitByTarget = new Map();
+    for (const [k, sig] of Object.entries(opts.atoms)) {
       const dep = resolveDepNode(sig);
-      if (dep !== undefined && dep._scope !== sc) {
-        throw new Error('[@xwire/core/protocol] Signal belongs to a different scope');
-      }
+      if (dep && dep._scope !== sc) throw new Error('different scope');
       explicitByKey.set(k, sig);
-      if (sig instanceof AtomNode) {
-        explicitByAtom.set(sig, k);
-      } else if (isDraftStoreTarget(sig)) {
-        (explicitByStore ??= new Map()).set(sig, k);
+      if (sig instanceof AtomNode || isDraftStoreTarget(sig)) {
+        explicitByTarget.set(sig, k);
       } else if (isLiftedSignal(sig)) {
         const rootSig = sig._rootSignal();
         let list = derivedByRoot?.get(rootSig);
-        if (list === undefined) {
-          list = [];
-          (derivedByRoot ??= new Map()).set(rootSig, list);
-        }
+        if (!list) (derivedByRoot ??= new Map()).set(rootSig, (list = []));
         list.push({ key: k, sig });
       }
     }
   }
 
   const pending = new Map<string, unknown>();
+  const sentTxIds = new Set<string>();
   let applyingRemote = false;
   let disposed = false;
 
   const flushPending = (): void => {
     if (disposed || pending.size === 0) return;
     const txId = mkTxId();
+    if (sentTxIds.size > 63) sentTxIds.delete(sentTxIds.values().next().value!);
+    sentTxIds.add(txId);
     const patches: StatePatch[] = [];
-    for (const [key, value] of pending) {
-      patches.push({ key, value, origin: 'local', txId });
-    }
+    for (const [key, value] of pending) patches.push({ key, value, origin: 'local', txId });
     pending.clear();
     const res = adapter.push(patches);
-    if (res !== undefined && typeof (res as PromiseLike<void>).then === 'function') {
+    if (typeof (res as PromiseLike<void> | undefined)?.then === 'function') {
       void Promise.resolve(res).catch((err: unknown) => {
         try {
-          sc._inst?.onError?.(err, 'flushHook');
+          if (opts?.onPushError) opts.onPushError(err, patches);
+          else sc._inst?.onError?.(err, 'flushHook');
         } catch {
           // Keep async rejection isolated if an error reporter throws.
         }
@@ -428,19 +390,15 @@ export function createSyncBridge(
 
   const emitDerived = (root: object, prevBase: unknown, nextBase: unknown): void => {
     const list = derivedByRoot?.get(root);
-    if (list !== undefined) {
-      for (let i = 0; i < list.length; i++) {
-        const entry = list[i]!;
-        const pv = entry.sig._readFromRoot!(prevBase);
-        const nv = entry.sig._readFromRoot!(nextBase);
-        if (!Object.is(pv, nv)) enqueueKey(entry.key, nv);
+    if (list) {
+      for (const e of list) {
+        const nv = e.sig._readFromRoot!(nextBase);
+        if (!Object.is(e.sig._readFromRoot!(prevBase), nv)) enqueueKey(e.key, nv);
       }
     }
-    const keyed = sc._keyed;
-    if (keyed !== undefined) {
-      for (const [k, sig] of keyed) {
-        if (sig instanceof AtomNode || isDraftStoreTarget(sig)) continue;
-        if (explicitByKey !== undefined && explicitByKey.has(k)) continue;
+    if (sc._keyed) {
+      for (const [k, sig] of sc._keyed) {
+        if (sig instanceof AtomNode || isDraftStoreTarget(sig) || explicitByKey?.has(k)) continue;
         if (isLiftedSignal(sig) && sig._rootSignal() === root) {
           const nv = sig._readFromRoot(nextBase);
           if (!Object.is(sig._readFromRoot(prevBase), nv)) enqueueKey(k, nv);
@@ -449,47 +407,44 @@ export function createSyncBridge(
     }
   };
 
-  const unsubInst = registerInstrumentation(sc, {
-    onWrite(atom, prevBase, nextBase) {
-      if (disposed || applyingRemote) return;
-      const key = explicitByAtom?.get(atom) ?? findSignalKey(sc, atom);
-      if (key !== undefined) enqueueKey(key, nextBase);
-      emitDerived(atom, prevBase, nextBase);
-    },
-    onStoreWrite(store, prevBase, nextBase) {
-      if (disposed || applyingRemote) return;
-      const key = explicitByStore?.get(store) ?? findSignalKey(sc, store);
-      if (key !== undefined) enqueueKey(key, nextBase);
-      emitDerived(store, prevBase, nextBase);
-    },
-  });
+  const onLocal = (t: object, p: unknown, n: unknown): void => {
+    if (disposed || applyingRemote || sc._hydrating) return;
+    const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
+    if (key !== undefined) enqueueKey(key, n);
+    emitDerived(t, p, n);
+  };
+  const unsubInst = registerInstrumentation(sc, { onWrite: onLocal, onStoreWrite: onLocal });
 
-  const unsubRemote = adapter.subscribe((patches) => {
-    if (disposed || patches.length === 0) return;
-    sc._batchDepth++;
-    const prevApplying = applyingRemote;
-    applyingRemote = true;
-    try {
-      for (let i = 0; i < patches.length; i++) {
-        const patch = patches[i]!;
-        const key = patch.key;
-        if (filter !== undefined && !filter(key)) continue;
-        const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
-        if (target !== undefined) {
-          const hyd = sc._hydrated;
-          if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) {
-            sc._hydrated = undefined;
+  let unsubRemote: Unsubscribe;
+  try {
+    unsubRemote = adapter.subscribe((patches) => {
+      if (disposed || !patches.length) return;
+      sc._batchDepth++;
+      const prevApplying = applyingRemote;
+      applyingRemote = true;
+      try {
+        for (const patch of patches) {
+          if (sentTxIds.has(patch.txId)) continue;
+          const key = patch.key;
+          if (filter && !filter(key)) continue;
+          const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
+          if (target) {
+            const hyd = sc._hydrated;
+            if (hyd?.delete(key) && !hyd.size) sc._hydrated = undefined;
+            writeSignalBase(sc, target, patch.value);
+          } else {
+            (sc._hydrated ??= new Map()).set(key, patch.value);
           }
-          writeSignalBase(sc, target, patch.value);
-        } else {
-          (sc._hydrated ??= new Map()).set(key, patch.value);
         }
+      } finally {
+        applyingRemote = prevApplying;
+        endBatch(sc);
       }
-    } finally {
-      applyingRemote = prevApplying;
-      endBatch(sc);
-    }
-  });
+    });
+  } catch (err) {
+    unsubInst();
+    throw err;
+  }
 
   const disposeBridge = (): void => {
     if (disposed) return;
