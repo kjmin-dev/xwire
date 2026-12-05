@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # dtolnay/rust-toolchain pre-creates future Rust version tags (e.g. 1.120.0)
+      # that do not exist yet; pin the toolchain via `with.toolchain` instead.
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       github-actions:
         patterns:
