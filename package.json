@@ -79,6 +79,7 @@
     "build": "npm run clean && tsrs -p tsconfig.build.json && node ./scripts/rewrite-dts-extensions.ts",
     "verify:dist": "node ./scripts/verify-dist.ts",
     "verify:dist:bun": "bun ./scripts/verify-dist.ts",
+    "verify:dist:runtime": "node ./scripts/verify-dist-runtime.mjs",
     "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.build.json --noEmit --fast",
     "typecheck:bench": "tsrs -p bench/tsconfig.json --noEmit --fast",
     "lint": "oxlint",
@@ -101,7 +102,8 @@
     "oxlint": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "tsrs": "7.1.0-beta.tsrs9"
+    "tsrs": "7.1.0-beta.tsrs9",
+    "typescript": "^5.9.3"
   },
   "peerDependencies": {
     "react": ">=18.0.0"
