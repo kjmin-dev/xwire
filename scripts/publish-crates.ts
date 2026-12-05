@@ -1,15 +1,15 @@
-// Publishes the five `crosswire*` workspace crates to crates.io in strict dependency order,
+// Publishes the five `zwire*` workspace crates to crates.io in strict dependency order,
 // authenticating exclusively through OIDC Trusted Publishing (`CRATES_OIDC_TOKEN` from
 // `rust-lang/crates-io-auth-action`); there is no static `CARGO_REGISTRY_TOKEN` fallback.
 //
 //   node ./scripts/publish-crates.ts [--dry-run]
 //
 // Topological publish order:
-//   1. crosswire-core
-//   2. crosswire-collections
-//   3. crosswire-tx          (depends on crosswire-core)
-//   4. crosswire-protocol    (depends on crosswire-core)
-//   5. crosswire             (facade depending on all four)
+//   1. zwire-core
+//   2. zwire-collections
+//   3. zwire-tx          (depends on zwire-core)
+//   4. zwire-protocol    (depends on zwire-core)
+//   5. zwire             (facade depending on all four)
 //
 // Already-published versions are detected via the crates.io sparse index and skipped so a rerun
 // after a partial failure resumes cleanly.
@@ -24,15 +24,15 @@ import { parseArgs } from 'node:util';
 import { readWorkspaceVersion } from './changelog.ts';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CRATES_DIR = path.join(ROOT_DIR, 'crates');
-const USER_AGENT = 'xwire-release (https://github.com/kjmin-dev/xwire)';
+const RUST_DIR = path.join(ROOT_DIR, 'rust');
+const USER_AGENT = 'zwire-release (https://github.com/kjmin-dev/zwire)';
 
 const CRATES_IN_ORDER = [
-  'crosswire-core',
-  'crosswire-collections',
-  'crosswire-tx',
-  'crosswire-protocol',
-  'crosswire',
+  'zwire-core',
+  'zwire-collections',
+  'zwire-tx',
+  'zwire-protocol',
+  'zwire',
 ] as const;
 
 function sparseIndexUrl(crateName: string): string {
@@ -77,14 +77,14 @@ async function waitForIndex(crateName: string, version: string): Promise<void> {
 
 function runCargo(args: string[], envOverrides?: Record<string, string>): void {
   execFileSync('cargo', args, {
-    cwd: CRATES_DIR,
+    cwd: RUST_DIR,
     stdio: 'inherit',
     env: { ...process.env, ...envOverrides },
   });
 }
 
 function verifyOfflineWorkspacePackaging(): void {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-crates-dry-run-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zwire-crates-dry-run-'));
   try {
     const cargoHome = path.join(tmpDir, 'cargo-home');
     const targetDir = path.join(tmpDir, 'target');
@@ -96,9 +96,9 @@ function verifyOfflineWorkspacePackaging(): void {
     const packagesDir = path.join(targetDir, 'package');
     const facadeDir = fs
       .readdirSync(packagesDir)
-      .find((name) => /^crosswire-\d/.test(name) && !name.endsWith('.crate'));
+      .find((name) => /^zwire-\d/.test(name) && !name.endsWith('.crate'));
     if (facadeDir === undefined) {
-      throw new Error(`Packaged crosswire facade directory not found in ${packagesDir}`);
+      throw new Error(`Packaged zwire facade directory not found in ${packagesDir}`);
     }
     const manifestPath = path.join(packagesDir, facadeDir, 'Cargo.toml');
     const localRegistry = path.join(packagesDir, 'tmp-registry').replaceAll('\\', '/');
@@ -139,7 +139,6 @@ async function main(): Promise<void> {
   const version = await readWorkspaceVersion(ROOT_DIR);
 
   const oidcToken = process.env.CRATES_OIDC_TOKEN || undefined;
-  // Never let an ambient static token authenticate `cargo publish`.
   delete process.env.CARGO_REGISTRY_TOKEN;
 
   if (oidcToken) {
@@ -150,7 +149,7 @@ async function main(): Promise<void> {
     );
   } else {
     throw new Error(
-      'Cannot publish to crates.io: OIDC Trusted Publishing did not issue a token (CRATES_OIDC_TOKEN unset). Check Trusted Publishing (kjmin-dev/xwire, release.yml) on all five crosswire* crates.',
+      'Cannot publish to crates.io: OIDC Trusted Publishing did not issue a token (CRATES_OIDC_TOKEN unset). Check Trusted Publishing (kjmin-dev/zwire, release.yml) on all five zwire* crates.',
     );
   }
 

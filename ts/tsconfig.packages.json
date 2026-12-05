@@ -1,0 +1,11 @@
+{
+  "$schema": "./node_modules/tsrs/schemas/tsconfig.schema.json",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "declaration": true,
+    "noEmit": true,
+    "isolatedDeclarations": true
+  },
+  "include": ["packages/core/src/**/*.ts", "packages/adapters/*/src/**/*.ts"]
+}

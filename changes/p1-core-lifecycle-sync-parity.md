@@ -1,2 +1,0 @@
-- **Core** — Add `ReactiveScope.dispose()`, `ReactiveScope.disposed`, `effect()` / `scope.effect()` auto-tracking side effects (TS & Rust `Scope::effect`), and cross-scope guards for `OptimisticLayer`, `Draft`, and `createSyncBridge`.
-- **Rust** — Achieve full `SyncScope` feature parity (`WeakSyncScope`, `SyncAtomOptions`, `SyncComputedOptions`, `SyncHookGuard`, `effect`, `dispose`, `on_watched`, `on_unwatched`, `on_error`, `mutate`, `try_with`) and per-thread isolated `SyncScope::batch()`.

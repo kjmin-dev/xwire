@@ -4,15 +4,15 @@
 //   node ./scripts/changelog.ts notes              print sorted release notes for the next version
 //   node ./scripts/changelog.ts release [version]  promote fragments into CHANGELOG.md and delete them
 //
-// Modeled after the fragment workflow in `xds`: pull requests never edit `CHANGELOG.md` directly
-// (eliminating merge conflicts on `## Unreleased`). Instead each PR adds `changes/<slug>.md`,
-// and `npm run release:changelog` assembles them deterministically by topic right before tagging.
+// Pull requests never edit `CHANGELOG.md` directly (eliminating merge conflicts on `## Unreleased`).
+// Instead each PR adds `changes/<slug>.md`, and `mise run release:changelog` assembles them
+// deterministically by topic right before tagging.
 
 import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { WORKSPACE_PACKAGES } from './packages.ts';
+import { WORKSPACE_PACKAGES } from '../ts/scripts/packages.ts';
 
 /** Directory holding unreleased changelog fragments relative to repo root. */
 export const CHANGES_DIR = 'changes';
@@ -36,6 +36,15 @@ const ENTRY_START_RE = /^- \*\*([^*]+)\*\* — \S/;
 const CONTINUATION_RE = /^ {2,}\S/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const CARGO_WORKSPACE_VERSION_RE = /\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m;
+const INTERNAL_CRATE_DEP_RE = /^(zwire(?:-[a-z]+)?)\s*=\s*\{[^}]*\bversion\s*=\s*"([^"]+)"/gm;
+
+const RUST_CRATE_MANIFESTS = [
+  'rust/crates/zwire-core/Cargo.toml',
+  'rust/crates/zwire-collections/Cargo.toml',
+  'rust/crates/zwire-tx/Cargo.toml',
+  'rust/crates/zwire-protocol/Cargo.toml',
+  'rust/crates/zwire/Cargo.toml',
+] as const;
 
 /** Parses one fragment file into one or more changelog entries. */
 export function parseFragment(file: string, content: string): ChangelogEntry[] {
@@ -61,7 +70,6 @@ export function parseFragment(file: string, content: string): ChangelogEntry[] {
     } else if (CONTINUATION_RE.test(line) && last !== undefined) {
       last.text += `\n${line.trimEnd()}`;
     } else if (line.trim() === '') {
-      // Blank lines would split the rendered markdown list once fragments are joined.
       throw new FragmentError(`${where}: an entry must not contain or be separated by blank lines`);
     } else {
       throw new FragmentError(
@@ -145,22 +153,23 @@ export function checkChangelog(changelog: string): string[] {
     : [];
 }
 
-/** Reads and asserts matching versions across all workspace package manifests and `crates/Cargo.toml`. */
+/** Reads and asserts matching versions across all TS workspace packages, `rust/Cargo.toml`, and internal Rust deps. */
 export async function readWorkspaceVersion(root: string): Promise<string> {
   const pkgPaths = WORKSPACE_PACKAGES.map((pkg) => ({
     name: pkg.name,
     isCore: pkg.isCore,
-    rel: path.join('packages', pkg.dirName, 'package.json'),
-    abs: path.join(root, 'packages', pkg.dirName, 'package.json'),
+    rel: path.posix.join('ts', pkg.relDir, 'package.json'),
+    abs: path.join(root, 'ts', pkg.relDir, 'package.json'),
   }));
-  const [cargoRaw, ...pkgRaws] = await Promise.all([
-    readFile(path.join(root, 'crates', 'Cargo.toml'), 'utf8'),
-    ...pkgPaths.map((p) => readFile(p.abs, 'utf8')),
+  const [cargoRaw, pkgRaws, crateRaws] = await Promise.all([
+    readFile(path.join(root, 'rust', 'Cargo.toml'), 'utf8'),
+    Promise.all(pkgPaths.map((p) => readFile(p.abs, 'utf8'))),
+    Promise.all(RUST_CRATE_MANIFESTS.map((rel) => readFile(path.join(root, rel), 'utf8'))),
   ]);
   const cargoMatch = CARGO_WORKSPACE_VERSION_RE.exec(cargoRaw.replaceAll('\r\n', '\n'));
   const cargoVersion = cargoMatch?.[1];
   if (cargoVersion === undefined || !SEMVER_RE.test(cargoVersion)) {
-    throw new FragmentError('crates/Cargo.toml is missing a valid [workspace.package] version');
+    throw new FragmentError('rust/Cargo.toml is missing a valid [workspace.package] version');
   }
 
   let version: string | undefined;
@@ -182,10 +191,10 @@ export async function readWorkspaceVersion(root: string): Promise<string> {
     }
     if (!meta.isCore) {
       const expectedPeer = `^${version}`;
-      const actualPeer = parsed.peerDependencies?.['@xwire/core'];
+      const actualPeer = parsed.peerDependencies?.['@zwire/core'];
       if (actualPeer !== expectedPeer) {
         throw new FragmentError(
-          `Peer range mismatch: ${meta.rel} declares "@xwire/core": ${String(actualPeer)}, expected "${expectedPeer}"`,
+          `Peer range mismatch: ${meta.rel} declares "@zwire/core": ${String(actualPeer)}, expected "${expectedPeer}"`,
         );
       }
     }
@@ -193,9 +202,24 @@ export async function readWorkspaceVersion(root: string): Promise<string> {
 
   if (version === undefined || version !== cargoVersion) {
     throw new FragmentError(
-      `Version mismatch: workspace packages have ${String(version)}, but crates/Cargo.toml has ${cargoVersion}`,
+      `Version mismatch: TS workspace packages have ${String(version)}, but rust/Cargo.toml has ${cargoVersion}`,
     );
   }
+
+  for (let i = 0; i < RUST_CRATE_MANIFESTS.length; i++) {
+    const rel = RUST_CRATE_MANIFESTS[i]!;
+    const raw = crateRaws[i]!.replaceAll('\r\n', '\n');
+    for (const match of raw.matchAll(INTERNAL_CRATE_DEP_RE)) {
+      const depName = match[1];
+      const depVer = match[2];
+      if (depVer !== version) {
+        throw new FragmentError(
+          `Internal Rust dependency mismatch: ${rel} pins ${String(depName)} to "${String(depVer)}", expected "${version}"`,
+        );
+      }
+    }
+  }
+
   return version;
 }
 

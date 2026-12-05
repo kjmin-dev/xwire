@@ -1,0 +1,38 @@
+{
+  "$schema": "./node_modules/tsrs/schemas/tsconfig.schema.json",
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023", "DOM"],
+    "types": ["node"],
+    "paths": {
+      "@zwire/core": ["./packages/core/src/index.ts"],
+      "@zwire/core/*": ["./packages/core/src/*/index.ts"],
+      "@zwire/react": ["./packages/adapters/react/src/index.ts"],
+      "@zwire/vue": ["./packages/adapters/vue/src/index.ts"],
+      "@zwire/solid": ["./packages/adapters/solid/src/index.ts"],
+      "@zwire/svelte": ["./packages/adapters/svelte/src/index.ts"]
+    },
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "exactOptionalPropertyTypes": false,
+    "erasableSyntaxOnly": true,
+    "rewriteRelativeImportExtensions": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "packages/core/src/**/*.ts",
+    "packages/adapters/*/src/**/*.ts",
+    "tests/**/*.ts",
+    "scripts/**/*.ts",
+    "../scripts/**/*.ts",
+    "oxlint.config.ts",
+    "oxfmt.config.ts"
+  ]
+}

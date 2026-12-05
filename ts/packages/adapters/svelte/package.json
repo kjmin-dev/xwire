@@ -1,0 +1,49 @@
+{
+  "name": "@zwire/svelte",
+  "version": "0.1.0",
+  "description": "Svelte 5 runes createSubscriber ref and store-contract adapter for @zwire/core",
+  "keywords": [
+    "reactive",
+    "signals",
+    "state-management",
+    "store",
+    "svelte",
+    "typescript",
+    "zwire"
+  ],
+  "homepage": "https://github.com/kjmin-dev/zwire#readme",
+  "bugs": {
+    "url": "https://github.com/kjmin-dev/zwire/issues"
+  },
+  "license": "MIT",
+  "author": "Kyoungjun Min",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kjmin-dev/zwire.git",
+    "directory": "ts/packages/adapters/svelte"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@zwire/core": "^0.1.0",
+    "svelte": ">=5.7.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

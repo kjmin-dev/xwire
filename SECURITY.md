@@ -10,11 +10,11 @@
 
 Please **do not** report security vulnerabilities through public GitHub issues.
 
-Instead, report them privately via [GitHub Security Advisories](https://github.com/kjmin-dev/xwire/security/advisories/new) for `kjmin-dev/xwire`.
+Instead, report them privately via [GitHub Security Advisories](https://github.com/kjmin-dev/zwire/security/advisories/new) for `kjmin-dev/zwire`.
 
 When reporting, please include:
 
-- The affected package or crate (`@xwire/core`, `crosswire-core`, `crosswire-protocol`, etc.) and version
+- The affected package or crate (`@zwire/core`, `zwire-core`, `zwire-protocol`, etc.) and version
 - A minimal reproduction or proof of concept
 - Any relevant runtime details (Node.js / Bun / browser / Rust toolchain / `no_std` target)
 

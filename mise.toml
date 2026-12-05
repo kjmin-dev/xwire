@@ -1,3 +1,93 @@
 [tools]
 node = "26.14.0"
 bun = "1.3.11"
+
+[tasks."sync:spec"]
+description = "Synchronize spec/conformance.json into rust/crates/zwire/tests/conformance.json"
+run = "node ./scripts/sync-spec.ts"
+
+[tasks."check:spec"]
+description = "Validate spec/ protocol docs, JSON Schema, and Rust conformance copy"
+run = "node ./scripts/sync-spec.ts --check"
+
+[tasks."check:changelog"]
+description = "Validate changes/ fragments, CHANGELOG.md, and cross-language version parity"
+run = """
+node ./scripts/changelog.ts check
+node --test ./scripts/changelog.test.ts
+"""
+
+[tasks."check:ts"]
+description = "Format check, type-aware lint, and typecheck the TypeScript workspace"
+dir = "ts"
+run = "npm run check"
+
+[tasks."check:rust"]
+description = "Format check, clippy (-D warnings, all/no-default/no_std), rustdoc, and wasm32 check"
+dir = "rust"
+run = """
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --no-default-features -- -D warnings
+cargo clippy -p zwire --no-default-features --features "core tx collections protocol" -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+cargo check --workspace --target wasm32-unknown-unknown --no-default-features
+cargo check -p zwire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
+"""
+
+[tasks.check]
+description = "Run all spec, changelog, TypeScript, and Rust static checks"
+depends = ["check:spec", "check:changelog", "check:ts", "check:rust"]
+
+[tasks.fmt]
+description = "Format TypeScript and Rust codebases"
+run = """
+npm --prefix ts run fmt
+(cd rust && cargo fmt --all)
+"""
+
+[tasks."build:ts"]
+description = "Build publishable ESM + declarations and verify dist exports (Node + Bun)"
+dir = "ts"
+run = """
+npm run build
+npm run verify:dist
+npm run verify:dist:bun
+npm run verify:dist:runtime
+"""
+
+[tasks."test:ts"]
+description = "Run full TypeScript test suite on Node (V8) and Bun (JSC)"
+dir = "ts"
+run = """
+npm test
+npm run test:bun
+"""
+
+[tasks."test:rust"]
+description = "Run full Rust workspace unit, integration, conformance, and doc tests"
+dir = "rust"
+run = """
+cargo test --workspace --all-targets --all-features
+cargo test --workspace --doc
+"""
+
+[tasks."test:examples"]
+description = "Run the cross-language Rust server <-> TypeScript client sync demo"
+run = "node ./examples/rust-ts-sync/run.ts"
+
+[tasks.test]
+description = "Run TypeScript, Rust, and cross-language example test suites"
+depends = ["test:ts", "test:rust", "test:examples"]
+
+[tasks."release:notes"]
+description = "Preview sorted release notes from changes/ fragments"
+run = "node ./scripts/changelog.ts notes"
+
+[tasks."release:changelog"]
+description = "Promote changes/ fragments into CHANGELOG.md"
+run = "node ./scripts/changelog.ts release"
+
+[tasks."release:bump"]
+description = "Bump version across all TS packages and Rust crates (usage: mise run release:bump -- 0.2.0)"
+run = "node ./scripts/bump-version.ts"

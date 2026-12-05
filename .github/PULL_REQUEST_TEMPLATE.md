@@ -10,21 +10,13 @@
 
 ## Verification
 
-### TypeScript (`@xwire/core`)
+### Unified (`mise`)
 
-- [ ] `npm run check`
-- [ ] `npm run typecheck:bench`
-- [ ] `npm run build`
-- [ ] `npm run verify:dist` & `npm run verify:dist:bun`
-- [ ] `npm test` & `npm run test:bun`
+- [ ] `mise run check` (`check:spec`, `check:changelog`, `check:ts`, `check:rust`)
+- [ ] `mise run build:ts` (`build`, `verify:dist`, `verify:dist:bun`, `verify:dist:runtime`)
+- [ ] `mise run test` (`test:ts` on Node & Bun, `test:rust`, `test:examples`)
 
-### Rust (`crates/`, Rust 1.100)
+### Benchmarks & Packaging
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- [ ] `cargo clippy --workspace --no-default-features -- -D warnings`
-- [ ] `cargo clippy -p crosswire --no-default-features --features "core tx collections protocol" -- -D warnings`
-- [ ] `cargo test --workspace --all-targets --all-features` & `cargo test --workspace --doc`
-- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps`
-- [ ] `cargo check --workspace --target wasm32-unknown-unknown --no-default-features`
-- [ ] `cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"`
+- [ ] `(cd ts && npm run typecheck:bench && node ./bench/run_precision_bench.ts --check-bundles && bun ./bench/run_precision_bench.ts --check-bundles)`
+- [ ] `(cd rust && cargo package --offline --workspace)`

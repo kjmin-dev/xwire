@@ -1,0 +1,17 @@
+{
+  "$schema": "../../../node_modules/tsrs/schemas/tsconfig.schema.json",
+  "extends": "../../../tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "paths": {},
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "noEmit": false,
+    "declaration": true,
+    "declarationMap": false,
+    "sourceMap": true,
+    "inlineSources": true,
+    "isolatedDeclarations": true
+  },
+  "include": ["src/**/*.ts"]
+}

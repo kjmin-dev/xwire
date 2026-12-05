@@ -1,4 +1,4 @@
-// Publishes `@xwire/*` workspace packages to npm exclusively through OIDC Trusted Publishing
+// Publishes `@zwire/*` workspace packages to npm exclusively through OIDC Trusted Publishing
 // (zero long-lived secrets); there is no static `NPM_TOKEN` fallback.
 //
 //   node ./scripts/publish-npm.ts --all <tarballs-dir> [--dry-run]
@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { WORKSPACE_PACKAGES, tarballFileName } from './packages.ts';
+import { WORKSPACE_PACKAGES, tarballFileName } from '../ts/scripts/packages.ts';
 
 const REGISTRY = 'https://registry.npmjs.org/';
 const IS_WIN = process.platform === 'win32';
@@ -111,7 +111,7 @@ function runNpm(
     env: {
       ...process.env,
       NPM_CONFIG_USERCONFIG: userConfigPath,
-      XWIRE_NPM_AUTH: token ?? '',
+      ZWIRE_NPM_AUTH: token ?? '',
     },
   });
   if (result.error) throw result.error;
@@ -148,8 +148,6 @@ async function publishOne(
   }
   const distTag = pkg.version.includes('-') ? 'next' : 'latest';
 
-  // Always test OIDC Trusted Publishing first so dry-run rehearsals verify OIDC readiness
-  // even when the current version is already published on npm.
   const oidc = await exchangeNpmOidcToken(pkg.name);
   let authToken: string | undefined;
 
@@ -162,7 +160,7 @@ async function publishOne(
     );
   } else {
     throw new Error(
-      `Cannot ${dryRun ? 'rehearse publishing' : 'publish'} ${pkg.name}: OIDC Trusted Publishing failed (${oidc.refused}). Check the Trusted Publisher at https://www.npmjs.com/package/${pkg.name}/access (kjmin-dev/xwire, release.yml).`,
+      `Cannot ${dryRun ? 'rehearse publishing' : 'publish'} ${pkg.name}: OIDC Trusted Publishing failed (${oidc.refused}). Check the Trusted Publisher at https://www.npmjs.com/package/${pkg.name}/access (kjmin-dev/zwire, release.yml).`,
     );
   }
 
@@ -223,19 +221,19 @@ async function main(): Promise<void> {
     });
   }
 
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xwire-npm-publish-'));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zwire-npm-publish-'));
   try {
     const anonymousNpmrc = path.join(workDir, 'anonymous.npmrc');
     const authenticatedNpmrc = path.join(workDir, 'authenticated.npmrc');
     fs.writeFileSync(anonymousNpmrc, `registry=${REGISTRY}\n`, 'utf8');
     fs.writeFileSync(
       authenticatedNpmrc,
-      `registry=${REGISTRY}\n//registry.npmjs.org/:_authToken=\${XWIRE_NPM_AUTH}\n`,
+      `registry=${REGISTRY}\n//registry.npmjs.org/:_authToken=\${ZWIRE_NPM_AUTH}\n`,
       'utf8',
     );
 
     for (const target of targets) {
-      // Publish in topological order (`@xwire/core` before framework adapter packages).
+      // Publish in topological order (`@zwire/core` before framework adapter packages).
       // oxlint-disable-next-line no-await-in-loop
       await publishOne(
         target.pkg,

@@ -14,7 +14,7 @@ updates:
           - '*'
 
   - package-ecosystem: npm
-    directory: /
+    directory: /ts
     schedule:
       interval: weekly
     groups:
@@ -22,7 +22,7 @@ updates:
         dependency-type: development
 
   - package-ecosystem: npm
-    directory: /bench
+    directory: /ts/bench
     schedule:
       interval: weekly
     groups:
@@ -31,7 +31,7 @@ updates:
           - '*'
 
   - package-ecosystem: cargo
-    directory: /crates
+    directory: /rust
     schedule:
       interval: weekly
     groups:
