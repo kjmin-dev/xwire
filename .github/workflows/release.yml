@@ -36,8 +36,9 @@ jobs:
 
       - uses: jdx/mise-action@v5
 
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
@@ -173,7 +174,9 @@ jobs:
 
       - uses: jdx/mise-action@v5
 
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
 
       - name: Publish workspace crates in dependency order (or dry-run)
         env:
