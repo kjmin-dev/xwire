@@ -1,0 +1,30 @@
+export {
+  atom,
+  batch,
+  computed,
+  createScope,
+  defaultScope,
+  onUnwatched,
+  onWatched,
+  subscribe,
+  untracked,
+} from './core/scope.ts';
+
+export type {
+  Atom,
+  AtomOptions,
+  CleanupFn,
+  Computed,
+  ComputedOptions,
+  EqualityFn,
+  ReactiveScope,
+  ReadableSignal,
+  ReadonlyAtom,
+  ScopeMode,
+  ScopeOptions,
+  Subscriber,
+  Unsubscribe,
+  UnwatchedHook,
+  WatchedHook,
+  WritableSignal,
+} from './core/types.ts';

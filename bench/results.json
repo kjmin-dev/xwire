@@ -1,0 +1,2042 @@
+{
+  "meta": {
+    "timestamp": "2026-12-04T15:37:17.707Z",
+    "nodeVersion": "v26.14.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "exposeGc": true,
+    "isolationMode": "process-isolated-per-candidate",
+    "checksumSink": 267703152905531,
+    "candidateBugFixes": [
+      {
+        "candidate": "cand-c-soa",
+        "file": "bench/candidates/cand_c_soa_flat.ts",
+        "bug": "flush() catch block aborted remaining queued subscribers without running them, leaving downstream computeds F_DIRTY while a subsequent unrelated flush cleared hasAbortedFlush = false, poisoning surviving downstream subscribers.",
+        "fix": "Drained remaining queued subscribers inside flush() catch block (each wrapped in try/catch) so dirty upstream computeds refresh cleanly without adding any happy-path overhead."
+      },
+      {
+        "candidate": "cand-e-delta",
+        "file": "bench/candidates/cand_e_delta_hybrid.ts",
+        "bug": "DeltaScope stored mode (\"ssr\" | \"client\") but did not suppress watcher registration when mode === \"ssr\".",
+        "fix": "Added early return NOOP when mode === \"ssr\" in DeltaScope.subscribe, ObjectStoreImpl.subscribeField, and DeltaCollection.subscribeTopK."
+      }
+    ]
+  },
+  "candidates": [
+    {
+      "id": "tanstack-atom",
+      "name": "@tanstack/store (createAtom)",
+      "architecture": "alien-signals pull-push graph (createAtom direct)",
+      "coreEntryFile": "node_modules/@tanstack/store/dist/index.js",
+      "capabilities": {
+        "ssrIsolated": false,
+        "exceptionSafeFlush": false,
+        "undefinedSetSafe": false,
+        "fineGrainedObjectStore": false,
+        "optimisticRebase": false,
+        "stmReadVerify": false,
+        "incrementalCollection": false,
+        "tc39Aligned": false
+      },
+      "correctness": {
+        "basic_and_diamond": {
+          "passed": true,
+          "detail": "Glitch-free diamond verified (exact values, 1 eval/write, clean unsub)"
+        },
+        "early_cutoff": {
+          "passed": true,
+          "detail": "Cutoff verified: 3 unchanged-bucket writes -> 0 downstream runs, 0 sub calls (bucketRuns=5)"
+        },
+        "dynamic_deps": {
+          "passed": true,
+          "detail": "Dynamic branch switching drops inactive deps cleanly"
+        },
+        "undefined_set": {
+          "passed": false,
+          "detail": "atom.set(undefined) did not update value: atom.get()=1"
+        },
+        "exception_recovery": {
+          "passed": false,
+          "detail": "flush queue poisoned! Stale subscriber from crashed flush fired during unrelated write to b (sub2Vals=[10])"
+        },
+        "ssr_isolation": {
+          "passed": false,
+          "detail": "Global batchDepth leak: Scope 1 batch suppressed Scope 2 flush (s2NotifsInsideS1Batch=0, expected 1)"
+        },
+        "object_store_fanout": {
+          "passed": true,
+          "detail": "1/100 notified; selectorEvals: set()=100, setKey()=100 (init=100)",
+          "metrics": {
+            "initEvals": 100,
+            "selectorEvalsSetImmutable": 100,
+            "selectorEvalsSetKey": 100
+          }
+        },
+        "optimistic_rebase": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createOptimisticLayer not implemented"
+        },
+        "collection_accuracy": {
+          "passed": true,
+          "detail": "5,000 rows + 159 updates + 41 inserts -> 100% exact Top-20 match at all 200 steps (subNotifs=4)",
+          "metrics": {
+            "updateOps": 159,
+            "insertOps": 41,
+            "subNotifs": 4
+          }
+        }
+      },
+      "benchmarks": {
+        "B1_single_rw": {
+          "opsPerRun": 200000,
+          "warmupRuns": 21,
+          "warmupMs": 201.27,
+          "runsMs": [
+            8.6388,
+            8.684,
+            8.6333,
+            8.7103,
+            8.6567
+          ],
+          "medianMs": 8.6567,
+          "minMs": 8.6333,
+          "maxMs": 8.7103,
+          "meanMs": 8.6646,
+          "nsPerOp": 43.28,
+          "usPerOp": 0.0433,
+          "msPerOp": 0.00004,
+          "opsPerSec": 23103583
+        },
+        "B2a_form_1000_set_immutable": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 1089.08,
+          "runsMs": [
+            347.0972,
+            362.6274,
+            394.5355,
+            462.2274,
+            445.8954
+          ],
+          "medianMs": 394.5355,
+          "minMs": 347.0972,
+          "maxMs": 462.2274,
+          "meanMs": 402.4766,
+          "nsPerOp": 197267.77,
+          "usPerOp": 197.2678,
+          "msPerOp": 0.19727,
+          "opsPerSec": 5069,
+          "selectorEvalsPerUpdate": 1000
+        },
+        "B2b_form_1000_setKey": {
+          "opsPerRun": 100000,
+          "warmupRuns": 35,
+          "warmupMs": 205.34,
+          "runsMs": [
+            5.1745,
+            5.2092,
+            5.09,
+            5.0807,
+            6.4052
+          ],
+          "medianMs": 5.1745,
+          "minMs": 5.0807,
+          "maxMs": 6.4052,
+          "meanMs": 5.3919,
+          "nsPerOp": 51.75,
+          "usPerOp": 0.0517,
+          "msPerOp": 0.00005,
+          "opsPerSec": 19325539,
+          "mode": "decomposed-atom-ceiling",
+          "selectorEvalsPerUpdate": 0
+        },
+        "B3a_diamond_depth50_propagate": {
+          "opsPerRun": 5000,
+          "warmupRuns": 9,
+          "warmupMs": 217.37,
+          "runsMs": [
+            22.0258,
+            26.3798,
+            23.791,
+            22.3412,
+            22.0783
+          ],
+          "medianMs": 22.3412,
+          "minMs": 22.0258,
+          "maxMs": 26.3798,
+          "meanMs": 23.3232,
+          "nsPerOp": 4468.24,
+          "usPerOp": 4.4682,
+          "msPerOp": 0.00447,
+          "opsPerSec": 223802
+        },
+        "B3b_diamond_depth50_cutoff": {
+          "opsPerRun": 50000,
+          "warmupRuns": 3,
+          "warmupMs": 258.96,
+          "runsMs": [
+            80.0967,
+            78.1637,
+            83.2474,
+            81.3375,
+            78.619
+          ],
+          "medianMs": 80.0967,
+          "minMs": 78.1637,
+          "maxMs": 83.2474,
+          "meanMs": 80.2929,
+          "nsPerOp": 1601.93,
+          "usPerOp": 1.6019,
+          "msPerOp": 0.0016,
+          "opsPerSec": 624245
+        },
+        "B4_dynamic_dep_flip": {
+          "opsPerRun": 50000,
+          "warmupRuns": 21,
+          "warmupMs": 209.51,
+          "runsMs": [
+            11.3885,
+            8.9991,
+            8.7664,
+            9.6503,
+            10.832
+          ],
+          "medianMs": 9.6503,
+          "minMs": 8.7664,
+          "maxMs": 11.3885,
+          "meanMs": 9.9273,
+          "nsPerOp": 193.01,
+          "usPerOp": 0.193,
+          "msPerOp": 0.00019,
+          "opsPerSec": 5181168,
+          "heapDeltaBytes": -31904,
+          "heapDeltaKB": -31.16
+        },
+        "B5_sub_churn_10k": {
+          "opsPerRun": 10000,
+          "warmupRuns": 77,
+          "warmupMs": 200.56,
+          "runsMs": [
+            2.0237,
+            1.0765,
+            1.0902,
+            1.0853,
+            1.6302
+          ],
+          "medianMs": 1.0902,
+          "minMs": 1.0765,
+          "maxMs": 2.0237,
+          "meanMs": 1.3812,
+          "nsPerOp": 109.02,
+          "usPerOp": 0.109,
+          "msPerOp": 0.00011,
+          "opsPerSec": 9172562,
+          "retainedHeapBytes": -14896,
+          "retainedHeapKB": -14.55
+        },
+        "B6_batch_1000_writes": {
+          "opsPerRun": 1000,
+          "warmupRuns": 6,
+          "warmupMs": 229.69,
+          "runsMs": [
+            36.7355,
+            36.6256,
+            36.6737,
+            36.6326,
+            36.7196
+          ],
+          "medianMs": 36.6737,
+          "minMs": 36.6256,
+          "maxMs": 36.7355,
+          "meanMs": 36.6774,
+          "nsPerOp": 36673.71,
+          "usPerOp": 36.6737,
+          "msPerOp": 0.03667,
+          "opsPerSec": 27267,
+          "writesPerBatch": 1000,
+          "usPerBatch": 36.67,
+          "nsPerWrite": 36.67
+        },
+        "B7_optimistic_rebase_1k": {
+          "supported": false
+        },
+        "B8_ssr_500_scopes": {
+          "supported": false
+        },
+        "B9_collection_50k_update": {
+          "supported": true,
+          "opsPerRun": 20,
+          "warmupRuns": 3,
+          "warmupMs": 170.85,
+          "runsMs": [
+            82.5827,
+            63.3948,
+            116.1254,
+            50.6491,
+            47.0744
+          ],
+          "medianMs": 63.3948,
+          "minMs": 47.0744,
+          "maxMs": 116.1254,
+          "meanMs": 71.9653,
+          "nsPerOp": 3169737.5,
+          "usPerOp": 3169.7375,
+          "msPerOp": 3.16974,
+          "opsPerSec": 315,
+          "msPerUpdate": 3.1697,
+          "usPerUpdate": 3169.74
+        },
+        "B10_bundle_and_memory": {
+          "coreEntryFile": "node_modules/@tanstack/store/dist/index.js",
+          "minifiedBytes": 6907,
+          "minifiedKB": 6.75,
+          "gzippedBytes": 2402,
+          "gzippedKB": 2.35,
+          "atomsAndSubsCount": 10000,
+          "retainedHeapBytes": 12411056,
+          "retainedHeapKB": 12120.17,
+          "bytesPerAtomSub": 1241.1,
+          "heapSamplesBytes": [
+            12411312,
+            12411056,
+            12405368
+          ]
+        }
+      }
+    },
+    {
+      "id": "tanstack-store",
+      "name": "@tanstack/store (Store)",
+      "architecture": "alien-signals pull-push graph (Store class wrapper)",
+      "coreEntryFile": "node_modules/@tanstack/store/dist/index.js",
+      "capabilities": {
+        "ssrIsolated": false,
+        "exceptionSafeFlush": false,
+        "undefinedSetSafe": false,
+        "fineGrainedObjectStore": false,
+        "optimisticRebase": false,
+        "stmReadVerify": false,
+        "incrementalCollection": false,
+        "tc39Aligned": false
+      },
+      "correctness": {
+        "basic_and_diamond": {
+          "passed": true,
+          "detail": "Glitch-free diamond verified (exact values, 1 eval/write, clean unsub)"
+        },
+        "early_cutoff": {
+          "passed": true,
+          "detail": "Cutoff verified: 3 unchanged-bucket writes -> 0 downstream runs, 0 sub calls (bucketRuns=5)"
+        },
+        "dynamic_deps": {
+          "passed": true,
+          "detail": "Dynamic branch switching drops inactive deps cleanly"
+        },
+        "undefined_set": {
+          "passed": false,
+          "detail": "atom.set(undefined) did not update value: atom.get()=1"
+        },
+        "exception_recovery": {
+          "passed": false,
+          "detail": "flush queue poisoned! Stale subscriber from crashed flush fired during unrelated write to b (sub2Vals=[10])"
+        },
+        "ssr_isolation": {
+          "passed": false,
+          "detail": "Global batchDepth leak: Scope 1 batch suppressed Scope 2 flush (s2NotifsInsideS1Batch=0, expected 1)"
+        },
+        "object_store_fanout": {
+          "passed": true,
+          "detail": "1/100 notified; selectorEvals: set()=100, setKey()=100 (init=100)",
+          "metrics": {
+            "initEvals": 100,
+            "selectorEvalsSetImmutable": 100,
+            "selectorEvalsSetKey": 100
+          }
+        },
+        "optimistic_rebase": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createOptimisticLayer not implemented"
+        },
+        "collection_accuracy": {
+          "passed": true,
+          "detail": "5,000 rows + 159 updates + 41 inserts -> 100% exact Top-20 match at all 200 steps (subNotifs=4)",
+          "metrics": {
+            "updateOps": 159,
+            "insertOps": 41,
+            "subNotifs": 4
+          }
+        }
+      },
+      "benchmarks": {
+        "B1_single_rw": {
+          "opsPerRun": 200000,
+          "warmupRuns": 16,
+          "warmupMs": 204,
+          "runsMs": [
+            15.1118,
+            9.6904,
+            9.3968,
+            9.6833,
+            9.898
+          ],
+          "medianMs": 9.6904,
+          "minMs": 9.3968,
+          "maxMs": 15.1118,
+          "meanMs": 10.7561,
+          "nsPerOp": 48.45,
+          "usPerOp": 0.0485,
+          "msPerOp": 0.00005,
+          "opsPerSec": 20638947
+        },
+        "B2a_form_1000_set_immutable": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 1138.92,
+          "runsMs": [
+            359.4311,
+            426.2334,
+            362.255,
+            348.6651,
+            404.1569
+          ],
+          "medianMs": 362.255,
+          "minMs": 348.6651,
+          "maxMs": 426.2334,
+          "meanMs": 380.1483,
+          "nsPerOp": 181127.5,
+          "usPerOp": 181.1275,
+          "msPerOp": 0.18113,
+          "opsPerSec": 5521,
+          "selectorEvalsPerUpdate": 1000
+        },
+        "B2b_form_1000_setKey": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 1200.39,
+          "runsMs": [
+            354.1112,
+            354.8401,
+            350.9403,
+            489.6821,
+            630.804
+          ],
+          "medianMs": 354.8401,
+          "minMs": 350.9403,
+          "maxMs": 630.804,
+          "meanMs": 436.0755,
+          "nsPerOp": 177420.06,
+          "usPerOp": 177.4201,
+          "msPerOp": 0.17742,
+          "opsPerSec": 5636,
+          "mode": "object-store-setKey",
+          "selectorEvalsPerUpdate": 1000
+        },
+        "B3a_diamond_depth50_propagate": {
+          "opsPerRun": 5000,
+          "warmupRuns": 8,
+          "warmupMs": 220.22,
+          "runsMs": [
+            25.176,
+            25.1258,
+            25.9291,
+            24.9024,
+            24.7053
+          ],
+          "medianMs": 25.1258,
+          "minMs": 24.7053,
+          "maxMs": 25.9291,
+          "meanMs": 25.1677,
+          "nsPerOp": 5025.15,
+          "usPerOp": 5.0252,
+          "msPerOp": 0.00503,
+          "opsPerSec": 198999
+        },
+        "B3b_diamond_depth50_cutoff": {
+          "opsPerRun": 50000,
+          "warmupRuns": 3,
+          "warmupMs": 258.45,
+          "runsMs": [
+            83.1259,
+            80.6272,
+            85.0114,
+            101.468,
+            82.6298
+          ],
+          "medianMs": 83.1259,
+          "minMs": 80.6272,
+          "maxMs": 101.468,
+          "meanMs": 86.5724,
+          "nsPerOp": 1662.52,
+          "usPerOp": 1.6625,
+          "msPerOp": 0.00166,
+          "opsPerSec": 601497
+        },
+        "B4_dynamic_dep_flip": {
+          "opsPerRun": 50000,
+          "warmupRuns": 17,
+          "warmupMs": 208.64,
+          "runsMs": [
+            10.3985,
+            10.253,
+            10.5095,
+            10.1103,
+            10.1158
+          ],
+          "medianMs": 10.253,
+          "minMs": 10.1103,
+          "maxMs": 10.5095,
+          "meanMs": 10.2774,
+          "nsPerOp": 205.06,
+          "usPerOp": 0.2051,
+          "msPerOp": 0.00021,
+          "opsPerSec": 4876621,
+          "heapDeltaBytes": -12048,
+          "heapDeltaKB": -11.77
+        },
+        "B5_sub_churn_10k": {
+          "opsPerRun": 10000,
+          "warmupRuns": 85,
+          "warmupMs": 201.38,
+          "runsMs": [
+            1.4902,
+            1.3497,
+            1.3613,
+            1.3677,
+            1.3573
+          ],
+          "medianMs": 1.3613,
+          "minMs": 1.3497,
+          "maxMs": 1.4902,
+          "meanMs": 1.3852,
+          "nsPerOp": 136.13,
+          "usPerOp": 0.1361,
+          "msPerOp": 0.00014,
+          "opsPerSec": 7346189,
+          "retainedHeapBytes": -9672,
+          "retainedHeapKB": -9.45
+        },
+        "B6_batch_1000_writes": {
+          "opsPerRun": 1000,
+          "warmupRuns": 5,
+          "warmupMs": 224.07,
+          "runsMs": [
+            45.2053,
+            47.4135,
+            48.3434,
+            44.1478,
+            42.7447
+          ],
+          "medianMs": 45.2053,
+          "minMs": 42.7447,
+          "maxMs": 48.3434,
+          "meanMs": 45.5709,
+          "nsPerOp": 45205.25,
+          "usPerOp": 45.2053,
+          "msPerOp": 0.04521,
+          "opsPerSec": 22121,
+          "writesPerBatch": 1000,
+          "usPerBatch": 45.21,
+          "nsPerWrite": 45.21
+        },
+        "B7_optimistic_rebase_1k": {
+          "supported": false
+        },
+        "B8_ssr_500_scopes": {
+          "supported": false
+        },
+        "B9_collection_50k_update": {
+          "supported": true,
+          "opsPerRun": 20,
+          "warmupRuns": 4,
+          "warmupMs": 163.46,
+          "runsMs": [
+            42.0643,
+            39.852,
+            39.7142,
+            39.9109,
+            39.6952
+          ],
+          "medianMs": 39.852,
+          "minMs": 39.6952,
+          "maxMs": 42.0643,
+          "meanMs": 40.2473,
+          "nsPerOp": 1992597.9,
+          "usPerOp": 1992.5979,
+          "msPerOp": 1.9926,
+          "opsPerSec": 502,
+          "msPerUpdate": 1.9926,
+          "usPerUpdate": 1992.6
+        },
+        "B10_bundle_and_memory": {
+          "coreEntryFile": "node_modules/@tanstack/store/dist/index.js",
+          "minifiedBytes": 6907,
+          "minifiedKB": 6.75,
+          "gzippedBytes": 2402,
+          "gzippedKB": 2.35,
+          "atomsAndSubsCount": 10000,
+          "retainedHeapBytes": 15769496,
+          "retainedHeapKB": 15399.9,
+          "bytesPerAtomSub": 1576.9,
+          "heapSamplesBytes": [
+            15784696,
+            15769496,
+            15766536
+          ]
+        }
+      }
+    },
+    {
+      "id": "cand-a-scoped",
+      "name": "Cand A: Scoped Monomorphic Push-Pull",
+      "architecture": "Zero-global ReactiveScope + monomorphic AtomNode/ComputedNode/SubNode + stackless iterative push-pull + lazy AtomMap ObjectStore + Optics",
+      "coreEntryFile": "candidates/cand_a_scoped_pushpull.ts",
+      "capabilities": {
+        "ssrIsolated": true,
+        "exceptionSafeFlush": true,
+        "undefinedSetSafe": true,
+        "fineGrainedObjectStore": true,
+        "optimisticRebase": false,
+        "stmReadVerify": false,
+        "incrementalCollection": false,
+        "tc39Aligned": true
+      },
+      "correctness": {
+        "basic_and_diamond": {
+          "passed": true,
+          "detail": "Glitch-free diamond verified (exact values, 1 eval/write, clean unsub)"
+        },
+        "early_cutoff": {
+          "passed": true,
+          "detail": "Cutoff verified: 3 unchanged-bucket writes -> 0 downstream runs, 0 sub calls (bucketRuns=5)"
+        },
+        "dynamic_deps": {
+          "passed": true,
+          "detail": "Dynamic branch switching drops inactive deps cleanly"
+        },
+        "undefined_set": {
+          "passed": true,
+          "detail": "set(undefined) notifies once, dedupes repeat undefined, and recovers cleanly"
+        },
+        "exception_recovery": {
+          "passed": true,
+          "detail": "Recovered cleanly without queue leakage (drainedDuringCrash=true, sub2Vals=[10,20,30], yVals=[101,102,103])",
+          "metrics": {
+            "drainedDuringCrash": true
+          }
+        },
+        "ssr_isolation": {
+          "passed": true,
+          "detail": "Isolated scopes + silent SSR mode verified; dehydrate/hydrate round-trip exact"
+        },
+        "object_store_fanout": {
+          "passed": true,
+          "detail": "1/100 notified; selectorEvals: set()=1, setKey()=1 (init=100)",
+          "metrics": {
+            "initEvals": 100,
+            "selectorEvalsSetImmutable": 1,
+            "selectorEvalsSetKey": 1
+          }
+        },
+        "optimistic_rebase": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createOptimisticLayer not implemented"
+        },
+        "collection_accuracy": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createCollection not implemented"
+        }
+      },
+      "benchmarks": {
+        "B1_single_rw": {
+          "opsPerRun": 200000,
+          "warmupRuns": 24,
+          "warmupMs": 200.51,
+          "runsMs": [
+            8.1615,
+            8.1201,
+            9.8181,
+            11.412,
+            8.2642
+          ],
+          "medianMs": 8.2642,
+          "minMs": 8.1201,
+          "maxMs": 11.412,
+          "meanMs": 9.1552,
+          "nsPerOp": 41.32,
+          "usPerOp": 0.0413,
+          "msPerOp": 0.00004,
+          "opsPerSec": 24200866
+        },
+        "B2a_form_1000_set_immutable": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 479.82,
+          "runsMs": [
+            170.337,
+            158.6541,
+            145.3261,
+            148.3425,
+            143.6437
+          ],
+          "medianMs": 148.3425,
+          "minMs": 143.6437,
+          "maxMs": 170.337,
+          "meanMs": 153.2607,
+          "nsPerOp": 74171.23,
+          "usPerOp": 74.1712,
+          "msPerOp": 0.07417,
+          "opsPerSec": 13482,
+          "selectorEvalsPerUpdate": 1
+        },
+        "B2b_form_1000_setKey": {
+          "opsPerRun": 100000,
+          "warmupRuns": 28,
+          "warmupMs": 204.65,
+          "runsMs": [
+            6.9823,
+            6.9396,
+            7.0189,
+            6.9689,
+            6.9222
+          ],
+          "medianMs": 6.9689,
+          "minMs": 6.9222,
+          "maxMs": 7.0189,
+          "meanMs": 6.9664,
+          "nsPerOp": 69.69,
+          "usPerOp": 0.0697,
+          "msPerOp": 0.00007,
+          "opsPerSec": 14349518,
+          "mode": "object-store-setKey",
+          "selectorEvalsPerUpdate": 1
+        },
+        "B3a_diamond_depth50_propagate": {
+          "opsPerRun": 5000,
+          "warmupRuns": 12,
+          "warmupMs": 208.21,
+          "runsMs": [
+            15.9822,
+            16.1118,
+            16.3313,
+            16.2353,
+            16.1018
+          ],
+          "medianMs": 16.1118,
+          "minMs": 15.9822,
+          "maxMs": 16.3313,
+          "meanMs": 16.1525,
+          "nsPerOp": 3222.36,
+          "usPerOp": 3.2224,
+          "msPerOp": 0.00322,
+          "opsPerSec": 310332
+        },
+        "B3b_diamond_depth50_cutoff": {
+          "opsPerRun": 50000,
+          "warmupRuns": 3,
+          "warmupMs": 224.12,
+          "runsMs": [
+            74.1009,
+            74.007,
+            76.3668,
+            74.2527,
+            77.8353
+          ],
+          "medianMs": 74.2527,
+          "minMs": 74.007,
+          "maxMs": 77.8353,
+          "meanMs": 75.3125,
+          "nsPerOp": 1485.05,
+          "usPerOp": 1.4851,
+          "msPerOp": 0.00149,
+          "opsPerSec": 673376
+        },
+        "B4_dynamic_dep_flip": {
+          "opsPerRun": 50000,
+          "warmupRuns": 32,
+          "warmupMs": 205.85,
+          "runsMs": [
+            6.5691,
+            6.0276,
+            5.94,
+            5.9258,
+            5.96
+          ],
+          "medianMs": 5.96,
+          "minMs": 5.9258,
+          "maxMs": 6.5691,
+          "meanMs": 6.0845,
+          "nsPerOp": 119.2,
+          "usPerOp": 0.1192,
+          "msPerOp": 0.00012,
+          "opsPerSec": 8389203,
+          "heapDeltaBytes": 5096,
+          "heapDeltaKB": 4.98
+        },
+        "B5_sub_churn_10k": {
+          "opsPerRun": 10000,
+          "warmupRuns": 527,
+          "warmupMs": 200.19,
+          "runsMs": [
+            0.3047,
+            0.6648,
+            0.2993,
+            0.3115,
+            0.308
+          ],
+          "medianMs": 0.308,
+          "minMs": 0.2993,
+          "maxMs": 0.6648,
+          "meanMs": 0.3777,
+          "nsPerOp": 30.8,
+          "usPerOp": 0.0308,
+          "msPerOp": 0.00003,
+          "opsPerSec": 32463106,
+          "retainedHeapBytes": 4176,
+          "retainedHeapKB": 4.08
+        },
+        "B6_batch_1000_writes": {
+          "opsPerRun": 1000,
+          "warmupRuns": 14,
+          "warmupMs": 210.5,
+          "runsMs": [
+            14.2472,
+            14.3397,
+            14.5423,
+            14.5647,
+            14.2708
+          ],
+          "medianMs": 14.3397,
+          "minMs": 14.2472,
+          "maxMs": 14.5647,
+          "meanMs": 14.3929,
+          "nsPerOp": 14339.71,
+          "usPerOp": 14.3397,
+          "msPerOp": 0.01434,
+          "opsPerSec": 69736,
+          "writesPerBatch": 1000,
+          "usPerBatch": 14.34,
+          "nsPerWrite": 14.34
+        },
+        "B7_optimistic_rebase_1k": {
+          "supported": false
+        },
+        "B8_ssr_500_scopes": {
+          "supported": true,
+          "opsPerRun": 500,
+          "warmupRuns": 118,
+          "warmupMs": 201.13,
+          "runsMs": [
+            1.5971,
+            1.5955,
+            1.7033,
+            1.583,
+            1.7046
+          ],
+          "medianMs": 1.5971,
+          "minMs": 1.583,
+          "maxMs": 1.7046,
+          "meanMs": 1.6367,
+          "nsPerOp": 3194.25,
+          "usPerOp": 3.1942,
+          "msPerOp": 0.00319,
+          "opsPerSec": 313063,
+          "msFor500Scopes": 1.5971,
+          "usPerScope": 3.19
+        },
+        "B9_collection_50k_update": {
+          "supported": false
+        },
+        "B10_bundle_and_memory": {
+          "coreEntryFile": "candidates/cand_a_scoped_pushpull.ts",
+          "minifiedBytes": 10339,
+          "minifiedKB": 10.1,
+          "gzippedBytes": 3664,
+          "gzippedKB": 3.58,
+          "atomsAndSubsCount": 10000,
+          "retainedHeapBytes": 3766568,
+          "retainedHeapKB": 3678.29,
+          "bytesPerAtomSub": 376.7,
+          "heapSamplesBytes": [
+            3776296,
+            3765944,
+            3766568
+          ]
+        }
+      }
+    },
+    {
+      "id": "cand-b-rebase",
+      "name": "Cand B: Rebaseable Layered Core",
+      "architecture": "Scoped Push-Pull Reactive Core + First-Class Rebaseable Optimistic Intent Layers + Detached Draft / STM Read-Verify",
+      "coreEntryFile": "candidates/cand_b_rebase_layers.ts",
+      "capabilities": {
+        "ssrIsolated": true,
+        "exceptionSafeFlush": true,
+        "undefinedSetSafe": true,
+        "fineGrainedObjectStore": true,
+        "optimisticRebase": true,
+        "stmReadVerify": true,
+        "incrementalCollection": false,
+        "tc39Aligned": true
+      },
+      "correctness": {
+        "basic_and_diamond": {
+          "passed": true,
+          "detail": "Glitch-free diamond verified (exact values, 1 eval/write, clean unsub)"
+        },
+        "early_cutoff": {
+          "passed": true,
+          "detail": "Cutoff verified: 3 unchanged-bucket writes -> 0 downstream runs, 0 sub calls (bucketRuns=5)"
+        },
+        "dynamic_deps": {
+          "passed": true,
+          "detail": "Dynamic branch switching drops inactive deps cleanly"
+        },
+        "undefined_set": {
+          "passed": true,
+          "detail": "set(undefined) notifies once, dedupes repeat undefined, and recovers cleanly"
+        },
+        "exception_recovery": {
+          "passed": true,
+          "detail": "Recovered cleanly without queue leakage (drainedDuringCrash=true, sub2Vals=[10,20,30], yVals=[101,102,103])",
+          "metrics": {
+            "drainedDuringCrash": true
+          }
+        },
+        "ssr_isolation": {
+          "passed": true,
+          "detail": "Isolated scopes + silent SSR mode verified; dehydrate/hydrate round-trip exact"
+        },
+        "object_store_fanout": {
+          "passed": true,
+          "detail": "1/100 notified; selectorEvals: set()=1, setKey()=1 (init=100)",
+          "metrics": {
+            "initEvals": 100,
+            "selectorEvalsSetImmutable": 1,
+            "selectorEvalsSetKey": 1
+          }
+        },
+        "optimistic_rebase": {
+          "passed": true,
+          "detail": "Rebase+Revert+ZeroFlickerSettle PASS ([11,12,17,16]); Draft+STM(verifyReads) PASS"
+        },
+        "collection_accuracy": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createCollection not implemented"
+        }
+      },
+      "benchmarks": {
+        "B1_single_rw": {
+          "opsPerRun": 200000,
+          "warmupRuns": 28,
+          "warmupMs": 206.32,
+          "runsMs": [
+            9.6769,
+            7.2831,
+            7.278,
+            7.2649,
+            7.305
+          ],
+          "medianMs": 7.2831,
+          "minMs": 7.2649,
+          "maxMs": 9.6769,
+          "meanMs": 7.7616,
+          "nsPerOp": 36.42,
+          "usPerOp": 0.0364,
+          "msPerOp": 0.00004,
+          "opsPerSec": 27460898
+        },
+        "B2a_form_1000_set_immutable": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 551.42,
+          "runsMs": [
+            167.7485,
+            162.5545,
+            178.8894,
+            174.8243,
+            168.2578
+          ],
+          "medianMs": 168.2578,
+          "minMs": 162.5545,
+          "maxMs": 178.8894,
+          "meanMs": 170.4549,
+          "nsPerOp": 84128.9,
+          "usPerOp": 84.1289,
+          "msPerOp": 0.08413,
+          "opsPerSec": 11887,
+          "selectorEvalsPerUpdate": 1
+        },
+        "B2b_form_1000_setKey": {
+          "opsPerRun": 100000,
+          "warmupRuns": 22,
+          "warmupMs": 202.86,
+          "runsMs": [
+            9.2133,
+            8.8131,
+            8.832,
+            8.8797,
+            8.8914
+          ],
+          "medianMs": 8.8797,
+          "minMs": 8.8131,
+          "maxMs": 9.2133,
+          "meanMs": 8.9259,
+          "nsPerOp": 88.8,
+          "usPerOp": 0.0888,
+          "msPerOp": 0.00009,
+          "opsPerSec": 11261632,
+          "mode": "object-store-setKey",
+          "selectorEvalsPerUpdate": 1
+        },
+        "B3a_diamond_depth50_propagate": {
+          "opsPerRun": 5000,
+          "warmupRuns": 11,
+          "warmupMs": 210.54,
+          "runsMs": [
+            18.3122,
+            18.4038,
+            18.2618,
+            18.2153,
+            18.2479
+          ],
+          "medianMs": 18.2618,
+          "minMs": 18.2153,
+          "maxMs": 18.4038,
+          "meanMs": 18.2882,
+          "nsPerOp": 3652.37,
+          "usPerOp": 3.6524,
+          "msPerOp": 0.00365,
+          "opsPerSec": 273795
+        },
+        "B3b_diamond_depth50_cutoff": {
+          "opsPerRun": 50000,
+          "warmupRuns": 3,
+          "warmupMs": 211.73,
+          "runsMs": [
+            69.4902,
+            71.6599,
+            69.6327,
+            69.6068,
+            69.6055
+          ],
+          "medianMs": 69.6068,
+          "minMs": 69.4902,
+          "maxMs": 71.6599,
+          "meanMs": 69.999,
+          "nsPerOp": 1392.14,
+          "usPerOp": 1.3921,
+          "msPerOp": 0.00139,
+          "opsPerSec": 718320
+        },
+        "B4_dynamic_dep_flip": {
+          "opsPerRun": 50000,
+          "warmupRuns": 29,
+          "warmupMs": 203.28,
+          "runsMs": [
+            6.793,
+            7.0919,
+            9.3179,
+            7.2868,
+            6.8325
+          ],
+          "medianMs": 7.0919,
+          "minMs": 6.793,
+          "maxMs": 9.3179,
+          "meanMs": 7.4644,
+          "nsPerOp": 141.84,
+          "usPerOp": 0.1418,
+          "msPerOp": 0.00014,
+          "opsPerSec": 7050280,
+          "heapDeltaBytes": 1456,
+          "heapDeltaKB": 1.42
+        },
+        "B5_sub_churn_10k": {
+          "opsPerRun": 10000,
+          "warmupRuns": 538,
+          "warmupMs": 200.58,
+          "runsMs": [
+            0.3253,
+            0.3219,
+            0.3123,
+            0.3119,
+            0.3116
+          ],
+          "medianMs": 0.3123,
+          "minMs": 0.3116,
+          "maxMs": 0.3253,
+          "meanMs": 0.3166,
+          "nsPerOp": 31.23,
+          "usPerOp": 0.0312,
+          "msPerOp": 0.00003,
+          "opsPerSec": 32025620,
+          "retainedHeapBytes": 9048,
+          "retainedHeapKB": 8.84
+        },
+        "B6_batch_1000_writes": {
+          "opsPerRun": 1000,
+          "warmupRuns": 15,
+          "warmupMs": 200.17,
+          "runsMs": [
+            13.7884,
+            13.7395,
+            13.8956,
+            14.1763,
+            14.4808
+          ],
+          "medianMs": 13.8956,
+          "minMs": 13.7395,
+          "maxMs": 14.4808,
+          "meanMs": 14.0161,
+          "nsPerOp": 13895.58,
+          "usPerOp": 13.8956,
+          "msPerOp": 0.0139,
+          "opsPerSec": 71965,
+          "writesPerBatch": 1000,
+          "usPerBatch": 13.9,
+          "nsPerWrite": 13.9
+        },
+        "B7_optimistic_rebase_1k": {
+          "supported": true,
+          "opsPerRun": 1000,
+          "warmupRuns": 483,
+          "warmupMs": 200.03,
+          "runsMs": [
+            0.4219,
+            0.4206,
+            0.4223,
+            0.4237,
+            0.4202
+          ],
+          "medianMs": 0.4219,
+          "minMs": 0.4202,
+          "maxMs": 0.4237,
+          "meanMs": 0.4217,
+          "nsPerOp": 421.92,
+          "usPerOp": 0.4219,
+          "msPerOp": 0.00042,
+          "opsPerSec": 2370134,
+          "usPerCycle": 0.422
+        },
+        "B8_ssr_500_scopes": {
+          "supported": true,
+          "opsPerRun": 500,
+          "warmupRuns": 55,
+          "warmupMs": 202.2,
+          "runsMs": [
+            3.3016,
+            3.4113,
+            3.3183,
+            3.4232,
+            3.3854
+          ],
+          "medianMs": 3.3854,
+          "minMs": 3.3016,
+          "maxMs": 3.4232,
+          "meanMs": 3.3679,
+          "nsPerOp": 6770.83,
+          "usPerOp": 6.7708,
+          "msPerOp": 0.00677,
+          "opsPerSec": 147692,
+          "msFor500Scopes": 3.3854,
+          "usPerScope": 6.77
+        },
+        "B9_collection_50k_update": {
+          "supported": false
+        },
+        "B10_bundle_and_memory": {
+          "coreEntryFile": "candidates/cand_b_rebase_layers.ts",
+          "minifiedBytes": 16315,
+          "minifiedKB": 15.93,
+          "gzippedBytes": 4862,
+          "gzippedKB": 4.75,
+          "atomsAndSubsCount": 10000,
+          "retainedHeapBytes": 4000528,
+          "retainedHeapKB": 3906.77,
+          "bytesPerAtomSub": 400.1,
+          "heapSamplesBytes": [
+            4015688,
+            4000528,
+            3992480
+          ]
+        }
+      }
+    },
+    {
+      "id": "cand-c-soa",
+      "name": "Cand C: Flat TypedArray SoA Kernel",
+      "architecture": "Data-Oriented Flat TypedArray SoA Indexed Push-Pull Kernel (Zero-Link-Object, O(1) Free-Lists, Cursor Edge Reuse)",
+      "coreEntryFile": "candidates/cand_c_soa_flat.ts",
+      "capabilities": {
+        "ssrIsolated": true,
+        "exceptionSafeFlush": true,
+        "undefinedSetSafe": true,
+        "fineGrainedObjectStore": true,
+        "optimisticRebase": false,
+        "stmReadVerify": false,
+        "incrementalCollection": false,
+        "tc39Aligned": true
+      },
+      "correctness": {
+        "basic_and_diamond": {
+          "passed": true,
+          "detail": "Glitch-free diamond verified (exact values, 1 eval/write, clean unsub)"
+        },
+        "early_cutoff": {
+          "passed": true,
+          "detail": "Cutoff verified: 3 unchanged-bucket writes -> 0 downstream runs, 0 sub calls (bucketRuns=5)"
+        },
+        "dynamic_deps": {
+          "passed": true,
+          "detail": "Dynamic branch switching drops inactive deps cleanly"
+        },
+        "undefined_set": {
+          "passed": true,
+          "detail": "set(undefined) notifies once, dedupes repeat undefined, and recovers cleanly"
+        },
+        "exception_recovery": {
+          "passed": true,
+          "detail": "Recovered cleanly without queue leakage (drainedDuringCrash=true, sub2Vals=[10,20,30], yVals=[101,102,103])",
+          "metrics": {
+            "drainedDuringCrash": true
+          }
+        },
+        "ssr_isolation": {
+          "passed": true,
+          "detail": "Isolated scopes + silent SSR mode verified; dehydrate/hydrate round-trip exact"
+        },
+        "object_store_fanout": {
+          "passed": true,
+          "detail": "1/100 notified; selectorEvals: set()=1, setKey()=1 (init=100)",
+          "metrics": {
+            "initEvals": 100,
+            "selectorEvalsSetImmutable": 1,
+            "selectorEvalsSetKey": 1
+          }
+        },
+        "optimistic_rebase": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createOptimisticLayer not implemented"
+        },
+        "collection_accuracy": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createCollection not implemented"
+        }
+      },
+      "benchmarks": {
+        "B1_single_rw": {
+          "opsPerRun": 200000,
+          "warmupRuns": 14,
+          "warmupMs": 203.55,
+          "runsMs": [
+            14.2225,
+            14.1906,
+            14.2435,
+            14.3337,
+            14.2568
+          ],
+          "medianMs": 14.2435,
+          "minMs": 14.1906,
+          "maxMs": 14.3337,
+          "meanMs": 14.2494,
+          "nsPerOp": 71.22,
+          "usPerOp": 0.0712,
+          "msPerOp": 0.00007,
+          "opsPerSec": 14041493
+        },
+        "B2a_form_1000_set_immutable": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 565.55,
+          "runsMs": [
+            179.3458,
+            193.1892,
+            188.5103,
+            183.866,
+            185.032
+          ],
+          "medianMs": 185.032,
+          "minMs": 179.3458,
+          "maxMs": 193.1892,
+          "meanMs": 185.9886,
+          "nsPerOp": 92515.98,
+          "usPerOp": 92.516,
+          "msPerOp": 0.09252,
+          "opsPerSec": 10809,
+          "selectorEvalsPerUpdate": 1
+        },
+        "B2b_form_1000_setKey": {
+          "opsPerRun": 100000,
+          "warmupRuns": 14,
+          "warmupMs": 200.34,
+          "runsMs": [
+            13.7182,
+            14.3841,
+            15.1275,
+            13.9986,
+            14.8634
+          ],
+          "medianMs": 14.3841,
+          "minMs": 13.7182,
+          "maxMs": 15.1275,
+          "meanMs": 14.4183,
+          "nsPerOp": 143.84,
+          "usPerOp": 0.1438,
+          "msPerOp": 0.00014,
+          "opsPerSec": 6952129,
+          "mode": "object-store-setKey",
+          "selectorEvalsPerUpdate": 1
+        },
+        "B3a_diamond_depth50_propagate": {
+          "opsPerRun": 5000,
+          "warmupRuns": 6,
+          "warmupMs": 203.78,
+          "runsMs": [
+            32.2727,
+            32.3427,
+            32.2354,
+            32.2435,
+            32.261
+          ],
+          "medianMs": 32.261,
+          "minMs": 32.2354,
+          "maxMs": 32.3427,
+          "meanMs": 32.2711,
+          "nsPerOp": 6452.19,
+          "usPerOp": 6.4522,
+          "msPerOp": 0.00645,
+          "opsPerSec": 154986
+        },
+        "B3b_diamond_depth50_cutoff": {
+          "opsPerRun": 50000,
+          "warmupRuns": 3,
+          "warmupMs": 357.44,
+          "runsMs": [
+            117.6904,
+            119.0204,
+            117.1028,
+            117.1512,
+            117.9054
+          ],
+          "medianMs": 117.6904,
+          "minMs": 117.1028,
+          "maxMs": 119.0204,
+          "meanMs": 117.774,
+          "nsPerOp": 2353.81,
+          "usPerOp": 2.3538,
+          "msPerOp": 0.00235,
+          "opsPerSec": 424843
+        },
+        "B4_dynamic_dep_flip": {
+          "opsPerRun": 50000,
+          "warmupRuns": 19,
+          "warmupMs": 201.96,
+          "runsMs": [
+            9.9185,
+            10.506,
+            12.485,
+            9.8062,
+            9.5847
+          ],
+          "medianMs": 9.9185,
+          "minMs": 9.5847,
+          "maxMs": 12.485,
+          "meanMs": 10.4601,
+          "nsPerOp": 198.37,
+          "usPerOp": 0.1984,
+          "msPerOp": 0.0002,
+          "opsPerSec": 5041106,
+          "heapDeltaBytes": 16648,
+          "heapDeltaKB": 16.26
+        },
+        "B5_sub_churn_10k": {
+          "opsPerRun": 10000,
+          "warmupRuns": 238,
+          "warmupMs": 200.61,
+          "runsMs": [
+            0.9958,
+            0.6382,
+            0.5923,
+            0.592,
+            0.594
+          ],
+          "medianMs": 0.594,
+          "minMs": 0.592,
+          "maxMs": 0.9958,
+          "meanMs": 0.6825,
+          "nsPerOp": 59.4,
+          "usPerOp": 0.0594,
+          "msPerOp": 0.00006,
+          "opsPerSec": 16835017,
+          "retainedHeapBytes": -11328,
+          "retainedHeapKB": -11.06
+        },
+        "B6_batch_1000_writes": {
+          "opsPerRun": 1000,
+          "warmupRuns": 7,
+          "warmupMs": 225.99,
+          "runsMs": [
+            37.9823,
+            28.1944,
+            27.7147,
+            27.664,
+            28.8853
+          ],
+          "medianMs": 28.1944,
+          "minMs": 27.664,
+          "maxMs": 37.9823,
+          "meanMs": 30.0881,
+          "nsPerOp": 28194.42,
+          "usPerOp": 28.1944,
+          "msPerOp": 0.02819,
+          "opsPerSec": 35468,
+          "writesPerBatch": 1000,
+          "usPerBatch": 28.19,
+          "nsPerWrite": 28.19
+        },
+        "B7_optimistic_rebase_1k": {
+          "supported": false
+        },
+        "B8_ssr_500_scopes": {
+          "supported": true,
+          "opsPerRun": 500,
+          "warmupRuns": 38,
+          "warmupMs": 200.11,
+          "runsMs": [
+            4.6423,
+            4.6413,
+            4.6794,
+            4.6055,
+            4.8838
+          ],
+          "medianMs": 4.6423,
+          "minMs": 4.6055,
+          "maxMs": 4.8838,
+          "meanMs": 4.6904,
+          "nsPerOp": 9284.67,
+          "usPerOp": 9.2847,
+          "msPerOp": 0.00928,
+          "opsPerSec": 107704,
+          "msFor500Scopes": 4.6423,
+          "usPerScope": 9.28
+        },
+        "B9_collection_50k_update": {
+          "supported": false
+        },
+        "B10_bundle_and_memory": {
+          "coreEntryFile": "candidates/cand_c_soa_flat.ts",
+          "minifiedBytes": 14964,
+          "minifiedKB": 14.61,
+          "gzippedBytes": 4351,
+          "gzippedKB": 4.25,
+          "atomsAndSubsCount": 10000,
+          "retainedHeapBytes": 1533456,
+          "retainedHeapKB": 1497.52,
+          "bytesPerAtomSub": 153.3,
+          "heapSamplesBytes": [
+            2080576,
+            1533456,
+            1521568
+          ]
+        }
+      }
+    },
+    {
+      "id": "cand-d-proxy",
+      "name": "Cand D: Proxy-Tracked Immutable World",
+      "architecture": "Immutable World Snapshot + WeakMap-Cached Auto-Tracking Proxy PathTrie + Iterative Push-Pull",
+      "coreEntryFile": "candidates/cand_d_proxy_world.ts",
+      "capabilities": {
+        "ssrIsolated": true,
+        "exceptionSafeFlush": true,
+        "undefinedSetSafe": true,
+        "fineGrainedObjectStore": true,
+        "optimisticRebase": false,
+        "stmReadVerify": false,
+        "incrementalCollection": false,
+        "tc39Aligned": false
+      },
+      "correctness": {
+        "basic_and_diamond": {
+          "passed": true,
+          "detail": "Glitch-free diamond verified (exact values, 1 eval/write, clean unsub)"
+        },
+        "early_cutoff": {
+          "passed": true,
+          "detail": "Cutoff verified: 3 unchanged-bucket writes -> 0 downstream runs, 0 sub calls (bucketRuns=5)"
+        },
+        "dynamic_deps": {
+          "passed": true,
+          "detail": "Dynamic branch switching drops inactive deps cleanly"
+        },
+        "undefined_set": {
+          "passed": true,
+          "detail": "set(undefined) notifies once, dedupes repeat undefined, and recovers cleanly"
+        },
+        "exception_recovery": {
+          "passed": true,
+          "detail": "Recovered cleanly without queue leakage (drainedDuringCrash=true, sub2Vals=[10,20,30], yVals=[101,102,103])",
+          "metrics": {
+            "drainedDuringCrash": true
+          }
+        },
+        "ssr_isolation": {
+          "passed": true,
+          "detail": "Isolated scopes + silent SSR mode verified; dehydrate/hydrate round-trip exact"
+        },
+        "object_store_fanout": {
+          "passed": true,
+          "detail": "1/100 notified; selectorEvals: set()=1, setKey()=1 (init=100)",
+          "metrics": {
+            "initEvals": 100,
+            "selectorEvalsSetImmutable": 1,
+            "selectorEvalsSetKey": 1
+          }
+        },
+        "optimistic_rebase": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createOptimisticLayer not implemented (CoW createDraft verified PASS; no STM verifyReads)",
+          "metrics": {
+            "cowDraftPassed": true,
+            "stmReadVerify": false
+          }
+        },
+        "collection_accuracy": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createCollection not implemented"
+        }
+      },
+      "benchmarks": {
+        "B1_single_rw": {
+          "opsPerRun": 200000,
+          "warmupRuns": 5,
+          "warmupMs": 220.04,
+          "runsMs": [
+            52.1458,
+            39.6333,
+            57.8128,
+            37.3802,
+            31.5709
+          ],
+          "medianMs": 39.6333,
+          "minMs": 31.5709,
+          "maxMs": 57.8128,
+          "meanMs": 43.7086,
+          "nsPerOp": 198.17,
+          "usPerOp": 0.1982,
+          "msPerOp": 0.0002,
+          "opsPerSec": 5046257
+        },
+        "B2a_form_1000_set_immutable": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 1126.46,
+          "runsMs": [
+            384.3902,
+            372.0861,
+            371.3955,
+            381.1012,
+            389.4958
+          ],
+          "medianMs": 381.1012,
+          "minMs": 371.3955,
+          "maxMs": 389.4958,
+          "meanMs": 379.6938,
+          "nsPerOp": 190550.58,
+          "usPerOp": 190.5506,
+          "msPerOp": 0.19055,
+          "opsPerSec": 5248,
+          "selectorEvalsPerUpdate": 1
+        },
+        "B2b_form_1000_setKey": {
+          "opsPerRun": 100000,
+          "warmupRuns": 3,
+          "warmupMs": 1287.45,
+          "runsMs": [
+            410.0518,
+            414.387,
+            404.9125,
+            402.2763,
+            436.7513
+          ],
+          "medianMs": 410.0518,
+          "minMs": 402.2763,
+          "maxMs": 436.7513,
+          "meanMs": 413.6758,
+          "nsPerOp": 4100.52,
+          "usPerOp": 4.1005,
+          "msPerOp": 0.0041,
+          "opsPerSec": 243872,
+          "mode": "object-store-setKey",
+          "selectorEvalsPerUpdate": 1
+        },
+        "B3a_diamond_depth50_propagate": {
+          "opsPerRun": 5000,
+          "warmupRuns": 7,
+          "warmupMs": 210.71,
+          "runsMs": [
+            26.68,
+            26.5142,
+            27.0615,
+            27.6508,
+            27.5383
+          ],
+          "medianMs": 27.0615,
+          "minMs": 26.5142,
+          "maxMs": 27.6508,
+          "meanMs": 27.089,
+          "nsPerOp": 5412.3,
+          "usPerOp": 5.4123,
+          "msPerOp": 0.00541,
+          "opsPerSec": 184764
+        },
+        "B3b_diamond_depth50_cutoff": {
+          "opsPerRun": 50000,
+          "warmupRuns": 3,
+          "warmupMs": 291.84,
+          "runsMs": [
+            101.0447,
+            89.6279,
+            88.9661,
+            89.3293,
+            88.9066
+          ],
+          "medianMs": 89.3293,
+          "minMs": 88.9066,
+          "maxMs": 101.0447,
+          "meanMs": 91.5749,
+          "nsPerOp": 1786.59,
+          "usPerOp": 1.7866,
+          "msPerOp": 0.00179,
+          "opsPerSec": 559727
+        },
+        "B4_dynamic_dep_flip": {
+          "opsPerRun": 50000,
+          "warmupRuns": 12,
+          "warmupMs": 214.01,
+          "runsMs": [
+            17.3414,
+            17.3062,
+            17.1241,
+            16.9776,
+            17.1163
+          ],
+          "medianMs": 17.1241,
+          "minMs": 16.9776,
+          "maxMs": 17.3414,
+          "meanMs": 17.1731,
+          "nsPerOp": 342.48,
+          "usPerOp": 0.3425,
+          "msPerOp": 0.00034,
+          "opsPerSec": 2919857,
+          "heapDeltaBytes": 14624,
+          "heapDeltaKB": 14.28
+        },
+        "B5_sub_churn_10k": {
+          "opsPerRun": 10000,
+          "warmupRuns": 367,
+          "warmupMs": 200.46,
+          "runsMs": [
+            0.7078,
+            0.6541,
+            0.7713,
+            0.4912,
+            0.4922
+          ],
+          "medianMs": 0.6541,
+          "minMs": 0.4912,
+          "maxMs": 0.7713,
+          "meanMs": 0.6233,
+          "nsPerOp": 65.41,
+          "usPerOp": 0.0654,
+          "msPerOp": 0.00007,
+          "opsPerSec": 15288580,
+          "retainedHeapBytes": 8952,
+          "retainedHeapKB": 8.74
+        },
+        "B6_batch_1000_writes": {
+          "opsPerRun": 1000,
+          "warmupRuns": 3,
+          "warmupMs": 268.61,
+          "runsMs": [
+            86.4395,
+            85.9734,
+            86.3973,
+            84.578,
+            84.9638
+          ],
+          "medianMs": 85.9734,
+          "minMs": 84.578,
+          "maxMs": 86.4395,
+          "meanMs": 85.6704,
+          "nsPerOp": 85973.38,
+          "usPerOp": 85.9734,
+          "msPerOp": 0.08597,
+          "opsPerSec": 11632,
+          "writesPerBatch": 1000,
+          "usPerBatch": 85.97,
+          "nsPerWrite": 85.97
+        },
+        "B7_optimistic_rebase_1k": {
+          "supported": false
+        },
+        "B8_ssr_500_scopes": {
+          "supported": true,
+          "opsPerRun": 500,
+          "warmupRuns": 116,
+          "warmupMs": 200.61,
+          "runsMs": [
+            1.6233,
+            1.6371,
+            1.7426,
+            1.6772,
+            1.8823
+          ],
+          "medianMs": 1.6772,
+          "minMs": 1.6233,
+          "maxMs": 1.8823,
+          "meanMs": 1.7125,
+          "nsPerOp": 3354.33,
+          "usPerOp": 3.3543,
+          "msPerOp": 0.00335,
+          "opsPerSec": 298122,
+          "msFor500Scopes": 1.6772,
+          "usPerScope": 3.35
+        },
+        "B9_collection_50k_update": {
+          "supported": false
+        },
+        "B10_bundle_and_memory": {
+          "coreEntryFile": "candidates/cand_d_proxy_world.ts",
+          "minifiedBytes": 16633,
+          "minifiedKB": 16.24,
+          "gzippedBytes": 5100,
+          "gzippedKB": 4.98,
+          "atomsAndSubsCount": 10000,
+          "retainedHeapBytes": 5605008,
+          "retainedHeapKB": 5473.64,
+          "bytesPerAtomSub": 560.5,
+          "heapSamplesBytes": [
+            5622320,
+            5605008,
+            5596072
+          ]
+        }
+      }
+    },
+    {
+      "id": "cand-e-delta",
+      "name": "Cand E: Hybrid Delta/Incremental Core",
+      "architecture": "Scoped Push-Pull Scalar Core (Cursor Link-Reuse + Stackless Propagation) + Differential Z-Set / Chunked B-Tree Top-K Collection Engine",
+      "coreEntryFile": "candidates/cand_e_delta_hybrid.ts",
+      "capabilities": {
+        "ssrIsolated": true,
+        "exceptionSafeFlush": true,
+        "undefinedSetSafe": true,
+        "fineGrainedObjectStore": true,
+        "optimisticRebase": false,
+        "stmReadVerify": false,
+        "incrementalCollection": true,
+        "tc39Aligned": true
+      },
+      "correctness": {
+        "basic_and_diamond": {
+          "passed": true,
+          "detail": "Glitch-free diamond verified (exact values, 1 eval/write, clean unsub)"
+        },
+        "early_cutoff": {
+          "passed": true,
+          "detail": "Cutoff verified: 3 unchanged-bucket writes -> 0 downstream runs, 0 sub calls (bucketRuns=5)"
+        },
+        "dynamic_deps": {
+          "passed": true,
+          "detail": "Dynamic branch switching drops inactive deps cleanly"
+        },
+        "undefined_set": {
+          "passed": true,
+          "detail": "set(undefined) notifies once, dedupes repeat undefined, and recovers cleanly"
+        },
+        "exception_recovery": {
+          "passed": true,
+          "detail": "Recovered cleanly without queue leakage (drainedDuringCrash=true, sub2Vals=[10,20,30], yVals=[101,102,103])",
+          "metrics": {
+            "drainedDuringCrash": true
+          }
+        },
+        "ssr_isolation": {
+          "passed": true,
+          "detail": "Isolated scopes + silent SSR mode verified; dehydrate/hydrate round-trip exact"
+        },
+        "object_store_fanout": {
+          "passed": true,
+          "detail": "1/100 notified; selectorEvals: set()=1, setKey()=1 (init=100)",
+          "metrics": {
+            "initEvals": 100,
+            "selectorEvalsSetImmutable": 1,
+            "selectorEvalsSetKey": 1
+          }
+        },
+        "optimistic_rebase": {
+          "passed": true,
+          "skipped": true,
+          "detail": "createOptimisticLayer not implemented"
+        },
+        "collection_accuracy": {
+          "passed": true,
+          "detail": "5,000 rows + 159 updates + 41 inserts -> 100% exact Top-20 match at all 200 steps (subNotifs=4)",
+          "metrics": {
+            "updateOps": 159,
+            "insertOps": 41,
+            "subNotifs": 4
+          }
+        }
+      },
+      "benchmarks": {
+        "B1_single_rw": {
+          "opsPerRun": 200000,
+          "warmupRuns": 7,
+          "warmupMs": 210.65,
+          "runsMs": [
+            30.2857,
+            29.7608,
+            29.0489,
+            28.6327,
+            29.3422
+          ],
+          "medianMs": 29.3422,
+          "minMs": 28.6327,
+          "maxMs": 30.2857,
+          "meanMs": 29.414,
+          "nsPerOp": 146.71,
+          "usPerOp": 0.1467,
+          "msPerOp": 0.00015,
+          "opsPerSec": 6816129
+        },
+        "B2a_form_1000_set_immutable": {
+          "opsPerRun": 2000,
+          "warmupRuns": 3,
+          "warmupMs": 454.55,
+          "runsMs": [
+            159.2225,
+            164.3509,
+            151.4635,
+            156.7878,
+            151.4943
+          ],
+          "medianMs": 156.7878,
+          "minMs": 151.4635,
+          "maxMs": 164.3509,
+          "meanMs": 156.6638,
+          "nsPerOp": 78393.88,
+          "usPerOp": 78.3939,
+          "msPerOp": 0.07839,
+          "opsPerSec": 12756,
+          "selectorEvalsPerUpdate": 1
+        },
+        "B2b_form_1000_setKey": {
+          "opsPerRun": 100000,
+          "warmupRuns": 10,
+          "warmupMs": 220.75,
+          "runsMs": [
+            24.3714,
+            22.111,
+            21.8972,
+            22.1927,
+            21.9852
+          ],
+          "medianMs": 22.111,
+          "minMs": 21.8972,
+          "maxMs": 24.3714,
+          "meanMs": 22.5115,
+          "nsPerOp": 221.11,
+          "usPerOp": 0.2211,
+          "msPerOp": 0.00022,
+          "opsPerSec": 4522644,
+          "mode": "object-store-setKey",
+          "selectorEvalsPerUpdate": 1
+        },
+        "B3a_diamond_depth50_propagate": {
+          "opsPerRun": 5000,
+          "warmupRuns": 8,
+          "warmupMs": 209,
+          "runsMs": [
+            24.6103,
+            24.5792,
+            24.5239,
+            24.5606,
+            24.6442
+          ],
+          "medianMs": 24.5792,
+          "minMs": 24.5239,
+          "maxMs": 24.6442,
+          "meanMs": 24.5836,
+          "nsPerOp": 4915.83,
+          "usPerOp": 4.9158,
+          "msPerOp": 0.00492,
+          "opsPerSec": 203424
+        },
+        "B3b_diamond_depth50_cutoff": {
+          "opsPerRun": 50000,
+          "warmupRuns": 3,
+          "warmupMs": 265.05,
+          "runsMs": [
+            98.917,
+            83.4856,
+            83.4963,
+            82.6905,
+            79.7388
+          ],
+          "medianMs": 83.4856,
+          "minMs": 79.7388,
+          "maxMs": 98.917,
+          "meanMs": 85.6656,
+          "nsPerOp": 1669.71,
+          "usPerOp": 1.6697,
+          "msPerOp": 0.00167,
+          "opsPerSec": 598906
+        },
+        "B4_dynamic_dep_flip": {
+          "opsPerRun": 50000,
+          "warmupRuns": 12,
+          "warmupMs": 215.07,
+          "runsMs": [
+            17.5218,
+            17.8289,
+            17.6384,
+            17.7749,
+            17.3845
+          ],
+          "medianMs": 17.6384,
+          "minMs": 17.3845,
+          "maxMs": 17.8289,
+          "meanMs": 17.6297,
+          "nsPerOp": 352.77,
+          "usPerOp": 0.3528,
+          "msPerOp": 0.00035,
+          "opsPerSec": 2834728,
+          "heapDeltaBytes": 4408,
+          "heapDeltaKB": 4.3
+        },
+        "B5_sub_churn_10k": {
+          "opsPerRun": 10000,
+          "warmupRuns": 418,
+          "warmupMs": 200.36,
+          "runsMs": [
+            0.4013,
+            0.3968,
+            0.4,
+            0.4004,
+            0.3965
+          ],
+          "medianMs": 0.4,
+          "minMs": 0.3965,
+          "maxMs": 0.4013,
+          "meanMs": 0.399,
+          "nsPerOp": 40,
+          "usPerOp": 0.04,
+          "msPerOp": 0.00004,
+          "opsPerSec": 24997375,
+          "retainedHeapBytes": 12240,
+          "retainedHeapKB": 11.95
+        },
+        "B6_batch_1000_writes": {
+          "opsPerRun": 1000,
+          "warmupRuns": 17,
+          "warmupMs": 211.76,
+          "runsMs": [
+            11.9404,
+            13.6165,
+            11.5763,
+            11.5721,
+            11.5663
+          ],
+          "medianMs": 11.5763,
+          "minMs": 11.5663,
+          "maxMs": 13.6165,
+          "meanMs": 12.0543,
+          "nsPerOp": 11576.29,
+          "usPerOp": 11.5763,
+          "msPerOp": 0.01158,
+          "opsPerSec": 86383,
+          "writesPerBatch": 1000,
+          "usPerBatch": 11.58,
+          "nsPerWrite": 11.58
+        },
+        "B7_optimistic_rebase_1k": {
+          "supported": false
+        },
+        "B8_ssr_500_scopes": {
+          "supported": true,
+          "opsPerRun": 500,
+          "warmupRuns": 115,
+          "warmupMs": 201.36,
+          "runsMs": [
+            1.6177,
+            1.9388,
+            1.5792,
+            1.558,
+            1.7616
+          ],
+          "medianMs": 1.6177,
+          "minMs": 1.558,
+          "maxMs": 1.9388,
+          "meanMs": 1.6911,
+          "nsPerOp": 3235.42,
+          "usPerOp": 3.2354,
+          "msPerOp": 0.00324,
+          "opsPerSec": 309079,
+          "msFor500Scopes": 1.6177,
+          "usPerScope": 3.24
+        },
+        "B9_collection_50k_update": {
+          "supported": true,
+          "opsPerRun": 200,
+          "warmupRuns": 1925,
+          "warmupMs": 160.03,
+          "runsMs": [
+            0.0833,
+            0.0808,
+            0.082,
+            0.0785,
+            0.0796
+          ],
+          "medianMs": 0.0808,
+          "minMs": 0.0785,
+          "maxMs": 0.0833,
+          "meanMs": 0.0808,
+          "nsPerOp": 403.96,
+          "usPerOp": 0.404,
+          "msPerOp": 0.0004,
+          "opsPerSec": 2475493,
+          "msPerUpdate": 0.0004,
+          "usPerUpdate": 0.4
+        },
+        "B10_bundle_and_memory": {
+          "coreEntryFile": "candidates/cand_e_delta_hybrid.ts",
+          "minifiedBytes": 16260,
+          "minifiedKB": 15.88,
+          "gzippedBytes": 5400,
+          "gzippedKB": 5.27,
+          "atomsAndSubsCount": 10000,
+          "retainedHeapBytes": 4241584,
+          "retainedHeapKB": 4142.17,
+          "bytesPerAtomSub": 424.2,
+          "heapSamplesBytes": [
+            4241584,
+            4237592,
+            4246176
+          ]
+        }
+      }
+    }
+  ]
+}

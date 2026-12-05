@@ -1,0 +1,38 @@
+{
+  "name": "xbus",
+  "version": "0.1.0",
+  "description": "Zero-global scoped reactive core with rebaseable optimistic layers, type-safe optics, and open delta/sync protocols",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kjmin-dev/xbus.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./ssr": "./src/ssr/index.ts",
+    "./transactions": "./src/transactions/index.ts",
+    "./optics": "./src/optics/index.ts",
+    "./object": "./src/object/index.ts",
+    "./compat": "./src/compat/index.ts",
+    "./protocol": "./src/protocol/index.ts",
+    "./collections": "./src/collections/index.ts",
+    "./react": "./src/react/index.ts",
+    "./package.json": "./package.json"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --expose-gc ./tests/run_tests.ts",
+    "test:bun": "bun ./tests/run_tests.ts",
+    "bench": "node --expose-gc ./bench/run_precision_bench.ts",
+    "bench:bun": "bun ./bench/run_precision_bench.ts"
+  }
+}

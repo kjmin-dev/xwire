@@ -1,0 +1,68 @@
+# `xbus` Final Architecture Specification
+
+This document specifies the finalized **3-Layer Star-Topology Architecture** of `xbus`, empirically selected and refined across V8 (`Node v26.14.0`) and JavaScriptCore (`Bun 1.3.11`).
+
+---
+
+## 1. Design Principles
+
+1. **Zero Module-Level Mutable State:** Every reactive graph runs inside a `ReactiveScope` (`ScopeImpl`). `defaultScope` provides zero-ceremony client ergonomics, while `createScope({ mode: 'ssr' })` isolates concurrent SSR/Edge requests with silent watcher registration.
+2. **GC-Safe Unwatched Computeds Without `O(V+E)` Cliffs:** Unwatched `ComputedNode`s track dependencies using **forward-only links** (`comp._deps -> dep`, NOT inserted into `dep._subs`). Abandoned computeds are immediately eligible for GC (`64/64` `WeakRef` collection). A single-root version fast-path (`_r` / `_rv`) keeps repeated unwatched reads at `O(1)` (`~19 ns`) even under unrelated atom write storms, while subscribing promotes forward links into bidirectional `dep._subs` links and unsubscribing cascades `unlinkSub` back upstream.
+3. **Zero-Try Happy-Path Flushing & V8/JSC Monomorphism:**
+   - All core nodes share an identical prefix layout (`BaseNode`: `_scope`, `flags`, `_version`, `_m`, `_val`, `_eq`, `_subs`, `_st`) initialized in fixed order with `declare` fields (0 ES2022 `[[DefineOwnProperty]]` overhead).
+   - `flushScope()` executes `_drain()` with **zero `try/catch` inside the hot loop**, falling back to recursive `_drainErr()` only when an exception actually occurs so sibling subscribers still drain cleanly without poisoning the queue.
+   - `pull()` splits watched-only `checkWatched()` (zero `stamp`/`_r`/`F_EXTERNAL` overhead) from general `pullSlow()`.
+   - `linkDep()` uses per-evaluation monotonic `cycle` stamps (`_m`) with predecessor fallback to eliminate duplicate links even on nested re-reads (`C1 -> a -> C2(a) -> a`).
+4. **Strict 2-Tier Star Topology (0B Extension Overhead in Core):**
+   - `src/core/*` never imports any subpath.
+   - Subpaths never import each other; cross-feature composition (`ObjectStore.field(k)` + `OptimisticLayer`, `focus()` + `Draft`, `Collection.topK(k)` + `batch()`) occurs solely through 5 lazy extension slots in `src/core/scope.ts` and shared helpers in `src/core/internal.ts`.
+
+---
+
+## 2. Layer Boundaries & Module Map
+
+```mermaid
+flowchart TB
+    subgraph L2["Layer 2: Open Protocols & Specialized Engines"]
+        PROTO["xbus/protocol (ExternalSource, SyncBridge, Inspector)"]
+        COL["xbus/collections (2-Level Chunked B-Tree + Reactive topK)"]
+    end
+
+    subgraph L1["Layer 1: Opt-In Tree-Shakeable Subpaths (0B in Core)"]
+        SSR["xbus/ssr (hydratable, dehydrate, hydrate)"]
+        TX["xbus/transactions (OptimisticLayer, runOptimistic, STM Draft)"]
+        OPT["xbus/optics (createAtomMap, subscribable DeepPath focus)"]
+        OBJ["xbus/object (lazy AtomMap + CoW ObjectStore)"]
+        CMP["xbus/compat (WeakMap PathTrie Deep Proxy)"]
+        RCT["xbus/react (React 19 Compiler-Safe Hooks + SelectorStabilizer)"]
+    end
+
+    subgraph L0["Layer 0: xbus Core (src/core/* & src/index.ts)"]
+        CORE["ReactiveScope · Monomorphic Push-Pull · Forward-Only Unwatched Links · 5 Lazy Slots"]
+    end
+
+    L2 --> CORE
+    L1 --> CORE
+```
+
+---
+
+## 3. Five Zero-Cost Core Extension Slots (`src/core/scope.ts`)
+
+| Slot | Location | Initial Value | Consumers | Hot-Path Cost |
+| :--- | :--- | :--- | :--- | :--- |
+| **`_ext`** | `AtomNode` | `undefined` | `xbus/transactions` (OptimisticLayer intent folding), `xbus/object` (`store.field` CoW sync) | 1 null check in `set()` (~0 ns) |
+| **`_draft`** | `ScopeImpl` | `undefined` | `xbus/transactions` (`createDraft` CoW overlay & STM read-set tracking) | 1 null check in `get()`/`set()` |
+| **`_flushHooks`** | `ScopeImpl` | `undefined` | `xbus/collections` (1x/batch `topK` materialization), `xbus/protocol` (`SyncBridge` batch push) | 1 null check in `_drain()` |
+| **`_keyed` / `_hydrated`** | `ScopeImpl` | `undefined` | `xbus/ssr` (out-of-order hydration w/ delete-on-consume), `xbus/protocol` (`SyncBridge`) | Only touched when `{ key }` passed |
+| **`_inst`** | `ScopeImpl` | `undefined` | `xbus/protocol` (`attachInspector`), `xbus/transactions` (`settle` atomic rollback undo log) | 1 null check; `performance.now()` skipped when `undefined` |
+
+---
+
+## 4. Key Architectural Invariants
+
+1. **Snapshot Immutability (`xbus/object`):** `createObjectStore` uses `_sh` (`snapshotShared`) lazy Copy-on-Write: `setKey()` mutates in-place ONLY while no caller has observed the current snapshot (`_sh === false`); once `get()` exposes the snapshot, the next `setKey()` clones once (`_sh = false`), guaranteeing React 19 `useSyncExternalStore` immutability without eager per-write cloning.
+2. **Concurrent-Abort-Safe React 19 Selectors (`xbus/react`):** `SelectorStabilizer` (extracted to `src/react/stabilizer.ts`) separates uncommitted render-phase memoization (`_snapInput`, `_snapSelector`, `_snapOutput`) from committed subscription state (`_committedSelector`, `_committedOutput`, synced strictly inside `useInsertionEffect`). An aborted concurrent render can never corrupt `shouldNotify()` for the still-mounted UI.
+3. **Zero-Flicker Atomic `settle()` (`xbus/transactions`):** `layer.settle(serverUpdate)` snapshots committed values/versions of touched atoms + intercepts any writes inside `serverUpdate()` via `scope._inst`, strips the layer inside `batch()`, and restores every base atom atomically if `serverUpdate()` throws.
+4. **External Pull Bitflag (`F_EXTERNAL`):** Propagates bitwise during `linkDep` (`sub.flags |= dep.flags & F_EXTERNAL`) so unwatched `computed()` graphs reading `fromExternalSource()` or `col.topK(k)` always observe fresh external snapshots.
+5. **Deterministic Total-Order Collection Index (`xbus/collections`):** `createCollection<T, K>` wraps user `compare(a, b)` with deterministic key tie-breaking (`_totalCmp`) over a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`), paired with `O(1)` Top-K boundary checks and `TopKSignal` (`AtomNode` subclass) so `col.topK(k)` is a first-class reactive signal.
