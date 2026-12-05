@@ -1,0 +1,18 @@
+[package]
+name = "zwire-collections"
+description = "Zero-dependency, no_std-compatible exact incremental 2-level Chunked B-Tree with O(1) Top-K boundary pruning"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["top-k", "incremental", "btree", "collections", "no-std"]
+categories = ["data-structures", "algorithms", "no-std"]
+
+[features]
+default = ["std"]
+std = []
+
+[lints]
+workspace = true

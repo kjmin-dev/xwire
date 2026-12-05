@@ -1,0 +1,49 @@
+{
+  "name": "@zwire/react",
+  "version": "0.1.0",
+  "description": "React 18/19 Compiler-safe hooks and concurrent selector adapter for @zwire/core",
+  "keywords": [
+    "react",
+    "reactive",
+    "signals",
+    "state-management",
+    "store",
+    "typescript",
+    "zwire"
+  ],
+  "homepage": "https://github.com/kjmin-dev/zwire#readme",
+  "bugs": {
+    "url": "https://github.com/kjmin-dev/zwire/issues"
+  },
+  "license": "MIT",
+  "author": "Kyoungjun Min",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kjmin-dev/zwire.git",
+    "directory": "ts/packages/adapters/react"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@zwire/core": "^0.1.0",
+    "react": ">=18.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

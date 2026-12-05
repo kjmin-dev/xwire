@@ -1,8 +1,0 @@
-{
-  "$schema": "../node_modules/tsrs/schemas/tsconfig.schema.json",
-  "extends": "../tsconfig.json",
-  "compilerOptions": {
-    "noUncheckedIndexedAccess": false
-  },
-  "include": ["./**/*.ts", "../packages/*/src/**/*.ts"]
-}

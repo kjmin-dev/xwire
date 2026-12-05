@@ -1,0 +1,69 @@
+{
+  "name": "@zwire/core",
+  "version": "0.1.0",
+  "description": "Zero-global scoped reactive core with rebaseable optimistic layers, STM drafts, incremental Top-K collections, and open wire protocols",
+  "keywords": [
+    "collections",
+    "optics",
+    "optimistic-ui",
+    "reactive",
+    "signals",
+    "ssr",
+    "state-management",
+    "stm",
+    "store",
+    "typescript",
+    "zwire"
+  ],
+  "homepage": "https://github.com/kjmin-dev/zwire#readme",
+  "bugs": {
+    "url": "https://github.com/kjmin-dev/zwire/issues"
+  },
+  "license": "MIT",
+  "author": "Kyoungjun Min",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kjmin-dev/zwire.git",
+    "directory": "ts/packages/core"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./tx": {
+      "types": "./dist/tx/index.d.ts",
+      "default": "./dist/tx/index.js"
+    },
+    "./collections": {
+      "types": "./dist/collections/index.d.ts",
+      "default": "./dist/collections/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol/index.d.ts",
+      "default": "./dist/protocol/index.js"
+    },
+    "./store": {
+      "types": "./dist/store/index.d.ts",
+      "default": "./dist/store/index.js"
+    },
+    "./optics": {
+      "types": "./dist/optics/index.d.ts",
+      "default": "./dist/optics/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -13,15 +13,16 @@ run_cmd() {
 
 STAGED="$(git diff --cached --name-only)"
 
-if printf '%s\n' "$STAGED" | grep -qv '^crates/'; then
-  if [ -n "$STAGED" ]; then
-    run_cmd npm run fmt:check
-    run_cmd npm run lint
-  fi
+if printf '%s\n' "$STAGED" | grep -qE '^(spec/|rust/crates/zwire/tests/conformance\.json)'; then
+  run_cmd node ./scripts/sync-spec.ts --check
 fi
 
-if printf '%s\n' "$STAGED" | grep -q '^crates/'; then
+if printf '%s\n' "$STAGED" | grep -qE '^(ts/|scripts/)'; then
+  (cd ts && run_cmd npm run fmt:check && run_cmd npm run lint)
+fi
+
+if printf '%s\n' "$STAGED" | grep -q '^rust/'; then
   if command -v cargo >/dev/null 2>&1; then
-    (cd crates && cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings)
+    (cd rust && cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings)
   fi
 fi

@@ -1,0 +1,399 @@
+import { closeDom, window } from './dom.ts';
+import assert from 'node:assert/strict';
+import {
+  createApp,
+  createSSRApp,
+  defineComponent,
+  effectScope,
+  h,
+  isReactive,
+  nextTick,
+  ref,
+  watchEffect,
+  type Component,
+} from 'vue';
+import { renderToString } from 'vue/server-renderer';
+import {
+  createScope,
+  defaultScope,
+  type Atom,
+  type ReactiveScope,
+  type ReadableSignal,
+} from '@zwire/core';
+import { dehydrate, hydratable, hydrate } from '@zwire/core/protocol';
+import { createDeepStore, createObjectStore } from '@zwire/core/store';
+import {
+  ScopeKey,
+  ScopeProvider,
+  provideScope,
+  useAtom,
+  useAtomValue,
+  useSelector,
+  useSignal,
+  useStoreScope,
+} from '@zwire/vue';
+import { captureDiagnostics, subLinkCount } from './harness.ts';
+
+function mountInto(root: Component): { el: HTMLElement; unmount(): void } {
+  const el = window.document.createElement('div') as unknown as HTMLElement;
+  const app = createApp(root);
+  app.mount(el);
+  return { el, unmount: () => app.unmount() };
+}
+
+const first = (): string => 'first';
+const second = (): string => 'second';
+
+const diagnostics = captureDiagnostics();
+try {
+  // 1) Scope resolution: default, ScopeProvider, provideScope(), app.provide(ScopeKey), override
+  const sc1 = createScope();
+  const sc2 = createScope();
+  const observed: ReactiveScope[] = [];
+  const ScopeProbe = defineComponent({
+    props: { override: { type: Object, default: undefined } },
+    setup(props) {
+      observed.push(useStoreScope(props.override as ReactiveScope | undefined));
+      return () => null;
+    },
+  });
+
+  mountInto({ render: () => h(ScopeProbe) }).unmount();
+  assert.strictEqual(observed.at(-1), defaultScope);
+
+  mountInto({ render: () => h(ScopeProvider, { scope: sc1 }, () => h(ScopeProbe)) }).unmount();
+  assert.strictEqual(observed.at(-1), sc1);
+
+  mountInto({
+    setup() {
+      provideScope(sc2);
+      return () => h(ScopeProbe);
+    },
+  }).unmount();
+  assert.strictEqual(observed.at(-1), sc2);
+
+  const pluginApp = createApp({ render: () => h(ScopeProbe) });
+  pluginApp.provide(ScopeKey, sc1);
+  pluginApp.mount(window.document.createElement('div') as unknown as HTMLElement);
+  pluginApp.unmount();
+  assert.strictEqual(observed.at(-1), sc1);
+
+  mountInto({
+    render: () => h(ScopeProvider, { scope: sc1 }, () => h(ScopeProbe, { override: sc2 })),
+  }).unmount();
+  assert.strictEqual(observed.at(-1), sc2);
+
+  // Outside any injection context the default scope is used without warnings
+  assert.strictEqual(useStoreScope(), defaultScope);
+
+  // 2) useSignal: reactive updates, batch coalescing into one render, computed sources
+  const count = sc1.atom(1);
+  const doubled = sc1.computed(() => count.get() * 2);
+  let signalRenders = 0;
+  const signalView = mountInto({
+    render: () =>
+      h(ScopeProvider, { scope: sc1 }, () =>
+        h(
+          defineComponent({
+            setup() {
+              const c = useSignal(count);
+              const d = useAtomValue(doubled);
+              return () => {
+                signalRenders++;
+                return h('span', `${c.value}/${d.value}`);
+              };
+            },
+          }),
+        ),
+      ),
+  });
+  assert.strictEqual(signalView.el.textContent, '1/2');
+  assert.strictEqual(subLinkCount(count), 2);
+  const rendersBeforeBatch = signalRenders;
+  sc1.batch(() => {
+    count.set(2);
+    count.set(3);
+    count.set(4);
+  });
+  await nextTick();
+  assert.strictEqual(signalView.el.textContent, '4/8');
+  assert.strictEqual(signalRenders, rendersBeforeBatch + 1);
+  signalView.unmount();
+  assert.strictEqual(subLinkCount(count), 0);
+  assert.strictEqual(subLinkCount(doubled), 0);
+
+  // 3) useSelector: custom equals skips unrelated updates and keeps the slice reference
+  type ProfileState = { user: { name: string }; unrelated: number };
+  const profile = sc1.atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 });
+  const prefix = ref('');
+  let selectorRenders = 0;
+  const seenSlices: { name: string }[] = [];
+  const selectorView = mountInto(
+    defineComponent({
+      setup() {
+        const slice = useSelector(
+          profile,
+          (s) => ({ name: `${prefix.value}${s.user.name}` }),
+          (a, b) => a.name === b.name,
+        );
+        return () => {
+          selectorRenders++;
+          seenSlices.push(slice.value);
+          return h('span', slice.value.name);
+        };
+      },
+    }),
+  );
+  assert.strictEqual(selectorView.el.textContent, 'Ada');
+  assert.strictEqual(selectorRenders, 1);
+
+  profile.set((prev) => ({ ...prev, unrelated: prev.unrelated + 1 }));
+  await nextTick();
+  assert.strictEqual(selectorRenders, 1);
+
+  profile.set((prev) => ({ ...prev, user: { name: 'Grace' } }));
+  await nextTick();
+  assert.strictEqual(selectorView.el.textContent, 'Grace');
+  assert.strictEqual(selectorRenders, 2);
+  assert.notStrictEqual(seenSlices[1], seenSlices[0]);
+
+  // Selector closures over Vue state stay reactive
+  prefix.value = 'Dr. ';
+  await nextTick();
+  assert.strictEqual(selectorView.el.textContent, 'Dr. Grace');
+  profile.set((prev) => ({ ...prev, user: { name: 'Hopper' } }));
+  await nextTick();
+  assert.strictEqual(selectorView.el.textContent, 'Dr. Hopper');
+  selectorView.unmount();
+  assert.strictEqual(subLinkCount(profile), 0);
+
+  // 4) Reactive sources: a ref / getter argument switches the subscription
+  const left = sc1.atom('left-1');
+  const right = sc1.atom('right-1');
+  const active = ref<Atom<string>>(left);
+  const sourceView = mountInto(
+    defineComponent({
+      setup() {
+        const viaRef = useSignal(active);
+        const viaGetter = useSelector(
+          () => active.value,
+          (v) => v.toUpperCase(),
+        );
+        return () => h('span', `${viaRef.value}|${viaGetter.value}`);
+      },
+    }),
+  );
+  assert.strictEqual(sourceView.el.textContent, 'left-1|LEFT-1');
+  assert.strictEqual(subLinkCount(left), 2);
+  assert.strictEqual(subLinkCount(right), 0);
+
+  active.value = right;
+  await nextTick();
+  assert.strictEqual(sourceView.el.textContent, 'right-1|RIGHT-1');
+  assert.strictEqual(subLinkCount(left), 0);
+  assert.strictEqual(subLinkCount(right), 2);
+
+  right.set('right-2');
+  left.set('left-2');
+  await nextTick();
+  assert.strictEqual(sourceView.el.textContent, 'right-2|RIGHT-2');
+  sourceView.unmount();
+  assert.strictEqual(subLinkCount(right), 0);
+
+  // 5) useAtom: two-way ref (v-model contract), including function-valued atoms
+  const draft = sc1.atom('a');
+  const handler = sc1.atom<() => string>(first);
+  let model!: ReturnType<typeof useAtom<string>>;
+  let handlerModel!: ReturnType<typeof useAtom<() => string>>;
+  const modelView = mountInto(
+    defineComponent({
+      setup() {
+        model = useAtom(draft);
+        handlerModel = useAtom(handler);
+        return () => h('span', `${model.value}:${handlerModel.value()}`);
+      },
+    }),
+  );
+  assert.strictEqual(modelView.el.textContent, 'a:first');
+  model.value = 'b';
+  assert.strictEqual(draft.get(), 'b');
+  handlerModel.value = second;
+  assert.strictEqual(handler.get(), second);
+  await nextTick();
+  assert.strictEqual(modelView.el.textContent, 'b:second');
+  draft.set('c');
+  await nextTick();
+  assert.strictEqual(modelView.el.textContent, 'c:second');
+  modelView.unmount();
+  assert.strictEqual(subLinkCount(draft), 0);
+  assert.strictEqual(subLinkCount(handler), 0);
+
+  // 6) Object / deep store snapshots are read through, never deeply proxied by Vue
+  const objStore = createObjectStore(sc1, { label: 'obj-1', extra: 0 });
+  const deepStore = createDeepStore(sc1, { nested: { label: 'deep-1' }, extra: 0 });
+  let objSnap!: ReturnType<typeof useSignal<{ label: string; extra: number }>>;
+  const storeView = mountInto(
+    defineComponent({
+      setup() {
+        objSnap = useSignal(objStore);
+        const deepLabel = useSelector(deepStore, (s) => s.nested.label);
+        return () => h('span', `${objSnap.value.label}|${deepLabel.value}`);
+      },
+    }),
+  );
+  assert.strictEqual(storeView.el.textContent, 'obj-1|deep-1');
+  assert.strictEqual(objSnap.value, objStore.get());
+  assert.strictEqual(isReactive(objSnap.value), false);
+  objStore.setKey('label', 'obj-2');
+  deepStore.setKey('nested', { label: 'deep-2' });
+  await nextTick();
+  assert.strictEqual(storeView.el.textContent, 'obj-2|deep-2');
+  storeView.unmount();
+  assert.strictEqual(subLinkCount((objStore as unknown as { _dep: unknown })._dep), 0);
+  assert.strictEqual(subLinkCount((deepStore as unknown as { _dep: unknown })._dep), 0);
+
+  // 7) Standalone effectScope usage (composables / stores outside components)
+  const standalone = sc1.atom(10);
+  const seen: number[] = [];
+  const es = effectScope();
+  es.run(() => {
+    const value = useSignal(standalone);
+    watchEffect(() => seen.push(value.value), { flush: 'sync' });
+  });
+  standalone.set(11);
+  standalone.set(12);
+  assert.deepStrictEqual(seen, [10, 11, 12]);
+  assert.strictEqual(subLinkCount(standalone), 1);
+  es.stop();
+  standalone.set(13);
+  assert.deepStrictEqual(seen, [10, 11, 12]);
+  assert.strictEqual(subLinkCount(standalone), 0);
+
+  // Plain `{ get }` signals (non-node sources) are bridged through an internal computed
+  const base = sc1.atom(2);
+  const plain: ReadableSignal<number> = { get: () => base.get() * 100 };
+  const plainScope = effectScope();
+  const plainSeen: number[] = [];
+  plainScope.run(() => {
+    const value = useSignal(plain, sc1);
+    watchEffect(() => plainSeen.push(value.value), { flush: 'sync' });
+  });
+  base.set(3);
+  assert.deepStrictEqual(plainSeen, [200, 300]);
+  plainScope.stop();
+  assert.strictEqual(subLinkCount(base), 0);
+
+  // 8) SSR renderToString -> dehydrate -> JSON -> hydrate -> createSSRApp hydration E2E
+  const HydratedApp = defineComponent({
+    props: { title: { type: Object, required: true }, clicks: { type: Object, required: true } },
+    setup(props) {
+      const t = useSignal(props.title as Atom<string>);
+      const c = useSignal(props.clicks as Atom<number>);
+      return () => h('section', { id: 'ssr-app' }, `${t.value}#${c.value}`);
+    },
+  });
+  const serverScope = createScope({ mode: 'ssr' });
+  const serverTitle = hydratable('title', 'SSR-Ada', { scope: serverScope });
+  const serverClicks = hydratable('clicks', 7, { scope: serverScope });
+  const ssrHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ScopeProvider, { scope: serverScope }, () =>
+          h(HydratedApp, { title: serverTitle, clicks: serverClicks }),
+        ),
+    }),
+  );
+  assert.ok(ssrHtml.includes('<section id="ssr-app">SSR-Ada#7</section>'));
+  const wirePayload = JSON.stringify(dehydrate(serverScope));
+
+  const clientScope = createScope();
+  hydrate(clientScope, JSON.parse(wirePayload) as Record<string, unknown>);
+  const clientTitle = hydratable('title', 'fallback', { scope: clientScope });
+  const clientClicks = hydratable('clicks', 0, { scope: clientScope });
+  const hydrateContainer = window.document.createElement('div') as unknown as HTMLElement;
+  hydrateContainer.innerHTML = ssrHtml;
+  const hydratedApp = createSSRApp({
+    render: () =>
+      h(ScopeProvider, { scope: clientScope }, () =>
+        h(HydratedApp, { title: clientTitle, clicks: clientClicks }),
+      ),
+  });
+  hydratedApp.mount(hydrateContainer);
+  assert.strictEqual(hydrateContainer.textContent, 'SSR-Ada#7');
+  clientClicks.set((n) => n + 1);
+  clientTitle.set('Hydrated-Grace');
+  await nextTick();
+  assert.strictEqual(hydrateContainer.textContent, 'Hydrated-Grace#8');
+  hydratedApp.unmount();
+  assert.strictEqual(subLinkCount(clientTitle), 0);
+  assert.strictEqual(subLinkCount(clientClicks), 0);
+
+  // 9) Reactive ScopeProvider `:scope` swap, sync reactive source switch, and no orphan leaks
+  const dynScope = ref<ReactiveScope>(sc1);
+  const ssrScope = createScope({ mode: 'ssr' });
+  const scopedAtom = sc1.atom(1);
+  const dynProviderView = mountInto(
+    defineComponent({
+      setup() {
+        return () =>
+          h(ScopeProvider, { scope: dynScope.value }, () =>
+            h(
+              defineComponent({
+                setup() {
+                  const val = useSignal(scopedAtom);
+                  return () => h('span', String(val.value));
+                },
+              }),
+            ),
+          );
+      },
+    }),
+  );
+  assert.strictEqual(dynProviderView.el.textContent, '1');
+  assert.strictEqual(subLinkCount(scopedAtom), 1);
+  dynScope.value = ssrScope;
+  await nextTick();
+  assert.strictEqual(subLinkCount(scopedAtom), 0); // switched to SSR scope -> unsubscribed
+  dynScope.value = sc1;
+  await nextTick();
+  assert.strictEqual(subLinkCount(scopedAtom), 1); // re-subscribed on client scope
+  dynProviderView.unmount();
+  assert.strictEqual(subLinkCount(scopedAtom), 0);
+
+  // Sync source switch catches immediate synchronous write before microtask flush
+  const sigA = sc1.atom('a0');
+  const sigB = sc1.atom('b0');
+  const curSig = ref<Atom<string>>(sigA);
+  const syncSwitchView = mountInto(
+    defineComponent({
+      setup() {
+        const val = useSignal(curSig);
+        return () => h('span', val.value);
+      },
+    }),
+  );
+  assert.strictEqual(syncSwitchView.el.textContent, 'a0');
+  curSig.value = sigB;
+  sigB.set('b1'); // synchronous write before nextTick!
+  await nextTick();
+  assert.strictEqual(syncSwitchView.el.textContent, 'b1');
+  syncSwitchView.unmount();
+  assert.strictEqual(subLinkCount(sigA), 0);
+  assert.strictEqual(subLinkCount(sigB), 0);
+
+  // Calling useSignal outside any effect scope must not leak an orphan subscription
+  const orphanAtom = sc1.atom(42);
+  const orphanRef = useSignal(orphanAtom, sc1);
+  assert.strictEqual(orphanRef.value, 42);
+  assert.strictEqual(subLinkCount(orphanAtom), 0);
+
+  // Vue's development build must not have reported any warning (hydration mismatch, misuse, ...)
+  assert.deepStrictEqual(diagnostics.messages, []);
+} finally {
+  diagnostics.restore();
+  await closeDom();
+}
+
+// Vue's development build leaves a 3s devtools-detection timer pending; every assertion above has
+// already settled, so exit instead of idling until it fires.
+process.exit(0);

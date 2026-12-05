@@ -1,0 +1,47 @@
+{
+  "name": "zwire-ts-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/core",
+    "packages/adapters/*"
+  ],
+  "type": "module",
+  "scripts": {
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
+    "clean": "node ./scripts/build.ts --clean",
+    "build": "node ./scripts/build.ts",
+    "verify:dist": "node ./scripts/verify-dist.ts",
+    "verify:dist:bun": "bun ./scripts/verify-dist.ts",
+    "verify:dist:runtime": "node ./scripts/verify-dist-runtime.mjs",
+    "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.packages.json --noEmit --fast",
+    "typecheck:bench": "tsrs -p bench/tsconfig.json --noEmit --fast",
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "check": "npm run fmt:check && npm run lint && npm run typecheck",
+    "test": "node --expose-gc ./tests/run_tests.ts",
+    "test:bun": "bun ./tests/run_tests.ts",
+    "bench": "node --expose-gc ./bench/run_precision_bench.ts",
+    "bench:bun": "bun ./bench/run_precision_bench.ts"
+  },
+  "devDependencies": {
+    "@solidjs/web": "^2.0.4",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "happy-dom": "^21.0.4",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "solid-js": "^2.0.4",
+    "svelte": "^5.60.2",
+    "tsrs": "7.1.0-beta.tsrs9",
+    "typescript": "^7.0.2",
+    "vue": "^3.5.47"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

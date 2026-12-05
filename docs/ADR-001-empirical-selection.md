@@ -2,7 +2,7 @@
 
 * **기준선(Baseline):** `@tanstack/store@0.11.3` (`createAtom` 최고성능 경로 + `createStore` 일반 경로, 무수정 실측)
 * **실측 환경:** Node.js `v26.14.0` (`darwin/arm64`, V8 4-byte pointer compression), 후보별 독립 프로세스 격리(`--expose-gc`), JIT 워밍업 ≥ 150~200ms, 5회 측정 중앙값(median), 번들 크기는 `esbuild --bundle --minify --format=esm` + `zlib.gzipSync` 실측
-* **원본 데이터:** [bench/results.json](../bench/results.json) · 하네스: [bench/run_bench.ts](../bench/run_bench.ts) · 최종 V8/JSC 리포트: [BENCHMARKS.md](BENCHMARKS.md)
+* **원본 데이터:** 초기 탐색 하네스(`bench/candidates/*`, `bench/results.json`, `bench/run_bench.ts`)는 Git 히스토리에 보존됨 · 최신 V8/JSC 리포트: [BENCHMARKS.md](BENCHMARKS.md) (`@zwire/core`)
 
 ---
 

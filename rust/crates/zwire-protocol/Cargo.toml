@@ -1,0 +1,24 @@
+[package]
+name = "zwire-protocol"
+description = "Open wire protocols, zero-dependency JSON hydration, ExternalSource, SyncBridge, and Inspector hooks compatible with @zwire/core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["reactive", "hydration", "sync", "protocol", "json"]
+categories = ["data-structures", "encoding", "no-std"]
+
+[features]
+default = ["std"]
+std = ["zwire-core/std"]
+
+[dependencies]
+zwire-core = { path = "../zwire-core", version = "0.1.0", default-features = false }
+
+[dev-dependencies]
+zwire-tx = { path = "../zwire-tx", version = "0.1.0" }
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "zwire-tx"
+description = "Rebaseable optimistic mutation layers, RAII auto-revert guards, atomic zero-flicker settle, and STM read-verify drafts for zwire-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["optimistic", "stm", "transactions", "rebase", "rollback"]
+categories = ["data-structures", "concurrency", "no-std"]
+
+[features]
+default = ["std"]
+std = ["zwire-core/std"]
+
+[dependencies]
+zwire-core = { path = "../zwire-core", version = "0.1.0", default-features = false }
+
+[lints]
+workspace = true

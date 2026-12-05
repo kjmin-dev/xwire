@@ -1,0 +1,39 @@
+[package]
+name = "zwire"
+description = "Zero-dependency, no_std-compatible transactional reactive state engine: scoped push-pull arena, rebaseable optimistic layers + STM drafts, exact incremental Top-K collections, and open @zwire/core wire protocols"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["std", "core", "sync", "tx", "collections", "protocol"]
+std = [
+  "zwire-core?/std",
+  "zwire-tx?/std",
+  "zwire-collections?/std",
+  "zwire-protocol?/std",
+]
+core = ["dep:zwire-core"]
+sync = ["std", "core", "zwire-core/sync"]
+tx = ["core", "dep:zwire-tx"]
+collections = ["dep:zwire-collections"]
+protocol = ["core", "dep:zwire-protocol"]
+
+[dependencies]
+zwire-core = { path = "../zwire-core", version = "0.1.0", default-features = false, optional = true }
+zwire-tx = { path = "../zwire-tx", version = "0.1.0", default-features = false, optional = true }
+zwire-collections = { path = "../zwire-collections", version = "0.1.0", default-features = false, optional = true }
+zwire-protocol = { path = "../zwire-protocol", version = "0.1.0", default-features = false, optional = true }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "engine_bench"
+harness = false
+required-features = ["std", "core", "sync", "tx", "collections", "protocol"]

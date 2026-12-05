@@ -1,6 +1,6 @@
-# Releasing `@xwire/*` & `crosswire` (OIDC Trusted Publishing)
+# Releasing `zwire` (`@zwire/*` & `zwire*`) via OIDC Trusted Publishing
 
-Releases are driven by a single semantic version tag (`vX.Y.Z`) matching every [`packages/*/package.json`](../packages/core/package.json) (including adapter `peerDependencies["@xwire/core"] = "^X.Y.Z"`) and [`crates/Cargo.toml`](../crates/Cargo.toml) (`[workspace.package].version`).
+Releases are driven by a single semantic version tag (`vX.Y.Z`) matching every `ts/packages/{core,adapters/*}/package.json` (including adapter `peerDependencies["@zwire/core"] = "^X.Y.Z"`), [`rust/Cargo.toml`](../rust/Cargo.toml) (`[workspace.package].version`), and every internal crate dependency version under `rust/crates/zwire*/Cargo.toml`.
 
 Both **npm** and **crates.io** publish exclusively through **OIDC Trusted Publishing** in [`.github/workflows/release.yml`](../.github/workflows/release.yml): every release uses short-lived tokens issued per run, and the repository holds **zero long-lived registry API tokens** (no `NPM_TOKEN` / `CARGO_REGISTRY_TOKEN` secrets, and no static-token fallback in the publish scripts).
 
@@ -8,27 +8,27 @@ Both **npm** and **crates.io** publish exclusively through **OIDC Trusted Publis
 
 ## 1. Registry Trusted Publishers
 
-Trusted Publishers are linked on every package with the same GitHub Actions identity:
+Trusted Publishers are linked on all 10 packages with the same GitHub Actions identity:
 
 - **Owner:** `kjmin-dev`
-- **Repository:** `xwire`
+- **Repository:** `zwire`
 - **Workflow filename:** `release.yml`
 - **Environment:** *(none)*
 
 | Registry | Package | Settings |
 | :------- | :------ | :------- |
-| npm | `@xwire/core` | https://www.npmjs.com/package/@xwire/core/access |
-| npm | `@xwire/react` | https://www.npmjs.com/package/@xwire/react/access |
-| npm | `@xwire/vue` | https://www.npmjs.com/package/@xwire/vue/access |
-| npm | `@xwire/solid` | https://www.npmjs.com/package/@xwire/solid/access |
-| npm | `@xwire/svelte` | https://www.npmjs.com/package/@xwire/svelte/access |
-| crates.io | `crosswire-core` | https://crates.io/crates/crosswire-core/settings |
-| crates.io | `crosswire-collections` | https://crates.io/crates/crosswire-collections/settings |
-| crates.io | `crosswire-tx` | https://crates.io/crates/crosswire-tx/settings |
-| crates.io | `crosswire-protocol` | https://crates.io/crates/crosswire-protocol/settings |
-| crates.io | `crosswire` | https://crates.io/crates/crosswire/settings |
+| npm | `@zwire/core` | https://www.npmjs.com/package/@zwire/core/access |
+| npm | `@zwire/react` | https://www.npmjs.com/package/@zwire/react/access |
+| npm | `@zwire/vue` | https://www.npmjs.com/package/@zwire/vue/access |
+| npm | `@zwire/solid` | https://www.npmjs.com/package/@zwire/solid/access |
+| npm | `@zwire/svelte` | https://www.npmjs.com/package/@zwire/svelte/access |
+| crates.io | `zwire-core` | https://crates.io/crates/zwire-core/settings |
+| crates.io | `zwire-collections` | https://crates.io/crates/zwire-collections/settings |
+| crates.io | `zwire-tx` | https://crates.io/crates/zwire-tx/settings |
+| crates.io | `zwire-protocol` | https://crates.io/crates/zwire-protocol/settings |
+| crates.io | `zwire` | https://crates.io/crates/zwire/settings |
 
-Renaming `release.yml`, moving the repository, or adding a deployment environment to the publish jobs requires updating every Trusted Publisher above first. A **new** crate or package must be published once manually by an owner before a Trusted Publisher can be linked to it.
+A **new** crate or package must be published once manually by an owner before a Trusted Publisher can be linked to it.
 
 ### Verifying OIDC Readiness
 
@@ -38,21 +38,25 @@ Run a dry-run rehearsal on `main`:
 gh workflow run release.yml --ref main
 ```
 
-The publish jobs must log both lines below (for every `@xwire/*` package); a refused OIDC exchange fails the run instead of falling back to a static token:
+The publish jobs must log both lines below (for every `@zwire/*` package); a refused OIDC exchange fails the run instead of falling back to a static token:
 
-- `npm OIDC Trusted Publishing active for @xwire/<pkg> (ephemeral token issued).`
+- `npm OIDC Trusted Publishing active for @zwire/<pkg> (ephemeral token issued).`
 - `crates.io OIDC Trusted Publishing active (ephemeral token issued).`
 
 ---
 
 ## 2. Cutting a New Release (`vX.Y.Z`)
 
-1. Bump the version in all five `packages/*/package.json` manifests (and adapter `peerDependencies["@xwire/core"]`) and [`crates/Cargo.toml`](../crates/Cargo.toml) (plus the internal workspace dependency versions in `crates/crosswire*/Cargo.toml` and `package-lock.json` / `crates/Cargo.lock`).
+1. Synchronize the version across all 5 TS packages and all 5 Rust crates in one step:
+   ```bash
+   mise run release:bump -- X.Y.Z
+   (cd ts && npm install --package-lock-only --ignore-scripts)
+   ```
 2. Promote pending fragments under [`changes/`](../changes/README.md) into [`CHANGELOG.md`](../CHANGELOG.md):
    ```bash
-   npm run release:changelog
+   mise run release:changelog
    ```
-3. Run verification (`npm run check`), commit, push `main`, and push the tag:
+3. Run full verification (`mise run check && mise run build:ts && mise run test`), commit, push `main`, and push the tag:
    ```bash
    git add -A
    git commit -m "chore(release): prepare vX.Y.Z"
@@ -60,4 +64,4 @@ The publish jobs must log both lines below (for every `@xwire/*` package); a ref
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
-4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies TS + Rust, publishes all 5 `@xwire/*` packages in topological order with provenance via OIDC, publishes all 5 `crosswire*` crates in topological order via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.
+4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies Spec + TS + Rust + cross-language examples, publishes all 5 `@zwire/*` packages in topological order with provenance via OIDC, publishes all 5 `zwire*` crates in topological order via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.

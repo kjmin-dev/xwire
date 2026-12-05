@@ -1,17 +1,17 @@
-# `@xwire/core` Cross-Engine Precision Benchmark Report (V8 + JavaScriptCore)
+# `@zwire/core` Cross-Engine Precision Benchmark Report (V8 + JavaScriptCore)
 
 * **Baseline:** Real `@tanstack/store@0.11.3` (`tanstack-atom` direct `createAtom`/`batch` ceiling & `tanstack-store` idiomatic `createStore`/`Store`)
 * **Hardware:** Apple M1 (`darwin/arm64`)
 * **Engines Tested:**
-  * **V8:** Node.js `v26.14.0` (V8 `14.6.202.34-node.58`), `node --expose-gc` -> [bench/results_v8.json](../bench/results_v8.json)
-  * **JavaScriptCore (JSC):** Bun `1.3.11`, `bun:jsc` `heapStats()` -> [bench/results_jsc.json](../bench/results_jsc.json)
+  * **V8:** Node.js `v26.14.0` (V8 `14.6.202.34-node.58`), `node --expose-gc` -> [ts/bench/results_v8.json](../ts/bench/results_v8.json)
+  * **JavaScriptCore (JSC):** Bun `1.3.11`, `bun:jsc` `heapStats()` -> [ts/bench/results_jsc.json](../ts/bench/results_jsc.json)
 * **Methodology:** 4-mode subprocess isolation per target (`--worker-correctness`, `--worker-memory`, `--worker-bench`, `--worker-bundles`), >=200ms JIT warmup, **15 measured runs** reporting `median`, `p95`, and `IQR`, popped-frame heap sampling (preventing V8 Ignition loop-register retention bias), and virtual `Rolldown` (`rolldown@1.4.0`, `treeshake: true, format: 'esm', minify: true, comments: false`) + `zlib.gzipSync(..., { level: 9 })`.
 
 ---
 
 ## 1. Correctness & GC Regression Gates (15 Checks, Identical on V8 & JSC)
 
-| Gate | Description | `@xwire/core` | `tanstack-atom` | `tanstack-store` |
+| Gate | Description | `@zwire/core` | `tanstack-atom` | `tanstack-store` |
 | :--- | :--- | :---: | :---: | :---: |
 | G1 | Basic & Diamond Glitch-Free | **PASS** | PASS | PASS |
 | G2 | Multi-level Early Cutoff | **PASS** | PASS | PASS |
@@ -35,7 +35,7 @@
 
 ### 2.1 Node.js v26.14.0 (V8)
 
-| Scenario | `@xwire/core` | `tanstack-atom` | `tanstack-store` | `@xwire/core` vs `tanstack-atom` / `Store` |
+| Scenario | `@zwire/core` | `tanstack-atom` | `tanstack-store` | `@zwire/core` vs `tanstack-atom` / `Store` |
 | :--- | ---: | ---: | ---: | :--- |
 | **B1** Single R/W (`ns/op` [p95]) | **42.03** [45.23] | 48.35 [51.54] | 50.61 [52.96] | **1.15x** / **1.20x** |
 | **B2a** 1k-field `set()` rot (`µs/op`) | **82.39** | 171.04 | 168.99 | **2.08x** / **2.05x** *(1 vs 1k evals)* |
@@ -58,7 +58,7 @@
 
 ### 2.2 Bun 1.3.11 (JavaScriptCore / Safari Engine)
 
-| Scenario | `@xwire/core` | `tanstack-atom` | `tanstack-store` | `@xwire/core` vs `tanstack-atom` / `Store` |
+| Scenario | `@zwire/core` | `tanstack-atom` | `tanstack-store` | `@zwire/core` vs `tanstack-atom` / `Store` |
 | :--- | ---: | ---: | ---: | :--- |
 | **B1** Single R/W (`ns/op` [p95]) | **28.72** [28.85] | 54.03 [59.08] | 67.19 [85.17] | **1.88x** / **2.34x** |
 | **B2a** 1k-field `set()` rot (`µs/op`) | **69.98** | 118.48 | 123.00 | **1.69x** / **1.76x** *(1 vs 1k evals)* |
@@ -83,31 +83,31 @@
 
 ## 3. Tree-Shaken Bundle Matrix (`Rolldown --minify` + `gzip` Level 9)
 
-Verified via `node ./bench/run_precision_bench.ts --check-bundles` (**13/13 budgets PASS**, enforced in CI):
+Verified via `(cd ts && node ./bench/run_precision_bench.ts --check-bundles)` (**13/13 budgets PASS**, enforced in CI on both Node and Bun):
 
-| Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | v0.2 Budget (gz) |
+| Entrypoint | Minified (B) | Gzip (B) | Core + Subpath (B gz) | Incremental Delta (B gz) | Budget (gz) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
 | `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | - | - | - |
 | `@tanstack/store (export *)` | 6,885 | 2,344 | - | - | - |
-| **`@xwire/core { atom, computed, subscribe, batch }`** | **9,927** | **3,721** | - | - | **PASS** *(≤3,950 B standalone)* |
-| **`@xwire/core` (`export *`)** | **10,261** | **3,833** | - | - | **PASS** *(≤4,050 B standalone)* |
-| `@xwire/solid` (`external: solid-js`) | 8,829 | 3,390 | 3,559 | **+294 B** | **PASS** *(≤336 B delta)* |
-| `@xwire/vue` (`external: vue`) | 9,023 | 3,497 | 3,654 | **+389 B** | **PASS** *(≤448 B delta)* |
-| `@xwire/svelte` (`external: svelte`) | 9,265 | 3,504 | 3,665 | **+400 B** | **PASS** *(≤460 B delta)* |
-| `@xwire/react` (`external: react`) | 9,645 | 3,680 | 3,844 | **+584 B** | **PASS** *(≤666 B delta)* |
-| `@xwire/core/ssr` | 10,160 | 3,791 | 3,946 | **+686 B** | **PASS** *(≤768 B delta)* |
-| `@xwire/core/optics` | 11,825 | 4,340 | 4,494 | **+1,234 B** | **PASS** *(≤1,382 B delta)* |
-| `@xwire/core/protocol` | 13,270 | 4,823 | 4,972 | **+1,712 B** | **PASS** *(≤1,894 B delta)* |
-| `@xwire/core/object` | 14,474 | 5,027 | 5,177 | **+1,917 B** | **PASS** *(≤2,099 B delta)* |
-| `@xwire/core/compat` | 14,374 | 5,081 | 5,230 | **+1,970 B** | **PASS** *(≤2,150 B delta)* |
-| `@xwire/core/collections` | 15,417 | 5,397 | 5,546 | **+2,286 B** | **PASS** *(≤2,509 B delta)* |
-| `@xwire/core/transactions` | 17,123 | 5,955 | 6,102 | **+2,842 B** | **PASS** *(≤3,123 B delta)* |
+| **`@zwire/core { atom, computed, subscribe, batch }`** | **9,856** | **3,689** | - | - | **PASS** *(≤3,950 B standalone)* |
+| **`@zwire/core` (`export *`)** | **10,190** | **3,802** | - | - | **PASS** *(≤4,050 B standalone)* |
+| `@zwire/solid` (`external: solid-js`) | 10,302 | 3,912 | 4,084 | **+282 B** | **PASS** *(≤336 B delta)* |
+| `@zwire/svelte` (`external: svelte`) | 10,858 | 4,077 | 4,244 | **+442 B** | **PASS** *(≤460 B delta)* |
+| `@zwire/vue` (`external: vue`) | 10,622 | 4,069 | 4,246 | **+444 B** | **PASS** *(≤448 B delta)* |
+| `@zwire/react` (`external: react`) | 11,317 | 4,280 | 4,448 | **+646 B** | **PASS** *(≤666 B delta)* |
+| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 11,672 | 4,346 | 4,509 | **+707 B** | **PASS** *(≤768 B delta)* |
+| `@zwire/core/optics` | 13,362 | 4,867 | 5,036 | **+1,234 B** | **PASS** *(≤1,382 B delta)* |
+| `@zwire/core/store { createDeepStore }` | 15,958 | 5,603 | 5,772 | **+1,970 B** | **PASS** *(≤2,150 B delta)* |
+| `@zwire/core/store { createObjectStore }` | 16,142 | 5,616 | 5,780 | **+1,978 B** | **PASS** *(≤2,099 B delta)* |
+| `@zwire/core/protocol` (`export *`) | 16,199 | 5,987 | 6,148 | **+2,346 B** | **PASS** *(≤2,662 B delta)* |
+| `@zwire/core/collections` | 17,358 | 6,071 | 6,244 | **+2,442 B** | **PASS** *(≤2,509 B delta)* |
+| `@zwire/core/tx` | 19,491 | 6,738 | 6,908 | **+3,106 B** | **PASS** *(≤3,123 B delta)* |
 
 ---
 
 ## 4. Honest Trade-Offs
 
-1. **Bundle Size Floor (+0.89 KB vs full `@tanstack/store`):** `@xwire/core` (`3.18 KB` gz full / `3.09 KB` gz minimal) is `+916 B` larger than full `@tanstack/store` (`2.29 KB` gz) and `+1.64 KB` larger than minimal `{ createAtom, batch }` (`1.45 KB` gz). That overhead buys zero-global SSR scopes, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery with drain-phase error classification, single-effect fast-path flushing, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks with activation rollback, and 5 extension slots.
-2. **V8 Deep Diamond Full Propagation (`B3a`):** `@xwire/core` sweeps JSC (`3.65 µs` vs `3.78–4.08 µs`), while on V8 `B3a` is `5.16 µs` vs `4.36–4.50 µs` (`+15–18%`) due to per-evaluation cycle-stamped edge dedup (`_m`) that fixes Gate 12 (where `@tanstack/store` fails with duplicate edges).
+1. **Bundle Size Floor vs `@tanstack/store`:** `@zwire/core` (`3.80 KB` gz full / `3.69 KB` gz minimal) is larger than full `@tanstack/store` (`2.34 KB` gz) and minimal `{ createAtom, batch }` (`1.48 KB` gz). That overhead buys zero-global SSR scopes with `dispose()`, auto-tracking `effect()`, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery, single-effect fast-path flushing, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks with activation rollback, and 5 extension slots.
+2. **V8 Deep Diamond Full Propagation (`B3a`):** `@zwire/core` sweeps JSC (`3.65 µs` vs `3.78–4.08 µs`), while on V8 `B3a` is `5.16 µs` vs `4.36–4.50 µs` (`+15–18%`) due to per-evaluation cycle-stamped edge dedup (`_m`) that fixes Gate 12 (where `@tanstack/store` fails with duplicate edges).
 3. **50k Collection Initial Build (`B9a`):** Building the 2-level Chunked Sorted Block Index takes `~7.6–9.5 ms` and `~2.1–4.5 MB` vs `~1.8–2.0 ms` / `~0.4 MB` for a raw array, amortizing after just **3–4 single-row updates** (after which every update is `4,511x–8,891x` faster).
 4. **JSC Dictionary Spread on 1:1 Whole-Object Snapshots (`B2b-1`):** Calling whole-object `store.get()` after every single `setKey()` on a 1,000-key dictionary object incurs JSC's `{ ...obj }` spread cost (`35.0 µs` vs `1.75 µs` on V8, though still `3.3x–3.5x` faster than TanStack). For hot per-field reads, prefer `createAtomMap` (`19–59 ns`) or field-level subscriptions (`subscribeField` / `field(k)`).

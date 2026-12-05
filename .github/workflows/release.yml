@@ -1,11 +1,11 @@
 name: Release
 
-# Releases `@xwire/{core,react,vue,solid,svelte}` (npm) and the five `crosswire*` crates (crates.io)
-# from a single tag matching every `packages/*/package.json` and `crates/Cargo.toml`:
+# Releases `@zwire/{core,react,vue,solid,svelte}` (npm) and the five `zwire*` crates (crates.io)
+# from a single tag matching every `ts/packages/{core,adapters/*}/package.json` and `rust/Cargo.toml`:
 #
-#   npm run release:changelog
+#   mise run release:changelog
 #   git commit -am "chore(release): prepare v0.1.0 changelog"
-#   git tag v0.1.0 && git push origin main v0.1.0
+#   git tag -a v0.1.0 -m "Release v0.1.0" && git push origin main v0.1.0
 #
 # Manual runs (`workflow_dispatch`) execute a full dry-run rehearsal against the target ref:
 # every verification, tarball pack, and offline crates.io package test runs, while publishing
@@ -25,7 +25,7 @@ env:
 
 jobs:
   verify-release:
-    name: Verify Release Artifacts (TS + Rust)
+    name: Verify Release Artifacts (Spec + TS + Rust)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -42,9 +42,12 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
-      - name: Verify package.json, Cargo.toml, and tag versions match
+      - name: Verify spec, package.json, Cargo.toml, and tag versions match
         id: version
         run: |
+          node ./scripts/sync-spec.ts --check
+          node ./scripts/changelog.ts check
+          node --test ./scripts/changelog.test.ts
           pkg_ver="$(node -e "import('./scripts/changelog.ts').then(async ({ readWorkspaceVersion }) => console.log(await readWorkspaceVersion(process.cwd())))")"
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "v$pkg_ver" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match workspace version v$pkg_ver"
@@ -66,7 +69,7 @@ jobs:
           ' CHANGELOG.md > "$notes"; then
             echo "Found CHANGELOG.md section for $VERSION."
           elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            echo "::error::CHANGELOG.md has no nonempty section '## $VERSION'. Run 'npm run release:changelog' and commit before tagging."
+            echo "::error::CHANGELOG.md has no nonempty section '## $VERSION'. Run 'mise run release:changelog' and commit before tagging."
             exit 1
           else
             echo "::warning::CHANGELOG.md has no section '## $VERSION' yet; previewing notes from changes/."
@@ -75,11 +78,13 @@ jobs:
           cat "$notes"
 
       - name: Install TypeScript dependencies
+        working-directory: ts
         run: |
           npm ci --ignore-scripts
           npm --prefix bench ci
 
-      - name: Verify TypeScript quality, changelog, bundles, dist, and tests
+      - name: Verify TypeScript quality, bundles, dist, and tests
+        working-directory: ts
         run: |
           npm run check
           npm run typecheck:bench
@@ -93,24 +98,28 @@ jobs:
           npm run test:bun
 
       - name: Pack npm workspace tarballs
+        working-directory: ts
         run: |
-          for pkg in core react vue solid svelte; do
-            (cd "packages/$pkg" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/release-artifacts")
+          for rel in packages/core packages/adapters/react packages/adapters/vue packages/adapters/solid packages/adapters/svelte; do
+            (cd "$rel" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/release-artifacts")
           done
           ls -la "$RUNNER_TEMP/release-artifacts"
 
-      - name: Verify Rust 1.100 workspace, no_std/wasm32, docs, and offline packaging
-        working-directory: crates
+      - name: Verify Rust 1.100 workspace, no_std/wasm32, docs, and tests
+        working-directory: rust
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --all-features -- -D warnings
           cargo clippy --workspace --no-default-features -- -D warnings
-          cargo clippy -p crosswire --no-default-features --features "core tx collections protocol" -- -D warnings
+          cargo clippy -p zwire --no-default-features --features "core tx collections protocol" -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
           cargo test --workspace --all-targets --all-features
           cargo test --workspace --doc
           cargo check --workspace --target wasm32-unknown-unknown --no-default-features
-          cargo check -p crosswire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
+          cargo check -p zwire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
+
+      - name: Verify cross-language example
+        run: node ./examples/rust-ts-sync/run.ts
 
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@v7
@@ -121,7 +130,7 @@ jobs:
           retention-days: 1
 
   publish-npm:
-    name: Publish @xwire/* packages to npm
+    name: Publish @zwire/* packages to npm
     needs: verify-release
     runs-on: ubuntu-latest
     permissions:
@@ -139,7 +148,7 @@ jobs:
           name: release-artifacts
           path: release-artifacts
 
-      - name: Publish @xwire/* workspace packages via OIDC Trusted Publishing (or dry-run)
+      - name: Publish @zwire/* workspace packages via OIDC Trusted Publishing (or dry-run)
         env:
           VERSION: ${{ needs.verify-release.outputs.version }}
         run: |
@@ -150,7 +159,7 @@ jobs:
           fi
 
   publish-crates:
-    name: Publish crosswire* crates to crates.io
+    name: Publish zwire* crates to crates.io
     needs: verify-release
     runs-on: ubuntu-latest
     permissions:
@@ -204,11 +213,11 @@ jobs:
             flags+=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" \
-            "release-artifacts/xwire-core-${VERSION}.tgz" \
-            "release-artifacts/xwire-react-${VERSION}.tgz" \
-            "release-artifacts/xwire-vue-${VERSION}.tgz" \
-            "release-artifacts/xwire-solid-${VERSION}.tgz" \
-            "release-artifacts/xwire-svelte-${VERSION}.tgz" \
+            "release-artifacts/zwire-core-${VERSION}.tgz" \
+            "release-artifacts/zwire-react-${VERSION}.tgz" \
+            "release-artifacts/zwire-vue-${VERSION}.tgz" \
+            "release-artifacts/zwire-solid-${VERSION}.tgz" \
+            "release-artifacts/zwire-svelte-${VERSION}.tgz" \
             "${flags[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "v${VERSION}" \

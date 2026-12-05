@@ -1,47 +1,46 @@
-# `@xwire/core` & `crosswire` API Reference
+# `zwire` API Reference
 
-Complete API reference covering all **8 `@xwire/core` TypeScript ESM subpaths**, **4 `@xwire/*` framework adapter packages**, and all **5 native Rust crates** (`crosswire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`).
+Complete API reference covering all **6 `@zwire/core` TypeScript ESM subpaths**, **4 `@zwire/*` framework adapter packages**, all **5 native Rust crates** (`zwire`, Rust 1.100 / Edition 2024 / `#![forbid(unsafe_code)]` / `#![no_std]` + `alloc`), and the shared **`spec/` wire specification**.
 
 ---
 
 ## Table of Contents
 
-- **Part I — TypeScript (`@xwire/*`)**
-  1. [`@xwire/core` (Layer 0 Core)](#1-xwirecore-layer-0-core)
-  2. [`@xwire/core/ssr`](#2-xwirecoressr)
-  3. [`@xwire/core/transactions`](#3-xwirecoretransactions)
-  4. [`@xwire/core/optics`](#4-xwirecoreoptics)
-  5. [`@xwire/core/object`](#5-xwirecoreobject)
-  6. [`@xwire/core/compat`](#6-xwirecorecompat)
-  7. [`@xwire/core/protocol`](#7-xwirecoreprotocol)
-  8. [`@xwire/core/collections`](#8-xwirecorecollections)
-  9. [`@xwire/react`](#9-xwirereact)
-     - [9.1 `@xwire/vue`](#91-xwirevue)
-     - [9.2 `@xwire/solid`](#92-xwiresolid)
-     - [9.3 `@xwire/svelte`](#93-xwiresvelte)
-- **Part II — Rust (`crosswire` Workspace)**
-  10. [`crosswire-core`](#10-crosswire-core)
-  11. [`crosswire-tx`](#11-crosswire-tx)
-  12. [`crosswire-collections`](#12-crosswire-collections)
-  13. [`crosswire-protocol`](#13-crosswire-protocol)
-  14. [`crosswire` (Umbrella & `ReactiveCollection`)](#14-crosswire-umbrella--reactivecollection)
+- **Part I — TypeScript (`@zwire/*`)**
+  1. [`@zwire/core` (Layer 0 Core)](#1-zwirecore-layer-0-core)
+  2. [`@zwire/core/tx`](#2-zwirecoretx)
+  3. [`@zwire/core/collections`](#3-zwirecorecollections)
+  4. [`@zwire/core/protocol`](#4-zwirecoreprotocol)
+  5. [`@zwire/core/store`](#5-zwirecorestore)
+  6. [`@zwire/core/optics`](#6-zwirecoreoptics)
+  7. [UI Framework Adapter Packages](#7-ui-framework-adapter-packages)
+     - [7.1 `@zwire/react`](#71-zwirereact)
+     - [7.2 `@zwire/vue`](#72-zwirevue)
+     - [7.3 `@zwire/solid`](#73-zwiresolid)
+     - [7.4 `@zwire/svelte`](#74-zwiresvelte)
+- **Part II — Rust (`zwire` Workspace)**
+  8. [`zwire-core`](#8-zwire-core)
+  9. [`zwire-tx`](#9-zwire-tx)
+  10. [`zwire-collections`](#10-zwire-collections)
+  11. [`zwire-protocol`](#11-zwire-protocol)
+  12. [`zwire` (Umbrella & `ReactiveCollection`)](#12-zwire-umbrella--reactivecollection)
 - **Part III — Cross-Language Wire Format & Conformance**
-  15. [Shared Conformance Spec (`spec/conformance.json`)](#15-shared-conformance-spec-specconformancejson)
+  13. [Shared Spec & Conformance (`spec/`)](#13-shared-spec--conformance-spec)
 
 ---
 
-# Part I — TypeScript (`@xwire/core`)
+# Part I — TypeScript (`@zwire/*`)
 
-All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime dependencies. Subpaths never import each other; every extension composes with `@xwire/core` through its 5 lazy extension slots.
+All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime dependencies. Subpaths never import each other; every extension composes with `@zwire/core` through its 5 lazy extension slots.
 
-## 1. `@xwire/core` (Layer 0 Core)
+## 1. `@zwire/core` (Layer 0 Core)
 
 ### Scopes
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createScope` | `createScope(options?: ScopeOptions): ReactiveScope` | Creates an isolated reactive graph (`mode: 'client' \| 'ssr'`). In `'ssr'` mode, subscriptions are silent no-ops and never retain listeners. |
-| `defaultScope` | `const defaultScope: ReactiveScope` | Ambient client-mode scope used by top-level `atom()`, `computed()`, `batch()`, etc. when no `scope` option is provided. |
+| `createScope` | `createScope(options?: ScopeOptions): ReactiveScope` | Creates an isolated reactive graph (`mode: 'client' \| 'ssr'`). In `'ssr'` mode, subscriptions and effects are silent no-ops and never retain listeners. |
+| `defaultScope` | `const defaultScope: ReactiveScope` | Ambient client-mode scope used by top-level helpers when no `scope` option is provided. |
 
 ```ts
 interface ScopeOptions {
@@ -53,116 +52,43 @@ interface ReactiveScope {
   readonly disposed: boolean;
   atom<T>(initial: T, options?: AtomOptions<T>): Atom<T>;
   computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T>): Computed<T>;
+  effect(fn: EffectFn, options?: EffectOptions): Unsubscribe;
   subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>): Unsubscribe;
-  effect(fn: EffectFn): Unsubscribe;
   batch<R>(fn: () => R): R;
   untracked<R>(fn: () => R): R;
   dispose(): void;
 }
 ```
 
-### Signals, Batching & Lifecycle Hooks
+### Signals, Effects, Batching & Lifecycle Hooks
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `atom` | `atom<T>(initial: T, options?: AtomOptions<T> & { scope?: ReactiveScope }): Atom<T>` | Creates a writable signal. `set(next)` treats functions as updaters `(prev) => next`; use `setValue(val)` to store function values literally. Safe with `undefined`, `NaN`, and `-0`/`+0` (`Object.is` default equality). |
-| `computed` | `computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T> & { scope?: ReactiveScope }): Computed<T>` | Lazy derived signal with diamond glitch-freedom, early cutoff, cycle detection (throws `Error('Cycle')`), and GC-safe forward-only unwatched links. |
-| `subscribe` | `subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>, scope?: ReactiveScope): Unsubscribe` | Subscribes to changes on any `ReadableSignal<T>` (promotes unwatched computeds to bidirectional watched links; unsubscribing cascades `unwatch` upstream). |
-| `effect` | `effect(fn: EffectFn, options?: EffectOptions): Unsubscribe` | Auto-tracking side effect that runs eagerly once and re-runs when any tracked dependency changes. Supports both `onCleanup(cb)` registration and returning a `CleanupFn` (invoked in LIFO order before re-runs and on disposal). Silent no-op in `'ssr'` mode or disposed scopes. |
+| `computed` | `computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T> & { scope?: ReactiveScope }): Computed<T>` | Lazy derived signal with diamond glitch-freedom, early cutoff, cycle detection (`Error('Cycle')`), and GC-safe forward-only unwatched links. |
+| `effect` | `effect(fn: EffectFn, options?: EffectOptions & { scope?: ReactiveScope }): Unsubscribe` | Auto-tracking side effect with `onCleanup(cb)` registration; automatically re-tracks dynamic dependencies and cleans up on re-run, manual unsubscribe, or `scope.dispose()`. |
+| `subscribe` | `subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>, scope?: ReactiveScope): Unsubscribe` | Subscribes to changes on any `ReadableSignal<T>`. Cross-scope subscriptions are rejected. |
 | `batch` | `batch<R>(fn: () => R, scope?: ReactiveScope): R` | Coalesces writes into a single glitch-free flush upon outermost batch exit. Exception-safe: throwing subscribers never poison the queue or skip siblings. |
-| `untracked` | `untracked<R>(fn: () => R, scope?: ReactiveScope): R` | Evaluates `fn` without recording dependencies in any enclosing `computed()`. |
+| `untracked` | `untracked<R>(fn: () => R, scope?: ReactiveScope): R` | Evaluates `fn` without recording dependencies in any enclosing `computed()` or `effect()`. |
 | `onWatched` | `onWatched(sig: ReadableSignal<any>, listener: WatchedHook): Unsubscribe` | Fires when `sig` transitions from 0 → ≥1 subscribers. May return a `CleanupFn` invoked on unwatch. |
 | `onUnwatched` | `onUnwatched(sig: ReadableSignal<any>, listener: UnwatchedHook): Unsubscribe` | Fires when `sig` transitions from ≥1 → 0 subscribers. |
 
-```ts
-interface AtomOptions<T> {
-  equals?: EqualityFn<T>;
-  key?: string; // Registers atom in scope._keyed for SSR / SyncBridge
-  onWatched?: WatchedHook;
-  onUnwatched?: UnwatchedHook;
-}
-
-interface ComputedOptions<T> {
-  equals?: EqualityFn<T>;
-  onWatched?: WatchedHook;
-  onUnwatched?: UnwatchedHook;
-}
-```
-
 ---
 
-## 2. `@xwire/core/ssr`
-
-Out-of-order request-scoped SSR serialization and client hydration (supports `Atom`, `ObjectStore`, `DeepStore`, and `focus()` lenses; `__proto__`-safe).
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `hydratable` | `hydratable<T>(key: string, initial: T, options?: HydratableOptions<T>): Atom<T>` | Creates a keyed `Atom<T>` and immediately consumes any pre-buffered hydrated value for `key`. |
-| `hydratable` | `hydratable<S extends WritableSignal<any>>(signal: S, key: string, options?: HydratableSignalOptions): S` | Binds an existing `WritableSignal` (`ObjectStore`, `DeepStore`, `focus()`, `Atom`) to `key` in the signal's scope (or `options.scope`). |
-| `dehydrate` | `dehydrate(scope?: ReactiveScope): HydratedState` | Snapshots committed (non-optimistic) values of all keyed signals in `scope` into a plain JSON-serializable object. |
-| `hydrate` | `hydrate(scope: ReactiveScope, data: HydratedState): void` / `hydrate(data: HydratedState): void` | Applies hydrated values to registered signals inside a single batch and buffers unregistered keys until lazy routes call `hydratable()` (delete-on-consume). |
-
----
-
-## 3. `@xwire/core/transactions`
+## 2. `@zwire/core/tx`
 
 Rebaseable overlapping optimistic layers, async `AbortSignal` transactions, and detached Software Transactional Memory (STM) drafts.
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createOptimisticLayer` | `createOptimisticLayer(scope?: ReactiveScope): OptimisticLayer` | Creates a composable optimistic intent layer (`update`, `revert`, `settle`). Concurrent server pushes automatically rebase active layers in creation order. |
+| `createOptimisticLayer` | `createOptimisticLayer(scope?: ReactiveScope): OptimisticLayer` | Creates a composable optimistic intent layer (`update`, `revert`, `settle`). Concurrent authoritative writes automatically rebase active layers in creation order. |
 | `runOptimistic` | `runOptimistic<R>(scope, fn, options?): Promise<R>` / `runOptimistic<R>(fn, options?): Promise<R>` | Runs an async mutation with an `OptimisticTx` (`layer`, `signal`, `update`, `settle`, `revert`). Automatically reverts on rejection or `AbortSignal` abort, and atomically settles on resolve if `options.settle` is provided. |
 | `createDraft` | `createDraft(scope?, options?): Draft` / `createDraft(options): Draft` | Creates a detached Copy-on-Write speculative draft (`base: 'committed' \| 'effective'`). Supports `get`, `set`, `run`, `commit({ verifyReads?: boolean })`, and `discard()`. |
 | `StmConflictError` | `class StmConflictError extends Error` (`code: 'ERR_STM_CONFLICT'`) | Thrown by `draft.commit({ verifyReads: true })` when any read atom or store version changed since it was read in the draft. |
 
-**Atomic `settle(serverUpdate?)` invariant:** If `serverUpdate()` throws, every atom touched by the layer or written inside `serverUpdate()` is rolled back to its pre-settle committed state while re-folding remaining sibling layers.
-
 ---
 
-## 4. `@xwire/core/optics`
-
-Fine-grained keyed atom maps and type-safe subscribable lenses.
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`). Supports automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `equals`, `ttl`). |
-| `focus` | `focus<T extends object, const P extends DeepPath<T>>(root: WritableSignal<T>, ...path: P): Atom<DeepValue<T, P>>` | Recursive type-safe subscribable lens (`ComputedNode` + `WritableSignal` + `_lift` for `OptimisticLayer` and `SyncBridge` interop). Handles arrays via immutable `Array.prototype.with`, null-prototype objects, and `__proto__` keys safely. |
-
----
-
-## 5. `@xwire/core/object`
-
-Flat fine-grained object store with lazy key allocation, `O(1)` swap-remove pruning, and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore`.
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `createObjectStore` | `createObjectStore<T extends Record<string, any>>(initial: T, scope?): ObjectStore<T>` / `createObjectStore(scope, initial): ObjectStore<T>` | Creates an `ObjectStore<T>` implementing `Atom<T>` plus `setKey(key, value)`, `field(key): Atom<T[K]>` (composable with `OptimisticLayer`/`Draft`), and `subscribeField(selector, listener, { equals? })` (tracks only accessed keys, including `in` / `Object.keys` / `Object.getOwnPropertyDescriptor`). |
-
----
-
-## 6. `@xwire/core/compat`
-
-Opt-in deep auto-tracking `PathTrie` proxy store for migrating legacy deeply nested state trees.
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `createDeepStore` | `createDeepStore<T extends Record<string, any>>(initial: T, scope?): DeepStore<T>` / `createDeepStore(scope, initial): DeepStore<T>` | Creates a `DeepStore<T>` implementing `Atom<T>` plus `setKey(key, value)`, `select(selector, { equals? }): Computed<R>`, and `subscribeField(selector, listener, { equals? })`. Unwraps proxies cleanly and handles `Date`, `Map`, `Set`, frozen objects, and cyclic graphs safely. |
-
----
-
-## 7. `@xwire/core/protocol`
-
-Open push/pull external source bridge, coalesced state sync bridge, and zero-cost DevTools instrumentation.
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `fromExternalSource` | `fromExternalSource<TView>(source: ExternalSource<TView>, optionsOrScope?): Computed<TView>` | Bridges any push/pull external store (`{ getSnapshot(), subscribe(onUpdate) }`) into a reactive `Computed<TView>` (`F_EXTERNAL` pulls fresh snapshots when unwatched and subscribes lazily on watch). |
-| `createSyncBridge` | `createSyncBridge(scope, adapter, options?): SyncBridgeHandle` / `createSyncBridge(adapter, options?): SyncBridgeHandle` | Coalesces local committed writes per batch into `StatePatch[]` pushed to `adapter.push`, suppresses remote echo loops, applies incoming remote patches into `scope` (rebasing active optimistic layers), and buffers unregistered keys in `scope._hydrated`. |
-| `attachInspector` | `attachInspector(scope, inspector: InspectorHook): Unsubscribe` / `attachInspector(inspector): Unsubscribe` | Attaches zero-cost-when-detached tracing callbacks (`onWrite`, `onCompute`, `onFlush`, `onError(err, 'compute' \| 'effect' \| 'flushHook')`). Multiple inspectors compose safely via an internal `InstHub`. |
-
----
-
-## 8. `@xwire/core/collections`
+## 3. `@zwire/core/collections`
 
 Generalized 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deterministic key tie-breaking and `O(1)` Top-K boundary pruning.
 
@@ -174,130 +100,158 @@ Generalized 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deter
 
 ---
 
-## 9. `@xwire/react`
+## 4. `@zwire/core/protocol`
 
-React 18/19 Compiler-safe hooks (`peerDependencies: { "@xwire/core": "^0.1.0", "react": ">=18.0.0" }`).
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `ScopeProvider` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant hooks (enables per-request SSR isolation). |
-| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the nearest `ScopeProvider` scope, or `defaultScope`. |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: ReadableSignal<T>, scope?): T` | Urgent tearing-free `useSyncExternalStore` read. |
-| `useDeferredSignal` / `useDeferredAtomValue` | `useDeferredSignal<T>(signal: ReadableSignal<T>, scope?): DeferredSignalResult<T>` | Concurrent `useDeferredValue`-backed read returning `{ value, isPending }` with zero tearing. |
-| `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect` (immune to aborted concurrent render corruption). |
-| `SelectorStabilizer` | `class SelectorStabilizer<T, S>` | Pure state holder separating render-phase snapshot memoization from committed subscription comparison. |
-
-The Vue, Solid and Svelte adapter packages below share the same vocabulary and depend only on `@xwire/core`'s public API. All of them read through to `signal.get()`, accept a reactive source (ref / accessor / getter) wherever a signal is expected, and release their subscriptions with the owning component or effect scope, including after server rendering.
-
-### 9.1 `@xwire/vue`
-
-Vue 3 composables (`peerDependencies: { "@xwire/core": "^0.1.0", "vue": ">=3.5.0" }`).
+Open wire-compatible hydration, push/pull external source bridge, coalesced state sync bridge, and zero-cost DevTools instrumentation (100% parity with `zwire-protocol` and [`spec/protocol.md`](../spec/protocol.md)).
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `ScopeProvider` | `<ScopeProvider :scope="scope"><slot /></ScopeProvider>` | Provides a `ReactiveScope` to descendant composables. |
-| `provideScope` | `provideScope(scope: ReactiveScope): void` | Same as `ScopeProvider`, called from a component's `setup()`. |
-| `ScopeKey` | `const ScopeKey: InjectionKey<ReactiveScope>` | Injection key for app-level provision: `app.provide(ScopeKey, scope)`. |
-| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the injected scope, or `defaultScope` (also outside any injection context). |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeRefOrGetter<ReadableSignal<T>>, scope?): Readonly<Ref<T>>` | Read-through `customRef`; values are never copied or deeply proxied. Signals held in `ref()` / `reactive()` state are unwrapped with `toRaw`. |
-| `useAtom` | `useAtom<T>(signal: MaybeRefOrGetter<WritableSignal<T>>, scope?): Ref<T>` | Two-way ref for `v-model`; assignment stores the value literally (function values included). |
-| `useSelector` | `useSelector<T, S>(source: MaybeRefOrGetter<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): ComputedRef<S>` | Lazy `computed` slice; an equal slice keeps its previous reference so dependents do not re-run. |
-
-### 9.2 `@xwire/solid`
-
-Solid 2 primitives (`peerDependencies: { "@xwire/core": "^0.1.0", "solid-js": ">=2.0.0" }`, `engines.node >= 22.12.0`).
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `ScopeProvider` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant primitives. |
-| `ScopeContext` | `const ScopeContext: Context<ReactiveScope>` | The underlying context, usable directly as `<ScopeContext value={scope}>`. |
-| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the nearest provided scope, or `defaultScope`. |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, scope?): Accessor<T>` | Read-through accessor. The subscription is owned by the current owner (`onCleanup`); notifications use an `ownedWrite` signal, so `atom.set()` is safe from inside memos and effects. |
-| `useSelector` | `useSelector<T, S>(source: MaybeAccessor<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): Accessor<S>` | `createMemo` slice with `equals` (default `Object.is`) as its cutoff. |
-
-### 9.3 `@xwire/svelte`
-
-Svelte 5 runes-compatible refs and store adapters (`peerDependencies: { "@xwire/core": "^0.1.0", "svelte": ">=5.7.0" }`). Plain TypeScript: no Svelte compiler step is required to consume the package.
-
-| Export | Signature | Description |
-| :--- | :--- | :--- |
-| `provideScope` | `provideScope(scope: ReactiveScope): void` | Provides a `ReactiveScope` to descendants via `setContext` (call during component initialisation). |
-| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, or the provided scope, or `defaultScope` (also outside component initialisation). |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeGetter<ReadableSignal<T>>, scope?): SignalRef<T>` | `{ readonly current }` backed by `createSubscriber`: subscribes with the first tracking reader, unsubscribes after the last, never on the server. Do not destructure `current`. |
-| `useAtom` | `useAtom<T>(signal: MaybeGetter<WritableSignal<T>>, scope?): AtomRef<T>` | `{ current }` with a setter, for `bind:value={ref.current}`. |
-| `useSelector` | `useSelector<T, S>(source: MaybeGetter<ReadableSignal<T>>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): SignalRef<S>` | Slice whose readers are only invalidated when `equals` reports a change; an equal slice keeps its previous reference. |
-| `toReadable` | `toReadable<T>(signal: ReadableSignal<T>, scope?): Readable<T>` | Svelte store contract (`$store`), emitting the current value synchronously on subscribe. |
-| `toWritable` | `toWritable<T>(signal: WritableSignal<T>, scope?): Writable<T>` | Writable store (`set` / `update`) for `bind:value={$store}`. |
+| `hydratable` | `hydratable<T>(key: string, initial: T, options?): Atom<T>` / `hydratable<S>(signal: S, key: string, options?): S` | Registers a keyed signal in `scope` (`Atom`, `ObjectStore`, `DeepStore`, `focus()`) and immediately consumes any pre-buffered hydrated value for `key`. |
+| `dehydrate` | `dehydrate(scope?: ReactiveScope): HydratedState` | Snapshots committed (non-optimistic) base values of all keyed signals in `scope` into a plain JSON-serializable object (`__proto__`-safe). |
+| `hydrate` | `hydrate(scope: ReactiveScope, data: HydratedState): void` / `hydrate(data: HydratedState): void` | Applies hydrated values inside a single batch and buffers unregistered keys until lazy routes call `hydratable()` (delete-on-consume). |
+| `fromExternalSource` | `fromExternalSource<TView>(source: ExternalSource<TView>, optionsOrScope?): Computed<TView>` | Bridges any push/pull external store (`{ getSnapshot(), subscribe(onUpdate) }`) into a reactive `Computed<TView>`. |
+| `createSyncBridge` | `createSyncBridge(scope, adapter, options?): SyncBridgeHandle` / `createSyncBridge(adapter, options?): SyncBridgeHandle` | Coalesces local committed writes per batch into `StatePatch[]` pushed to `adapter.push`, suppresses remote echo loops, applies remote patches (rebasing active optimistic layers), and buffers unregistered keys. |
+| `attachInspector` | `attachInspector(scope, inspector: InspectorHook): Unsubscribe` / `attachInspector(inspector): Unsubscribe` | Attaches zero-cost-when-detached tracing callbacks (`onWrite`, `onCompute`, `onFlush`, `onError`). Multiple inspectors compose safely via an internal hub. |
 
 ---
 
-# Part II — Rust (`crosswire` Workspace)
+## 5. `@zwire/core/store`
 
-All 5 crates under `crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`, except `SyncScope` behind `feature = "sync"`), Edition 2024 (`rustc 1.100.0`), zero external runtime dependencies, and strict Clippy (`all`/`pedantic`/`nursery`/`cargo`) + rustdoc checks (`-D warnings`).
+TypeScript-specific fine-grained object and legacy deep-tree stores (tree-shakeable: importing `createObjectStore` never pulls in `createDeepStore`).
 
-## 10. `crosswire-core`
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `createObjectStore` | `createObjectStore<T extends Record<string, any>>(initial: T, scope?): ObjectStore<T>` / `createObjectStore(scope, initial): ObjectStore<T>` | Flat lazy-key store with `O(1)` swap-remove pruning and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore`. Implements `Atom<T>` plus `setKey`, `field(key)` (composable with `OptimisticLayer`/`Draft`), and `subscribeField`. |
+| `createDeepStore` | `createDeepStore<T extends Record<string, any>>(initial: T, scope?): DeepStore<T>` / `createDeepStore(scope, initial): DeepStore<T>` | Opt-in deep auto-tracking `PathTrie` proxy store for migrating deeply nested legacy state trees. Implements `Atom<T>` plus `setKey`, `select`, and `subscribeField`. |
+
+---
+
+## 6. `@zwire/core/optics`
+
+TypeScript-specific fine-grained keyed atom maps and type-safe subscribable lenses.
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`) with automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `ttl`). |
+| `focus` | `focus<T extends object, const P extends DeepPath<T>>(root: WritableSignal<T>, ...path: P): Atom<DeepValue<T, P>>` | Recursive type-safe subscribable lens composable with `OptimisticLayer`, `Draft`, and `SyncBridge`. Handles arrays via immutable `Array.prototype.with`, null-prototype objects, and `__proto__` keys safely. |
+
+---
+
+## 7. UI Framework Adapter Packages
+
+All 4 UI adapter packages depend strictly on `@zwire/core`'s public entrypoint (`peerDependencies: { "@zwire/core": "^0.1.0" }`), share the `useSignal` / `useSelector` / `useStoreScope` vocabulary, read through to `signal.get()`, and release subscriptions with their owning component or SSR request.
+
+### 7.1 `@zwire/react`
+
+React 18/19 Compiler-safe hooks (`peerDependencies: { "@zwire/core": "^0.1.0", "react": ">=18.0.0" }`).
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `ScopeProvider` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant hooks. |
+| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, nearest `ScopeProvider` scope, or `defaultScope`. |
+| `useSignal` / `useAtomValue` | `useSignal<T>(signal: ReadableSignal<T>, scope?): T` | Urgent tearing-free `useSyncExternalStore` read. |
+| `useDeferredSignal` / `useDeferredAtomValue` | `useDeferredSignal<T>(signal: ReadableSignal<T>, scope?): DeferredSignalResult<T>` | Concurrent `useDeferredValue`-backed read returning `{ value, isPending }` with zero tearing. |
+| `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect`. |
+| `SelectorStabilizer` | `class SelectorStabilizer<T, S>` | Pure state holder separating render-phase snapshot memoization from committed subscription comparison. |
+
+### 7.2 `@zwire/vue`
+
+Vue 3.5+ composables (`peerDependencies: { "@zwire/core": "^0.1.0", "vue": ">=3.5.0" }`).
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `ScopeProvider` / `provideScope` / `ScopeKey` | `<ScopeProvider :scope="scope">` / `provideScope(scope)` / `app.provide(ScopeKey, scope)` | Scope provision at component or app level. |
+| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Resolves active scope (safe outside injection context). |
+| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeRefOrGetter<ReadableSignal<T>>, scope?): Readonly<Ref<T>>` | Read-through `customRef` (unwraps signals via `toRaw`). |
+| `useAtom` | `useAtom<T>(signal: MaybeRefOrGetter<WritableSignal<T>>, scope?): Ref<T>` | Two-way ref for `v-model` (stores values literally, functions included). |
+| `useSelector` | `useSelector<T, S>(source, selector, equals?, scope?): ComputedRef<S>` | Lazy `computed` slice with early cutoff. |
+
+### 7.3 `@zwire/solid`
+
+Solid 2 primitives (`peerDependencies: { "@zwire/core": "^0.1.0", "solid-js": ">=2.0.0" }`, `engines.node >= 22.12.0`).
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `ScopeProvider` / `ScopeContext` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant primitives. |
+| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Resolves active scope. |
+| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, scope?): Accessor<T>` | Read-through accessor with owner-scoped `onCleanup` and `ownedWrite` signal. |
+| `useSelector` | `useSelector<T, S>(source, selector, equals?, scope?): Accessor<S>` | `createMemo` slice with custom `equals`. |
+
+### 7.4 `@zwire/svelte`
+
+Svelte 5.7+ runes-compatible refs and store adapters (`peerDependencies: { "@zwire/core": "^0.1.0", "svelte": ">=5.7.0" }`).
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `provideScope` / `useStoreScope` | `provideScope(scope)` / `useStoreScope(override?)` | Svelte context-based scope provision and resolution. |
+| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeGetter<ReadableSignal<T>>, scope?): SignalRef<T>` | `{ readonly current }` backed by `createSubscriber` (never attaches on server). |
+| `useAtom` | `useAtom<T>(signal: MaybeGetter<WritableSignal<T>>, scope?): AtomRef<T>` | `{ current }` with setter for `bind:value={ref.current}`. |
+| `useSelector` | `useSelector<T, S>(source, selector, equals?, scope?): SignalRef<S>` | Slice ref with `equals` cutoff. |
+| `toReadable` / `toWritable` | `toReadable(signal, scope?)` / `toWritable(signal, scope?)` | Svelte store contract (`$store`, `bind:value={$store}`). |
+
+---
+
+# Part II — Rust (`zwire` Workspace)
+
+All 5 crates under `rust/crates/` enforce `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`, except `SyncScope` behind `feature = "sync"`), Edition 2024 (`rustc 1.100.0`), zero external runtime dependencies, and strict Clippy (`all`/`pedantic`/`nursery`/`cargo`) + rustdoc checks (`-D warnings`).
+
+## 8. `zwire-core`
 
 - **Single-threaded arena (`Scope`, `no_std + alloc`):**
-  - `Scope::new()`, `Scope::ssr()`, `Scope::with_mode(ScopeMode)`
-  - `scope.atom(val)` / `scope.atom_with(val, AtomOptions)` / `scope.atom_with_eq(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle)
-  - `scope.computed(|cx| ...)` / `scope.computed_with_prev(|cx, prev| ...)` / `scope.computed_with(|cx, prev| ..., ComputedOptions)` -> `Computed<T>` (scope-bound `Copy`)
+  - `Scope::new()`, `Scope::ssr()`, `Scope::with_mode(ScopeMode)`, `scope.dispose()`, `scope.is_disposed()`
+  - `scope.atom(val)` / `scope.atom_with_options(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle)
+  - `scope.computed(|cx| ...)` / `scope.computed_with_options(...)` -> `Computed<T>` (scope-bound `Copy`)
+  - Auto-tracking effects: `scope.effect(|cx| ...) -> Subscription` (with `cx.on_cleanup(...)`)
   - Zero-`Clone` reads: `scope.with(sig, |v| ...)`, `scope.get_rc(sig)`, plus `scope.get(sig)` (`T: Clone`), `scope.try_get(sig) -> Result<T, CoreError>`
   - Writes & batching: `scope.set(atom, val)`, `scope.update(atom, |v| ...)`, `scope.batch(|| ...)`, `scope.untracked(|| ...)`
-  - Lifecycle & RAII guards (`#[must_use]`): `scope.subscribe(sig, |v| ...) -> Subscription`, `scope.effect(|cx| ...) -> Subscription`, `scope.on_watched(sig, ...) -> HookGuard`, `scope.on_unwatched(sig, ...) -> HookGuard`, `scope.dispose(sig) -> bool`
-  - Weak back-references: `scope.downgrade() -> WeakScope` (mandatory inside scope-owned closures to prevent `Rc` cycles)
-- Handles identify their owning arena. A foreign or disposed handle returns `CoreError::Disposed` on fallible reads. Scope identity allocation requires pointer-width atomic compare-and-swap.
+  - Lifecycle & RAII guards (`#[must_use]`): `scope.subscribe(sig, |v| ...) -> Subscription`, `scope.on_watched(sig, ...) -> HookGuard`, `scope.on_unwatched(sig, ...) -> HookGuard`
+  - Weak back-references: `scope.downgrade() -> WeakScope`
 - **Thread-safe arena (`SyncScope`, `feature = "sync"`, `Send + Sync`):**
-  - `SyncScope::new()`, `SyncScope::ssr()`, `SyncScope::with_mode(ScopeMode)`, `sync.downgrade() -> WeakSyncScope`
-  - `sync.atom(val)` / `sync.atom_with(val, SyncAtomOptions)` / `sync.atom_with_eq(val, SyncAtomOptions)` -> `SyncAtom<T>`
-  - `sync.computed(|cx| ...)` / `sync.computed_with_prev(|cx, prev| ...)` / `sync.computed_with(|cx, prev| ..., SyncComputedOptions)` -> `SyncComputed<T>`
-  - `sync.get`, `sync.try_get`, `sync.get_arc`, `sync.try_get_arc`, `sync.with`, `sync.try_with`, `sync.set`, `sync.update`, `sync.mutate`, `sync.try_update_once`, `sync.batch` (per-thread isolated batching), `sync.untracked`
-  - Lifecycle & RAII guards (`#[must_use]`): `sync.subscribe(sig, |v| ...) -> SyncSubscription`, `sync.effect(|cx| ...) -> SyncSubscription`, `sync.on_watched(sig, ...) -> SyncHookGuard`, `sync.on_unwatched(sig, ...) -> SyncHookGuard`, `sync.on_error(|msg, src| ...) -> SyncHookGuard`, `sync.dispose(sig) -> bool`, `sync.live_node_count()`
-  - `sync.update(atom, updater)` and `sync.mutate(atom, f)` retry their `FnMut` callback on a version conflict. Use `sync.try_update_once(atom, updater)` for a consuming or side-effecting callback and handle `Ok(false)` when another writer wins.
-  - Every user callback (computeds, equality checks, updaters, hooks, and subscribers) executes strictly outside the internal mutex with optimistic concurrency validation on `pull()` and `update_computed()`. Per-thread `batch()` never blocks unrelated threads from flushing their own writes.
+  - `SyncScope::new()`, `SyncScope::ssr()`, `sync.dispose()`, `sync.is_disposed()`, `sync.downgrade() -> WeakSyncScope`
+  - `sync.atom` / `atom_with_options` -> `SyncAtom<T>`, `sync.computed` / `computed_with_options` -> `SyncComputed<T>`, `sync.effect` -> `SyncSubscription`
+  - `sync.get`, `sync.try_get`, `sync.get_arc`, `sync.with`, `sync.set`, `sync.update` (optimistic retry), `sync.try_update_once`, `sync.batch`, `sync.subscribe`, `sync.on_watched`, `sync.on_unwatched`
+  - Every user callback executes strictly outside the internal mutex with optimistic concurrency validation.
 - **Errors:** `CoreError::{Cycle, Disposed, TypeMismatch}` (unconditional `core::error::Error`).
 
-## 11. `crosswire-tx`
+## 9. `zwire-tx`
 
-- **`OptimisticLayer`:** `OptimisticLayer::new(&scope)`, `update(atom, |v| ...)`, `revert()`, `settle()`, `settle_with(|| ...)`, `try_settle(|| -> Result<R, E>)` (atomic `DropGuard`-backed rollback on both `Err` and panic, re-folding remaining sibling layers).
-- **`OptimisticGuard` (`#[must_use]`):** RAII wrapper auto-reverting on drop / early `?` return unless explicitly consumed via `settle()`, `settle_with()`, or `try_settle()`.
+- **`OptimisticLayer`:** `OptimisticLayer::new(&scope)`, `update(atom, |v| ...)`, `revert()`, `settle()`, `settle_with(|| ...)`, `try_settle(|| -> Result<R, E>)` (atomic `DropGuard`-backed rollback on both `Err` and panic).
+- **`OptimisticGuard` (`#[must_use]`):** RAII wrapper auto-reverting on drop / early `?` return unless explicitly settled.
 - **`Draft` (Detached STM):** `Draft::new(&scope)`, `Draft::with_base(&scope, DraftBase::Committed | DraftBase::Effective)`, `get`, `get_rc`, `with`, `set`, `update`, `run`, `commit()`, `commit_verified()`, `discard()`.
 - **Errors:** `DraftError::{Closed, StmConflict { node }, Core(CoreError)}`.
 
-## 12. `crosswire-collections`
+## 10. `zwire-collections`
 
-- **`Collection<T, K, Cmp, Flt>`:** Standalone 2-level Chunked B-Tree (`BLOCK_TARGET = 128`, single-copy generational slot arena — no `T: Clone` required!).
+- **`Collection<T, K, Cmp, Flt>`:** Standalone 2-level Chunked B-Tree (`BLOCK_TARGET = 128`, single-copy slot arena — zero `T: Clone` required).
   - Constructors: `Collection::new(get_id, compare)`, `Collection::with_filter(get_id, compare, filter)`
-  - Mutations: `insert`, `upsert`, `upsert_many`, `update`, `mutate`, `delete`, `clear`
-  - Queries & incremental views: `get`, `get_with_revision`, `contains_key`, `iter_sorted`, `len`, `indexed_len`, `top_k(k)`, `top_k_refs(k)`, `top_k_filtered_refs(k, pred)`, `watch_top_k(k) -> TopKViewId`, `watch_top_k_filtered(k, pred) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `sync_dirty_views()`
+  - Mutations: `insert`, `upsert`, `upsert_many`, `update_in_place`, `delete`, `clear`
+  - Queries & incremental views: `get`, `contains_key`, `len`, `indexed_len`, `top_k(k)`, `watch_top_k(k) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `view_items(id)`
 
-## 13. `crosswire-protocol`
+## 11. `zwire-protocol`
 
-- The `u64` codec emits JSON numbers through `2^53 − 1` and decimal strings above it. JavaScript consumers can pass either representation to `BigInt`. Rust also accepts earlier integer encodings and integral floats within range.
-- **Zero-dep RFC-8259 JSON Codec:** `WireValue::{Null, Bool, Int(i64), Float(f64), String(String), Array(Vec<WireValue>), Object(BTreeMap<String, WireValue>)}` with deterministic sorted-key `to_json()` and strict `from_json()` (`JsonError`), plus `WireCodec` trait (`bool`, `i64`, `u64`, `f64`, `String`, `Option<T>`, `Vec<T>`, `WireValue`).
-- **SSR Hydration:** `hydratable(&scope, key, initial)`, `register_hydratable`, `dehydrate(&scope)`, `dehydrate_json(&scope)`, `hydrate(&scope, state)`, `hydrate_json(&scope, json)`.
+- **Zero-dep RFC-8259 JSON Codec:** `WireValue::{Null, Bool, Int(i64), Float(f64), String(String), Array(Vec<WireValue>), Object(BTreeMap<String, WireValue>)}` with deterministic sorted-key `to_json()` and strict `from_json()` (`JsonError`), plus `WireCodec` trait (`bool`, `i64`, `u64`, `f64`, `String`, `Option<T>`, `Vec<T>`, `WireValue`). Both `i64` and `u64` outside `±(2^53 - 1)` emit decimal strings for lossless JS `BigInt` interop.
+- **Hydration:** `hydratable(&scope, key, initial)`, `register_hydratable`, `dehydrate(&scope)`, `dehydrate_json(&scope)`, `hydrate(&scope, state)`, `hydrate_json(&scope, json)`.
 - **External Sources:** `from_external_source(&scope, source)` / `from_external_source_with_eq` implementing `ExternalSource<T>`.
-- **Sync Bridge:** `create_sync_bridge(&scope, adapter, SyncBridgeOptions)` producing RAII `SyncBridge` (`pending_count()`, `flush()`, `dispose()`); `StatePatch` (`PatchOrigin::{Local, Remote}`, `slice_to_json`, `vec_from_json`).
+- **Sync Bridge:** `create_sync_bridge(&scope, adapter, SyncBridgeOptions)` -> RAII `SyncBridge` (`pending_count()`, `flush()`, `dispose()`); `StatePatch` (`PatchOrigin::{Local, Remote}`, `slice_to_json`, `vec_from_json`).
 - **Inspector:** `attach_inspector(&scope, InspectorHook) -> HookGuard` (`on_write`, `on_compute`, `on_flush`, `on_error`).
 
-## 14. `crosswire` (Umbrella & `ReactiveCollection`)
+## 12. `zwire` (Umbrella & `ReactiveCollection`)
 
 - **Cargo features:** `default = ["std", "sync", "core", "tx", "collections", "protocol"]`.
   - Pure `no_std + alloc` / `wasm32-unknown-unknown`: `default-features = false, features = ["core", "tx", "collections", "protocol"]`.
-- **`ReactiveCollection<T, K>`:** Bridges `crosswire-collections` + `crosswire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k) -> Computed<Vec<T>>`, `col.top_k_filtered_signal(k, pred)`, and `col.dispose_top_k_signal(sig)` with 1x/batch coalesced materialization and STM `Draft` compatibility.
-- **`crosswire::prelude::*`:** Ergonomic re-export of all enabled crates' primary types and functions.
+- **`ReactiveCollection<T, K>`:** Bridges `zwire-collections` + `zwire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k)` with 1x/batch coalesced materialization and STM `Draft` compatibility.
+- **`zwire::prelude::*`:** Ergonomic re-export of all enabled crates' primary types and functions.
 
 ---
 
 # Part III — Cross-Language Wire Format & Conformance
 
-## 15. Shared Conformance Spec (`spec/conformance.json`)
+## 13. Shared Spec & Conformance (`spec/`)
 
-[`spec/conformance.json`](../spec/conformance.json) (v2) defines language-agnostic test vectors executed identically by:
-- **TypeScript:** [`tests/conformance.test.ts`](../tests/conformance.test.ts) (Suite 20 on both Node V8 and Bun JSC)
-- **Rust:** [`crates/crosswire/tests/conformance.rs`](../crates/crosswire/tests/conformance.rs)
-
-Covered parity domains:
-1. **`optimisticRebaseCases`:** Overlapping layer rebasing, out-of-order intent insertion, surgical revert, zero-flicker settle, atomic rollback on failed `settle` / `try_settle` preserving sibling layers, and 3-layer interleaved server pushes.
-2. **`stmDraftCases`:** `DraftBase::Committed` vs. `DraftBase::Effective` reads under active optimistic layers, read-set conflict detection (`StmConflictError` / `DraftError::StmConflict`), and verified commit rebasing.
-3. **`collectionTopKCases`:** Deterministic ID tie-breaking, filter promotion/demotion, boundary pruning, duplicate-ID initial deduplication, and empty Top-K transitions.
-4. **`wireFixtures`:** Exact sorted-key JSON hydration/dehydration, `StatePatch[]` wire format (`{ key, origin, txId, value }`), and nested escaped/Unicode JSON round-trips.
+- [`spec/protocol.md`](../spec/protocol.md) — normative wire format & hydration/sync rules
+- [`spec/wire.schema.json`](../spec/wire.schema.json) — JSON Schema for `HydratedState`, `StatePatch[]`, and `conformance.json`
+- [`spec/conformance.json`](../spec/conformance.json) — shared v2 test vectors executed identically by `ts/tests/conformance.test.ts` (Node V8 + Bun JSC) and `rust/crates/zwire/tests/conformance.rs`, covering:
+  1. `optimisticRebaseCases`
+  2. `stmDraftCases`
+  3. `collectionTopKCases`
+  4. `wireFixtures` (`unsignedJson`, `signedJson`, `hydratedJson`, `statePatchesJson`, `nestedEscapedJson`)

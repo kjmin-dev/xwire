@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kjmin-dev/zwire/blob/main/spec/wire.schema.json",
+  "title": "zwire Open Wire Protocol Schema",
+  "description": "JSON Schema definitions for zwire HydratedState snapshots, StatePatch sync batches, and cross-language conformance vectors.",
+  "$defs": {
+    "WireValue": {
+      "description": "Any valid RFC-8259 JSON value. Signed/unsigned 64-bit integers outside ±(2^53 - 1) are encoded as base-10 decimal strings.",
+      "type": ["null", "boolean", "number", "string", "array", "object"]
+    },
+    "HydratedState": {
+      "description": "Deterministic map of keyed signal names to their committed base wire values.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/WireValue"
+      }
+    },
+    "PatchOrigin": {
+      "type": "string",
+      "enum": ["local", "remote"]
+    },
+    "StatePatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "value", "origin", "txId"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "$ref": "#/$defs/WireValue"
+        },
+        "origin": {
+          "$ref": "#/$defs/PatchOrigin"
+        },
+        "txId": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "StatePatchBatch": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StatePatch"
+      }
+    },
+    "OptimisticOp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "layer_add",
+            "server_set",
+            "layer_revert",
+            "layer_settle",
+            "layer_settle_fail",
+            "assert"
+          ]
+        },
+        "layer": { "type": "string" },
+        "delta": { "type": "integer" },
+        "mul": { "type": "integer" },
+        "value": { "type": "integer" },
+        "serverValue": { "type": "integer" },
+        "expected": { "type": "integer" }
+      }
+    },
+    "CollectionRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "score", "active"],
+      "properties": {
+        "id": { "type": "integer" },
+        "score": { "type": "integer" },
+        "active": { "type": "boolean" }
+      }
+    },
+    "CollectionMutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": { "type": "string", "enum": ["upsert", "delete"] },
+        "id": { "type": "integer" },
+        "item": { "$ref": "#/$defs/CollectionRow" }
+      }
+    },
+    "ConformanceSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "optimisticRebaseCases",
+        "stmDraftCases",
+        "collectionTopKCases",
+        "wireFixtures"
+      ],
+      "properties": {
+        "version": { "type": "integer", "const": 2 },
+        "optimisticRebaseCases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "initial", "ops"],
+            "properties": {
+              "name": { "type": "string" },
+              "initial": { "type": "integer" },
+              "ops": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/OptimisticOp" }
+              }
+            }
+          }
+        },
+        "stmDraftCases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "initial",
+              "optimisticDelta",
+              "expectedCommittedRead",
+              "expectedEffectiveRead",
+              "draftWriteDelta",
+              "concurrentServerWrite",
+              "expectedAfterConflictEffective",
+              "expectedAfterCleanCommitEffective"
+            ],
+            "properties": {
+              "name": { "type": "string" },
+              "initial": { "type": "integer" },
+              "optimisticDelta": { "type": "integer" },
+              "expectedCommittedRead": { "type": "integer" },
+              "expectedEffectiveRead": { "type": "integer" },
+              "draftWriteDelta": { "type": "integer" },
+              "concurrentServerWrite": { "type": "integer" },
+              "expectedAfterConflictEffective": { "type": "integer" },
+              "expectedAfterCleanCommitEffective": { "type": "integer" }
+            }
+          }
+        },
+        "collectionTopKCases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "k",
+              "minScore",
+              "initial",
+              "expectedInitialTopK",
+              "mutations",
+              "expectedFinalTopK"
+            ],
+            "properties": {
+              "name": { "type": "string" },
+              "k": { "type": "integer", "minimum": 0 },
+              "minScore": { "type": "integer" },
+              "initial": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/CollectionRow" }
+              },
+              "expectedInitialTopK": {
+                "type": "array",
+                "items": { "type": "integer" }
+              },
+              "mutations": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/CollectionMutation" }
+              },
+              "expectedFinalTopK": {
+                "type": "array",
+                "items": { "type": "integer" }
+              }
+            }
+          }
+        },
+        "wireFixtures": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "unsignedJson",
+            "signedJson",
+            "hydratedJson",
+            "statePatchesJson",
+            "nestedEscapedJson"
+          ],
+          "properties": {
+            "unsignedJson": { "type": "string" },
+            "signedJson": { "type": "string" },
+            "hydratedJson": { "type": "string" },
+            "statePatchesJson": { "type": "string" },
+            "nestedEscapedJson": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}
