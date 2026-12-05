@@ -2,59 +2,42 @@
 
 Releases are driven by a single semantic version tag (`vX.Y.Z`) matching both [`package.json`](../package.json) and [`crates/Cargo.toml`](../crates/Cargo.toml) (`[workspace.package].version`).
 
-Both **npm** and **crates.io** are configured for **OIDC Trusted Publishing** in [`.github/workflows/release.yml`](../.github/workflows/release.yml) so releases require **zero long-lived API tokens** once Trusted Publishers are linked on each registry.
+Both **npm** and **crates.io** publish exclusively through **OIDC Trusted Publishing** in [`.github/workflows/release.yml`](../.github/workflows/release.yml): every release uses short-lived tokens issued per run, and the repository holds **zero long-lived registry API tokens** (no `NPM_TOKEN` / `CARGO_REGISTRY_TOKEN` secrets, and no static-token fallback in the publish scripts).
 
 ---
 
-## 1. One-Time Registry Setup (OIDC Trusted Publishing)
+## 1. Registry Trusted Publishers
 
-Because Trusted Publishing can only be linked to packages/crates that already exist on the registries, this one-time web UI setup is done right after `0.1.0` is published.
+Trusted Publishers are linked on every package with the same GitHub Actions identity:
 
-### A. npm (`@xwire/core`)
-
-1. Open **https://www.npmjs.com/package/@xwire/core/access** (Settings → **Trusted Publisher**).
-2. Add a **GitHub Actions** trusted publisher with:
-   - **Organization or user:** `kjmin-dev`
-   - **Repository:** `xwire`
-   - **Workflow filename:** `release.yml`
-   - **Environment name:** *(leave empty)*
-
-### B. crates.io (All 5 Workspace Crates)
-
-Crates.io enforces Trusted Publishing per crate name. Add the same **GitHub Actions** trusted publisher on all 5 crate settings pages:
-
-- https://crates.io/crates/crosswire-core/settings
-- https://crates.io/crates/crosswire-collections/settings
-- https://crates.io/crates/crosswire-tx/settings
-- https://crates.io/crates/crosswire-protocol/settings
-- https://crates.io/crates/crosswire/settings
-
-Use these exact fields on each crate:
-
-- **Repository owner:** `kjmin-dev`
-- **Repository name:** `xwire`
+- **Owner:** `kjmin-dev`
+- **Repository:** `xwire`
 - **Workflow filename:** `release.yml`
-- **Environment:** *(leave empty)*
+- **Environment:** *(none)*
 
-### C. Verify & Delete Static Secrets
+| Registry | Package | Settings |
+| :------- | :------ | :------- |
+| npm | `@xwire/core` | https://www.npmjs.com/package/@xwire/core/access |
+| crates.io | `crosswire-core` | https://crates.io/crates/crosswire-core/settings |
+| crates.io | `crosswire-collections` | https://crates.io/crates/crosswire-collections/settings |
+| crates.io | `crosswire-tx` | https://crates.io/crates/crosswire-tx/settings |
+| crates.io | `crosswire-protocol` | https://crates.io/crates/crosswire-protocol/settings |
+| crates.io | `crosswire` | https://crates.io/crates/crosswire/settings |
 
-After linking npm and crates.io above, run a dry-run rehearsal on `main`:
+Renaming `release.yml`, moving the repository, or adding a deployment environment to the publish jobs requires updating every Trusted Publisher above first. A **new** crate or package must be published once manually by an owner before a Trusted Publisher can be linked to it.
+
+### Verifying OIDC Readiness
+
+Run a dry-run rehearsal on `main`:
 
 ```bash
 gh workflow run release.yml --ref main
 ```
 
-Confirm the logs print both:
+The publish jobs must log both lines below; a refused OIDC exchange fails the run instead of falling back to a static token:
 
 - `npm OIDC Trusted Publishing active for @xwire/core (ephemeral token issued).`
 - `crates.io OIDC Trusted Publishing active (ephemeral token issued).`
-
-Once both OIDC exchanges succeed with zero warnings, remove the legacy static secrets:
-
-```bash
-gh secret delete NPM_TOKEN --repo kjmin-dev/xwire
-gh secret delete CARGO_REGISTRY_TOKEN --repo kjmin-dev/xwire
-```
 
 ---
 
