@@ -28,9 +28,11 @@ export interface OptimisticLayerHandle {
 /** An async optimistic mutation. A new object is returned whenever `pending` or `error` change. */
 export interface OptimisticAction<A extends unknown[], R> {
   readonly pending: boolean;
+  readonly pendingCount: number;
   readonly error: unknown;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
 }
 
@@ -115,9 +117,11 @@ export function useOptimisticAction<A extends unknown[], R>(
   return useMemo(
     () => ({
       pending: state.pending,
+      pendingCount: state.pendingCount,
       error: state.error,
       run: ctl.run,
       runAsync: ctl.runAsync,
+      abort: ctl.abort,
       reset: ctl.reset,
     }),
     [ctl, state],

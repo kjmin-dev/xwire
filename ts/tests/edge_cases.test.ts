@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { testCollectionQueries } from './collection_queries.test.ts';
 import {
+  createChildScope,
   createRoot,
   createScope,
   effect,
+  onScopeDispose,
   onUnwatched,
   onWatched,
+  scoped,
   shallowEqual,
   subscribe,
   type Atom,
@@ -2156,6 +2159,99 @@ function testM1CoreHardeningRegressions(): void {
     };
     assert.throws(() => watch(badSig, () => {}, { scope: sc }), /bad-get/);
     assert.strictEqual(subLinkCount(a), 0);
+    disposeScope(sc);
+  }
+
+  // 12. onScopeDispose LIFO, detach, already-disposed immediate call, and scoped({ inherit: true })
+  {
+    const parent = createScope();
+    const child = createChildScope(parent);
+    const order: string[] = [];
+    onScopeDispose(() => order.push('first'), child);
+    const detach = onScopeDispose(() => order.push('detached'), child);
+    onScopeDispose(() => order.push('second'), child);
+    detach();
+
+    const shared = scoped((s) => atom(1, { scope: s }), { inherit: true });
+    const isolated = scoped((s) => atom(1, { scope: s }));
+    const pShared = shared(parent);
+    assert.strictEqual(shared(child), pShared);
+    assert.notStrictEqual(isolated(child), isolated(parent));
+
+    disposeScope(child);
+    assert.deepStrictEqual(order, ['second', 'first']);
+    let immediate = false;
+    onScopeDispose(() => {
+      immediate = true;
+    }, child);
+    assert.strictEqual(immediate, true);
+    disposeScope(parent);
+  }
+
+  // 13. TransactionalCollection O3 full queries (has, indexedSize, topK, signals, upsertMany, clear, setFilter/setCompare)
+  {
+    const sc = createScope();
+    interface Item {
+      id: number;
+      score: number;
+      active: boolean;
+    }
+    const tc = createTransactionalCollection<Item, number>({
+      scope: sc,
+      getId: (x) => x.id,
+      compare: (a, b) => b.score - a.score || a.id - b.id,
+      filter: (x) => x.active,
+      initial: [
+        { id: 1, score: 10, active: true },
+        { id: 2, score: 20, active: false },
+      ],
+    });
+    assert.strictEqual(tc.has(1), true);
+    assert.strictEqual(tc.has(99), false);
+    assert.strictEqual(tc.size, 2);
+    assert.strictEqual(tc.indexedSize, 1);
+    assert.strictEqual(tc.sizeSignal.get(), 2);
+    assert.strictEqual(tc.indexedSizeSignal.get(), 1);
+    assert.strictEqual(tc.hasSignal(1).get(), true);
+    assert.strictEqual(tc.getSignal(1).get()?.score, 10);
+    assert.deepStrictEqual(
+      tc.getTopK(2).map((r) => r.id),
+      [1],
+    );
+
+    const topSig = tc.topK(2);
+    const layer = createOptimisticLayer(sc);
+    tc.upsertMany(
+      [
+        { id: 3, score: 30, active: true },
+        { id: 4, score: 5, active: false },
+      ],
+      layer,
+    );
+    assert.strictEqual(tc.sizeSignal.get(), 4);
+    assert.strictEqual(tc.indexedSizeSignal.get(), 2);
+    assert.strictEqual(tc.hasSignal(3).get(), true);
+    assert.deepStrictEqual(
+      topSig.get().map((r) => r.id),
+      [3, 1],
+    );
+    tc.clear(layer);
+    assert.strictEqual(tc.sizeSignal.get(), 0);
+    assert.strictEqual(tc.indexedSizeSignal.get(), 0);
+    layer.revert();
+    assert.strictEqual(tc.sizeSignal.get(), 2);
+
+    tc.setFilter(undefined);
+    assert.strictEqual(tc.indexedSizeSignal.get(), 2);
+    assert.deepStrictEqual(
+      topSig.get().map((r) => r.id),
+      [2, 1],
+    );
+    tc.setCompare((a, b) => a.score - b.score || a.id - b.id);
+    assert.deepStrictEqual(
+      topSig.get().map((r) => r.id),
+      [1, 2],
+    );
     disposeScope(sc);
   }
 }

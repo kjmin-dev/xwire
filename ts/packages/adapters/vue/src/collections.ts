@@ -27,9 +27,19 @@ export interface ItemSource<T, K> {
   getSignal(id: K): ReadableSignal<T | undefined>;
 }
 
-/** Any collection with a reactive size (`QueryCollection`). */
+/** Any collection with per-key membership signals (`QueryCollection`, `TransactionalCollection`). */
+export interface HasSource<K> {
+  hasSignal(id: K): ReadableSignal<boolean>;
+}
+
+/** Any collection with a reactive size (`QueryCollection`, `TransactionalCollection`). */
 export interface SizeSource {
   readonly sizeSignal: ReadableSignal<number>;
+}
+
+/** Any collection with a reactive indexed size (`QueryCollection`, `TransactionalCollection`). */
+export interface IndexedSizeSource {
+  readonly indexedSizeSignal: ReadableSignal<number>;
 }
 
 /** The first `k` rows in sort order. */
@@ -71,6 +81,17 @@ export function useCollectionItem<T, K>(
   return useSignal(signal, options);
 }
 
+/** Whether a row with `id` exists; updates only when membership changes. */
+export function useCollectionHas<K>(
+  collection: MaybeRefOrGetter<HasSource<K>>,
+  id: MaybeRefOrGetter<K>,
+  options?: HookOptions,
+): Readonly<Ref<boolean>> {
+  assertEffectScope('useCollectionHas');
+  const signal = computed(() => toRaw(toValue(collection)).hasSignal(toValue(id)));
+  return useSignal(signal, options);
+}
+
 /** The number of rows. */
 export function useCollectionSize(
   collection: MaybeRefOrGetter<SizeSource>,
@@ -78,4 +99,13 @@ export function useCollectionSize(
 ): Readonly<Ref<number>> {
   assertEffectScope('useCollectionSize');
   return useSignal(() => toRaw(toValue(collection)).sizeSignal, options);
+}
+
+/** The number of rows matching the collection's index filter. */
+export function useCollectionIndexedSize(
+  collection: MaybeRefOrGetter<IndexedSizeSource>,
+  options?: HookOptions,
+): Readonly<Ref<number>> {
+  assertEffectScope('useCollectionIndexedSize');
+  return useSignal(() => toRaw(toValue(collection)).indexedSizeSignal, options);
 }

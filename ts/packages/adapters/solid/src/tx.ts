@@ -25,9 +25,11 @@ export interface OptimisticLayerHandle {
 /** An async optimistic mutation. */
 export interface OptimisticAction<A extends unknown[], R> {
   readonly pending: Accessor<boolean>;
+  readonly pendingCount: Accessor<number>;
   readonly error: Accessor<unknown>;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
 }
 
@@ -76,16 +78,23 @@ export function useOptimisticAction<A extends unknown[], R>(
   assertOwner('useOptimisticAction');
   const scope = options?.scope ?? useScope();
   const ctl = actionController<A, R>(() => scope, fn, options);
-  const [state, setState] = createSignal(ctl.state(), { ownedWrite: true });
+  const [pending, setPending] = createSignal(false, { ownedWrite: true });
+  const [pendingCount, setPendingCount] = createSignal(0, { ownedWrite: true });
+  const [error, setError] = createSignal<unknown>(undefined, { ownedWrite: true });
   ctl.subscribe(() => {
-    setState(ctl.state());
+    const s = ctl.state();
+    setPending(s.pending);
+    setPendingCount(s.pendingCount);
+    setError(s.error);
   });
   onCleanup(ctl.unmount);
   return {
-    pending: () => state().pending,
-    error: () => state().error,
+    pending,
+    pendingCount,
+    error,
     run: ctl.run,
     runAsync: ctl.runAsync,
+    abort: ctl.abort,
     reset: ctl.reset,
   };
 }

@@ -828,6 +828,7 @@ export class ScopeImpl implements ReactiveScope {
   declare _sched: ((flush: () => void) => void) | undefined;
   declare _schedPending: boolean;
   declare _owner: OwnerNode | undefined;
+  declare _parent: ScopeImpl | undefined;
   declare _lastHookErr: unknown;
   declare _lastComputeErr: unknown;
 
@@ -862,6 +863,7 @@ export class ScopeImpl implements ReactiveScope {
           : undefined;
     this._schedPending = false;
     this._owner = undefined;
+    this._parent = undefined;
     this._lastHookErr = NO_ERR;
     this._lastComputeErr = NO_ERR;
   }
@@ -900,6 +902,7 @@ export function createChildScope(parent: ReactiveScope, options?: ScopeOptions):
     mode: options?.mode ?? parent.mode,
     scheduler: options?.scheduler,
   });
+  child._parent = parent as ScopeImpl;
   if (options?.scheduler === undefined) {
     child._sched = (parent as ScopeImpl)._sched;
   }
@@ -951,7 +954,17 @@ export function disposeScope(scope: ReactiveScope): void {
   sc._hydrated = undefined;
   sc._inst = undefined;
   sc._draft = undefined;
+  sc._parent = undefined;
   if (firstErr !== NO_ERR) throw firstErr;
+}
+
+export function onScopeDispose(fn: CleanupFn, scope?: ReactiveScope): Unsubscribe {
+  const sc = (scope as ScopeImpl | undefined) ?? _defaultScope;
+  if (sc._disposed) {
+    runUntracked(sc, fn);
+    return noop;
+  }
+  return registerScopeCleanup(sc, fn);
 }
 
 const _defaultScope = /* @__PURE__ */ new ScopeImpl();

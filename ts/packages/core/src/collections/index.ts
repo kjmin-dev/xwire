@@ -1376,13 +1376,25 @@ interface IntentWriter {
 }
 
 export interface TransactionalCollection<T, K> {
-  get(id: K): T | undefined;
   readonly size: number;
-  getRange(offset: number, limit: number): readonly T[];
-  range(offset: number, limit: number): Computed<readonly T[]>;
+  readonly indexedSize: number;
+  readonly sizeSignal: Computed<number>;
+  readonly indexedSizeSignal: Computed<number>;
+  get(id: K): T | undefined;
+  has(id: K): boolean;
+  getTopK(k: number, options?: TopKOptions<T>): readonly T[];
+  topK(k: number, options?: TopKOptions<T>): Computed<readonly T[]>;
+  getRange(offset: number, limit: number, options?: TopKOptions<T>): readonly T[];
+  range(offset: number, limit: number, options?: TopKOptions<T>): Computed<readonly T[]>;
+  getSignal(id: K): Computed<T | undefined>;
+  hasSignal(id: K): Computed<boolean>;
   upsert(item: T, layer?: IntentWriter): void;
+  upsertMany(items: Iterable<T>, layer?: IntentWriter): void;
   update(id: K, change: (previous: T) => T, layer?: IntentWriter): void;
   delete(id: K, layer?: IntentWriter): void;
+  clear(layer?: IntentWriter): void;
+  setFilter(filter?: (item: T) => boolean): void;
+  setCompare(compare: (a: T, b: T) => number): void;
 }
 
 const TOMBSTONE = /* @__PURE__ */ Symbol();
@@ -1397,13 +1409,14 @@ interface OverlayState<T, K> {
 export function createTransactionalCollection<T, K = number>(
   options: CollectionOptions<T, K>,
 ): TransactionalCollection<T, K> {
-  const { getId, compare, filter } = options;
+  const { getId, compare } = options;
+  let activeFilter = options.filter;
   const scope = resolveScope(options.scope);
   const base = new QueryCollectionImpl<T, K>({
     scope,
     getId,
     compare,
-    filter,
+    filter: activeFilter,
     initial: options.initial,
   });
   const EMPTY_DELTA: ReadonlyMap<K, OverlayEntry<T>> = new Map();
@@ -1508,24 +1521,66 @@ export function createTransactionalCollection<T, K = number>(
     return base.has(id) ? (base.get(id) as T) : TOMBSTONE;
   }
 
+  function matchesIndex(item: T): boolean {
+    return activeFilter === undefined || activeFilter(item);
+  }
+
+  function computeSize(delta: ReadonlyMap<K, OverlayEntry<T>>): number {
+    let sz = base.size;
+    if (delta.size > 0) {
+      for (const [k, entry] of delta) {
+        const inBase = base.has(k);
+        if (entry === TOMBSTONE) {
+          if (inBase) sz--;
+        } else if (!inBase) {
+          sz++;
+        }
+      }
+    }
+    return sz;
+  }
+
+  function computeIndexedSize(delta: ReadonlyMap<K, OverlayEntry<T>>): number {
+    let sz = base.indexedSize;
+    if (delta.size > 0) {
+      for (const [k, entry] of delta) {
+        const prev = base.has(k) ? (base.get(k) as T) : undefined;
+        const wasIn = prev !== undefined && matchesIndex(prev);
+        const nowIn = entry !== TOMBSTONE && matchesIndex(entry);
+        if (wasIn && !nowIn) sz--;
+        else if (!wasIn && nowIn) sz++;
+      }
+    }
+    return sz;
+  }
+
   function getRangeWithDelta(
     offset: number,
     limit: number,
     delta: ReadonlyMap<K, OverlayEntry<T>>,
+    viewFilter?: (item: T) => boolean,
   ): readonly T[] {
     if (limit === 0) return EMPTY;
-    if (delta.size === 0) {
-      return base.getRange(offset, limit);
-    }
     const need = offset + limit;
-    const baseSlice = base.getRange(0, need + delta.size);
+    if (delta.size === 0) {
+      if (viewFilter === undefined) return base.getRange(offset, limit);
+      return base.getRange(offset, limit, { filter: viewFilter });
+    }
+    const baseSlice =
+      viewFilter === undefined
+        ? base.getRange(0, need + delta.size)
+        : base.getTopK(need + delta.size, { filter: viewFilter });
     const merged: T[] = [];
     for (let i = 0; i < baseSlice.length; i++) {
       const row = baseSlice[i]!;
       if (!delta.has(getId(row))) merged.push(row);
     }
     for (const entry of delta.values()) {
-      if (entry !== TOMBSTONE && (filter === undefined || filter(entry))) {
+      if (
+        entry !== TOMBSTONE &&
+        matchesIndex(entry) &&
+        (viewFilter === undefined || viewFilter(entry))
+      ) {
         merged.push(entry);
       }
     }
@@ -1533,6 +1588,51 @@ export function createTransactionalCollection<T, K = number>(
     if (offset >= merged.length) return EMPTY;
     return merged.slice(offset, need);
   }
+
+  function allBaseKeys(): K[] {
+    const keys: K[] = [];
+    if (base._dense !== undefined) {
+      for (let i = 0; i < base._dense.length; i++) {
+        if (base._dense[i] !== undefined) keys.push(i as unknown as K);
+      }
+    } else {
+      for (const k of base._by.keys()) keys.push(k);
+    }
+    return keys;
+  }
+
+  function makeRangeSignal(
+    offset: number,
+    limit: number,
+    viewFilter?: (item: T) => boolean,
+  ): Computed<readonly T[]> {
+    const no = normK(offset);
+    const nl = normK(limit);
+    const baseView =
+      viewFilter !== undefined
+        ? base.range(no, nl, { filter: viewFilter })
+        : no === 0
+          ? base.topK(nl)
+          : base.range(no, nl);
+    return new ComputedNode(
+      scope,
+      () => {
+        const draft = scope._draft;
+        if (draft !== undefined) {
+          return getRangeWithDelta(no, nl, mergedDraftDelta(readDraftState(draft)), viewFilter);
+        }
+        const ov = overlay.get();
+        if (ov.delta.size === 0) {
+          return baseView.get();
+        }
+        return getRangeWithDelta(no, nl, ov.delta, viewFilter);
+      },
+      { equals: arrEq },
+    );
+  }
+
+  let sizeSig: Computed<number> | undefined;
+  let indexedSizeSig: Computed<number> | undefined;
 
   return {
     get(id) {
@@ -1543,43 +1643,96 @@ export function createTransactionalCollection<T, K = number>(
       }
       return base.get(id);
     },
-    get size() {
+    has(id) {
       const delta = currentDelta();
-      let sz = base.size;
-      if (delta.size > 0) {
-        for (const [k, entry] of delta) {
-          const inBase = base.has(k);
-          if (entry === TOMBSTONE) {
-            if (inBase) sz--;
-          } else if (!inBase) {
-            sz++;
-          }
-        }
+      if (delta.size > 0 && delta.has(id)) {
+        return delta.get(id) !== TOMBSTONE;
       }
-      return sz;
+      return base.has(id);
     },
-    getRange(offset, limit) {
-      return getRangeWithDelta(normK(offset), normK(limit), currentDelta());
+    get size() {
+      return computeSize(currentDelta());
     },
-    range(offset, limit) {
-      const no = normK(offset);
-      const nl = normK(limit);
-      const baseView = no === 0 ? base.topK(nl) : base.range(no, nl);
-      return new ComputedNode(
-        scope,
-        () => {
+    get indexedSize() {
+      return computeIndexedSize(currentDelta());
+    },
+    getTopK(k, opts) {
+      return getRangeWithDelta(0, normK(k), currentDelta(), opts?.filter);
+    },
+    topK(k, opts) {
+      return makeRangeSignal(0, k, opts?.filter);
+    },
+    getRange(offset, limit, opts) {
+      return getRangeWithDelta(normK(offset), normK(limit), currentDelta(), opts?.filter);
+    },
+    range(offset, limit, opts) {
+      return makeRangeSignal(offset, limit, opts?.filter);
+    },
+    getSignal(id) {
+      const baseSig = base.getSignal(id);
+      return new ComputedNode(scope, () => {
+        const draft = scope._draft;
+        if (draft !== undefined) {
+          const delta = mergedDraftDelta(readDraftState(draft));
+          if (delta.has(id)) {
+            const entry = delta.get(id)!;
+            return entry === TOMBSTONE ? undefined : entry;
+          }
+          return base.get(id);
+        }
+        const ov = overlay.get();
+        if (ov.delta.size > 0 && ov.delta.has(id)) {
+          const entry = ov.delta.get(id)!;
+          return entry === TOMBSTONE ? undefined : entry;
+        }
+        return baseSig.get();
+      });
+    },
+    hasSignal(id) {
+      const baseSig = base.hasSignal(id);
+      return new ComputedNode(scope, () => {
+        const draft = scope._draft;
+        if (draft !== undefined) {
+          const delta = mergedDraftDelta(readDraftState(draft));
+          if (delta.has(id)) return delta.get(id) !== TOMBSTONE;
+          return base.has(id);
+        }
+        const ov = overlay.get();
+        if (ov.delta.size > 0 && ov.delta.has(id)) {
+          return ov.delta.get(id) !== TOMBSTONE;
+        }
+        return baseSig.get();
+      });
+    },
+    get sizeSignal() {
+      if (sizeSig === undefined) {
+        const baseSig = base.sizeSignal;
+        sizeSig = new ComputedNode(scope, () => {
           const draft = scope._draft;
           if (draft !== undefined) {
-            return getRangeWithDelta(no, nl, mergedDraftDelta(readDraftState(draft)));
+            return computeSize(mergedDraftDelta(readDraftState(draft)));
           }
           const ov = overlay.get();
-          if (ov.delta.size === 0) {
-            return baseView.get();
+          if (ov.delta.size === 0) return baseSig.get();
+          return computeSize(ov.delta);
+        });
+      }
+      return sizeSig;
+    },
+    get indexedSizeSignal() {
+      if (indexedSizeSig === undefined) {
+        const baseSig = base.indexedSizeSignal;
+        indexedSizeSig = new ComputedNode(scope, () => {
+          const draft = scope._draft;
+          if (draft !== undefined) {
+            return computeIndexedSize(mergedDraftDelta(readDraftState(draft)));
           }
-          return getRangeWithDelta(no, nl, ov.delta);
-        },
-        { equals: arrEq },
-      );
+          const ov = overlay.get();
+          if (ov.delta.size === 0) return baseSig.get();
+          return computeIndexedSize(ov.delta);
+        });
+      }
+      return indexedSizeSig;
     },
     upsert(item, layer) {
       const id = getId(item);
@@ -1608,6 +1761,56 @@ export function createTransactionalCollection<T, K = number>(
       runBatch(scope, () => {
         base.upsert(item);
         overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      });
+    },
+    upsertMany(items, layer) {
+      const list = Array.isArray(items) ? (items as T[]) : Array.from(items);
+      if (list.length === 0) return;
+      if (layer !== undefined) {
+        layer.update(overlay, (prev) => {
+          let nextDelta: Map<K, OverlayEntry<T>> | undefined;
+          for (let i = 0; i < list.length; i++) {
+            const item = list[i]!;
+            const id = getId(item);
+            const cur = lookupInDelta(nextDelta ?? prev.delta, id);
+            if (cur !== TOMBSTONE && Object.is(cur, item)) continue;
+            nextDelta ??= new Map(prev.delta);
+            nextDelta.set(id, item);
+          }
+          return nextDelta === undefined ? prev : { rev: prev.rev, delta: nextDelta };
+        });
+        return;
+      }
+      const draft = scope._draft;
+      if (draft !== undefined) {
+        const state = readDraftState(draft);
+        const merged = mergedDraftDelta(state);
+        let nextWrites: Map<K, OverlayEntry<T>> | undefined;
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i]!;
+          const id = getId(item);
+          const cur =
+            nextWrites !== undefined && nextWrites.has(id)
+              ? nextWrites.get(id)!
+              : lookupInDelta(merged, id);
+          if (cur !== TOMBSTONE && Object.is(cur, item)) continue;
+          nextWrites ??= new Map(state[1]);
+          nextWrites.set(id, item);
+        }
+        if (nextWrites !== undefined) {
+          draft.writeStore(draftTarget, [state[0], nextWrites], true);
+        }
+        return;
+      }
+      const keys: K[] = [];
+      for (let i = 0; i < list.length; i++) keys.push(getId(list[i]!));
+      captureUndo(keys);
+      runBatch(scope, () => {
+        const prevVer = base._ver;
+        base.upsertMany(list);
+        if (base._ver !== prevVer) {
+          overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+        }
       });
     },
     update(id, change, layer) {
@@ -1677,6 +1880,51 @@ export function createTransactionalCollection<T, K = number>(
       captureUndo([id]);
       runBatch(scope, () => {
         base.delete(id);
+        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      });
+    },
+    clear(layer) {
+      if (layer !== undefined) {
+        layer.update(overlay, (prev) => {
+          const nextDelta = new Map<K, OverlayEntry<T>>();
+          for (const k of allBaseKeys()) nextDelta.set(k, TOMBSTONE);
+          for (const [k, v] of prev.delta) {
+            if (v !== TOMBSTONE) nextDelta.set(k, TOMBSTONE);
+          }
+          return nextDelta.size === 0 && prev.delta.size === 0
+            ? prev
+            : { rev: prev.rev, delta: nextDelta };
+        });
+        return;
+      }
+      const draft = scope._draft;
+      if (draft !== undefined) {
+        const state = readDraftState(draft);
+        const nextWrites = new Map(state[1]);
+        for (const k of allBaseKeys()) nextWrites.set(k, TOMBSTONE);
+        for (const [k, v] of state[0]) {
+          if (v !== TOMBSTONE) nextWrites.set(k, TOMBSTONE);
+        }
+        draft.writeStore(draftTarget, [state[0], nextWrites], true);
+        return;
+      }
+      if (base.size === 0) return;
+      captureUndo(allBaseKeys());
+      runBatch(scope, () => {
+        base.clear();
+        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      });
+    },
+    setFilter(nextFilter) {
+      activeFilter = nextFilter;
+      runBatch(scope, () => {
+        base.setFilter(nextFilter);
+        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      });
+    },
+    setCompare(nextCompare) {
+      runBatch(scope, () => {
+        base.setCompare(nextCompare);
         overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
       });
     },

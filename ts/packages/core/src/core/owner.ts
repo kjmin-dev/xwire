@@ -262,19 +262,38 @@ export interface Scoped<T> {
 
 const BUILDING: unique symbol = /* @__PURE__ */ Symbol();
 
+/** Options for {@link scoped}. */
+export interface ScopedOptions {
+  /** When `true`, child scopes inherit an ancestor scope's instance if one has already been created. */
+  inherit?: boolean;
+}
+
 /**
  * Defines state once at module level and instantiates it lazily per scope. The factory runs
  * untracked and detached from the calling owner, so what it creates lives as long as the scope.
  */
 /* @__NO_SIDE_EFFECTS__ */
-export function scoped<T>(factory: (scope: ReactiveScope) => T): Scoped<T> {
+export function scoped<T>(
+  factory: (scope: ReactiveScope) => T,
+  options?: ScopedOptions,
+): Scoped<T> {
   const instances = new WeakMap<ReactiveScope, { readonly v: T } | typeof BUILDING>();
+  const inherit = options?.inherit === true;
   return (scope?: ReactiveScope): T => {
     const sc = (scope as ScopeImpl | undefined) ?? (defaultScope as ScopeImpl);
     if (sc.disposed) throw new Error('[@zwire/core] scoped(): scope is disposed');
     const hit = instances.get(sc);
     if (hit === BUILDING) throw new Error('[@zwire/core] scoped(): factory re-entered itself');
     if (hit !== undefined) return hit.v;
+    if (inherit) {
+      for (let cur = sc._parent; cur !== undefined; cur = cur._parent) {
+        const ancestor = instances.get(cur);
+        if (ancestor === BUILDING) {
+          throw new Error('[@zwire/core] scoped(): factory re-entered itself');
+        }
+        if (ancestor !== undefined) return ancestor.v;
+      }
+    }
     instances.set(sc, BUILDING);
     try {
       const v = runDetached(sc, () => factory(sc));

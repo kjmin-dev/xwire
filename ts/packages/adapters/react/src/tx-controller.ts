@@ -125,6 +125,7 @@ export function layerController(getScope: () => ReactiveScope, pkg: string): Lay
 
 export interface ActionState {
   readonly pending: boolean;
+  readonly pendingCount: number;
   readonly error: unknown;
 }
 
@@ -132,6 +133,7 @@ export interface ActionController<A extends unknown[], R> extends Lifecycle {
   state: () => ActionState;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
   /** Replaces the function and options used by calls that start from now on. */
   configure: (
@@ -140,7 +142,11 @@ export interface ActionController<A extends unknown[], R> extends Lifecycle {
   ) => void;
 }
 
-const IDLE: ActionState = /* @__PURE__ */ Object.freeze({ pending: false, error: undefined });
+const IDLE: ActionState = /* @__PURE__ */ Object.freeze({
+  pending: false,
+  pendingCount: 0,
+  error: undefined,
+});
 
 export function actionController<A extends unknown[], R>(
   getScope: () => ReactiveScope,
@@ -150,40 +156,26 @@ export function actionController<A extends unknown[], R>(
   let fn = initialFn;
   let options = initialOptions;
   const { emit, subscribe } = emitter();
-  const inFlight = new Map<AbortController, Promise<R> | undefined>();
+  const inFlight = new Set<AbortController>();
+  let active: Promise<R> | undefined;
   let current: ActionState = IDLE;
   let mounted = true;
-  const activePromise = (): Promise<R> | undefined => {
-    let latest: Promise<R> | undefined;
-    for (const p of inFlight.values()) {
-      if (p !== undefined) latest = p;
-    }
-    return latest;
-  };
   const publish = (error: unknown): void => {
-    const pending = inFlight.size > 0;
-    if (current.pending === pending && Object.is(current.error, error)) return;
-    current = pending || error !== undefined ? { pending, error } : IDLE;
+    const pendingCount = inFlight.size;
+    const pending = pendingCount > 0;
+    if (current.pendingCount === pendingCount && Object.is(current.error, error)) return;
+    current = pending || error !== undefined ? { pending, pendingCount, error } : IDLE;
     if (mounted) emit();
   };
   const abortAll = (): void => {
-    for (const controller of Array.from(inFlight.keys())) controller.abort();
+    for (const controller of Array.from(inFlight)) controller.abort();
   };
   const runAsync = (...args: A): Promise<R> => {
     const mode = options?.concurrency ?? 'parallel';
-    if (mode === 'drop' && inFlight.size > 0) {
-      const existing = activePromise();
-      if (existing !== undefined) return existing;
-    }
+    if (mode === 'drop' && active !== undefined) return active;
     if (mode === 'latest') abortAll();
     const scope = getScope();
-    if (scope.disposed) {
-      return Promise.reject(
-        typeof DOMException === 'function'
-          ? new DOMException('Scope disposed', 'AbortError')
-          : new Error('Scope disposed'),
-      );
-    }
+    if (scope.disposed) return runOptimistic(scope, () => undefined as unknown as R);
     const call = fn;
     const settle = options?.settle;
     const controller = new AbortController();
@@ -199,34 +191,28 @@ export function actionController<A extends unknown[], R>(
     const finish = (failure: unknown, failed: boolean): void => {
       done = true;
       inFlight.delete(controller);
+      if (inFlight.size === 0) active = undefined;
       release();
       publish(failed && !controller.signal.aborted && !userReverted ? failure : current.error);
     };
-    inFlight.set(controller, undefined);
+    inFlight.add(controller);
     const result = runOptimistic(
       scope,
       (tx) =>
         call(
-          {
-            layer: tx.layer,
-            get signal(): AbortSignal {
-              return tx.signal;
+          Object.create(tx, {
+            revert: {
+              value(): void {
+                userReverted = true;
+                tx.revert();
+              },
             },
-            update: (sig, updater) => tx.update(sig, updater),
-            settle: (serverUpdate) => tx.settle(serverUpdate),
-            revert(): void {
-              userReverted = true;
-              tx.revert();
-            },
-          },
+          }) as OptimisticTx,
           ...args,
         ),
-      {
-        signal: controller.signal,
-        settle,
-      },
+      { signal: controller.signal, settle },
     );
-    inFlight.set(controller, result);
+    active = result;
     publish(undefined);
     result.then(
       () => finish(undefined, false),
@@ -244,6 +230,7 @@ export function actionController<A extends unknown[], R>(
         // Reported through `error`.
       });
     },
+    abort: abortAll,
     reset(): void {
       publish(undefined);
     },

@@ -10,6 +10,7 @@ export {
   scoped,
   type Owner,
   type Scoped,
+  type ScopedOptions,
 } from './core/owner.ts';
 export {
   atom,
@@ -19,6 +20,7 @@ export {
   defaultScope,
   disposeScope,
   flush,
+  onScopeDispose,
   onUnwatched,
   onWatched,
   subscribe,
