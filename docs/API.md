@@ -202,9 +202,7 @@ Every hook takes an optional options object as its last parameter; `{ scope }` o
 
 `ScopeProvider` accepts an optional `scope`. Given one, it provides it and never disposes it. Without one it creates a scope under the enclosing scope, provides it, and disposes it when the provider unmounts; `mode` (`'client' | 'ssr'`) overrides the inherited mode. Misuse that cannot work throws an error prefixed with the package name, such as `[@zwire/react] ScopeProvider received a disposed scope`.
 
-Each adapter exports transaction and collection hooks from its `/hooks` subpath. Pass the factory from `@zwire/core/tx` to `useOptimistic(createOptimisticLayer, scope?)` or `useDraft(createDraft, scope?)` during component setup. Call the returned accessor in an event handler to open a handle in the active scope. Calls reuse the open handle until it settles, reverts, commits or discards. Unmount reverts a pending layer and discards a pending draft. React callers should pass stable factory references.
-
-`useCollectionTopK(collection, k, scope?)` subscribes to the Top-K view. It returns a value in React, a ref in Vue, an accessor in Solid and a `current` ref in Svelte. Vue, Solid and Svelte accept getters for reactive collection or limit changes.
+Each adapter also ships subpaths that mirror `@zwire/core` subpaths: transaction hooks in [`/tx`](#75-transaction-hooks-zwirefwtx), and `useCollectionTopK(collection, k, scope?)` in `/hooks`, which subscribes to the Top-K view and returns a value in React, a ref in Vue, an accessor in Solid and a `current` ref in Svelte. Vue, Solid and Svelte accept getters for reactive collection or limit changes.
 
 ### 7.1 `@zwire/react`
 
@@ -262,6 +260,16 @@ Svelte 5.7+ runes-compatible refs and store adapters (`peerDependencies: { "@zwi
 | `useAtom` | `useAtom<T>(signal: MaybeGetter<WritableSignal<T>>, options?): AtomRef<T>` | `{ current }` with setter for `bind:value={ref.current}`. |
 | `useSelector` | `useSelector<T, S>(source, selector, equalsOrOptions?): SignalRef<S>` | Slice ref with `equals` cutoff. |
 | `toReadable` / `toWritable` | `toReadable(signal, options?)` / `toWritable(signal, options?)` | Svelte store contract (`$store`, `bind:value={$store}`). |
+
+### 7.5 Transaction hooks (`@zwire/<fw>/tx`)
+
+Each adapter's `/tx` subpath imports `@zwire/core/tx`, so the hooks take no factory. Reactive fields follow the framework: plain values on a fresh object in React (methods stay referentially stable), `Readonly<Ref<T>>` in Vue, `Accessor<T>` in Solid, and getters in Svelte.
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `useOptimisticLayer` | `useOptimisticLayer(options?): { active, update, settle, revert }` | One component-held optimistic layer. The first `update(signal, updater)` opens it and `active` stays true until `settle(serverUpdate?)` or `revert()`; the next `update` opens a new layer. With no layer open, `settle(serverUpdate)` still runs `serverUpdate` in a batch. Unmounting reverts an open layer, after which `update` throws. The handle can be passed as the layer argument of `TransactionalCollection` mutations. |
+| `useOptimisticAction` | `useOptimisticAction(fn: (tx, ...args) => Promise<R> \| R, options?): { run, runAsync, pending, error, reset }` | Wraps `runOptimistic`: one layer per call, reverted on rejection or abort and settled atomically with `options.settle(result)` on success. `run(...args)` never throws and reports failures through `error`; `runAsync(...args)` returns the promise. `options.concurrency` is `'parallel'` (default, independent layers rebased in creation order), `'latest'` (a new call aborts those in flight) or `'drop'` (calls made while one is in flight join it). Calls keep running after unmount unless `options.abortOnUnmount` is set; disposing the scope always aborts. Aborts are not recorded as `error`. |
+| `useDraft` | `useDraft(options?: { base?, scope? }): { open, get, set, run, commit, discard }` | One component-held STM draft. `set` and `run` open it; `get(signal)` reads the draft while one is open and the live value otherwise, and is reactive to draft changes. `commit(options?)` and `discard()` close it, and unmounting discards an open draft. |
 
 ---
 

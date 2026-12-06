@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
-import { useDraft, useOptimistic, useCollectionTopK } from '@zwire/react/hooks';
-import { transactionFixture } from './adapters/transactions.ts';
+import { useCollectionTopK } from '@zwire/react/hooks';
+import { useDraft, useOptimisticAction, useOptimisticLayer } from '@zwire/react/tx';
+import {
+  assertControllerCopiesMatch,
+  describeState,
+  transactionFixture,
+} from './adapters/transactions.ts';
+import { testTxControllers } from './adapters/tx-controller.ts';
 import fs from 'node:fs';
 import {
   StrictMode,
@@ -15,7 +21,7 @@ import { Window } from 'happy-dom';
 import { createScope, defaultScope, scoped, type Atom, type ReactiveScope } from '@zwire/core';
 import type { AtomNode, Link } from '../packages/core/src/core/internal.ts';
 import { dehydrate, hydratable, hydrate } from '@zwire/core/protocol';
-import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
+import { createOptimisticLayer } from '@zwire/core/tx';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
 import {
   ScopeProvider,
@@ -132,11 +138,23 @@ async function testClientHooksWithDom(): Promise<void> {
     const fixture = transactionFixture(createScope());
     function Managed(): ReactElement {
       const [value, set] = useAtom(fixture.count);
-      const layer = useOptimistic(createOptimisticLayer);
-      const draft = useDraft(createDraft);
+      const layer = useOptimisticLayer();
+      const draft = useDraft();
+      const action = useOptimisticAction(fixture.actionFn, fixture.actionOptions);
       const top = useCollectionTopK(fixture.rows, 1);
-      useInsertionEffect(() => fixture.expose({ layer, draft, set }), [layer, draft, set]);
-      return createElement('span', null, `${value}:${top.join()}`);
+      useInsertionEffect(() => fixture.expose({ layer, draft, action, set }));
+      return createElement(
+        'span',
+        null,
+        describeState({
+          value,
+          top,
+          active: layer.active,
+          draft: draft.open ? draft.get(fixture.count) : undefined,
+          pending: action.pending,
+          error: action.error,
+        }),
+      );
     }
     await act(async () => {
       root.render(
@@ -147,10 +165,11 @@ async function testClientHooksWithDom(): Promise<void> {
         ),
       );
     });
-    await act(async () => fixture.exercise());
-    assert.strictEqual(container.textContent, '10:7');
-    await act(async () => root.render(null));
-    fixture.verifyUnmount();
+    await fixture.exercise({
+      text: () => container.textContent,
+      apply: (change) => act(async () => change?.()),
+      unmount: () => act(async () => root.render(null)),
+    });
 
     // 1) ScopeProvider, useScope (default, nested, override), useSignal & batch coalescing
     const sc1 = createScope();
@@ -761,6 +780,8 @@ async function testClientHooksWithDom(): Promise<void> {
 }
 
 export async function test18React19RuntimeHooks(): Promise<void> {
+  assertControllerCopiesMatch();
+  await testTxControllers();
   testSsrRenderingAndScopeIsolation();
   await testClientHooksWithDom();
 }
