@@ -1,8 +1,11 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::Entry as MapEntry;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::marker::PhantomData;
 use core::mem::DropGuard;
+use core::num::NonZeroU64;
 
 const BLOCK_TARGET: usize = 128;
 const BLOCK_MAX: usize = 256;
@@ -37,17 +40,148 @@ where
     }
 }
 
-/// Generational handle identifying a registered incremental Top-K view on a [`Collection`].
+/// Zero-sized default sort-key strategy storing `u32` slot indices in sorted blocks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoSortKey;
+
+/// Zero-sized comparator placeholder used by [`Collection::with_sort_key`], where ordering
+/// is defined directly by the cached sort key `S: Ord + Copy`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BySortKey;
+
+/// Inline cached sort-key strategy storing `(S, u32)` directly inside `heads` and `blocks`,
+/// eliminating random arena cache misses during binary search.
+pub struct CachedSortKey<S, SkFn> {
+    extract: SkFn,
+    _marker: PhantomData<S>,
+}
+
+impl<S, SkFn> core::fmt::Debug for CachedSortKey<S, SkFn> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CachedSortKey").finish_non_exhaustive()
+    }
+}
+
+/// Sort-key strategy for [`Collection`].
+///
+/// Implemented for [`NoSortKey`] (default) and [`CachedSortKey`].
+pub trait SortKey<T, Cmp> {
+    /// Element stored inline inside `heads` and `blocks`.
+    type IndexItem: Copy;
+
+    /// Builds an inline index element for `slot`.
+    fn make_item(&self, value: &T, slot: u32) -> Self::IndexItem;
+
+    /// Extracts the underlying arena slot index from an inline index element.
+    fn slot(item: Self::IndexItem) -> u32;
+
+    /// Compares two item values according to the collection's ordering.
+    fn cmp_values(&self, cmp: &Cmp, a: &T, b: &T) -> Ordering;
+
+    /// Compares two inline index elements.
+    ///
+    /// - `cmp_full(slot_a, slot_b)` compares both value and key (used by [`NoSortKey`]).
+    /// - `cmp_key(slot_a, slot_b)` compares only the tie-breaking key (used by [`CachedSortKey`]).
+    fn cmp_index_items<F, G>(
+        &self,
+        a: Self::IndexItem,
+        b: Self::IndexItem,
+        cmp_full: F,
+        cmp_key: G,
+    ) -> Ordering
+    where
+        F: FnOnce(u32, u32) -> Ordering,
+        G: FnOnce(u32, u32) -> Ordering;
+}
+
+impl<T, Cmp> SortKey<T, Cmp> for NoSortKey
+where
+    Cmp: Fn(&T, &T) -> Ordering,
+{
+    type IndexItem = u32;
+
+    #[inline]
+    fn make_item(&self, _value: &T, slot: u32) -> u32 {
+        slot
+    }
+
+    #[inline]
+    fn slot(item: u32) -> u32 {
+        item
+    }
+
+    #[inline]
+    fn cmp_values(&self, cmp: &Cmp, a: &T, b: &T) -> Ordering {
+        cmp(a, b)
+    }
+
+    #[inline]
+    fn cmp_index_items<F, G>(&self, a: u32, b: u32, cmp_full: F, _cmp_key: G) -> Ordering
+    where
+        F: FnOnce(u32, u32) -> Ordering,
+        G: FnOnce(u32, u32) -> Ordering,
+    {
+        if a == b {
+            Ordering::Equal
+        } else {
+            cmp_full(a, b)
+        }
+    }
+}
+
+impl<T, S, SkFn> SortKey<T, BySortKey> for CachedSortKey<S, SkFn>
+where
+    S: Ord + Copy,
+    SkFn: Fn(&T) -> S,
+{
+    type IndexItem = (S, u32);
+
+    #[inline]
+    fn make_item(&self, value: &T, slot: u32) -> (S, u32) {
+        ((self.extract)(value), slot)
+    }
+
+    #[inline]
+    fn slot(item: (S, u32)) -> u32 {
+        item.1
+    }
+
+    #[inline]
+    fn cmp_values(&self, _cmp: &BySortKey, a: &T, b: &T) -> Ordering {
+        (self.extract)(a).cmp(&(self.extract)(b))
+    }
+
+    #[inline]
+    fn cmp_index_items<F, G>(&self, a: (S, u32), b: (S, u32), _cmp_full: F, cmp_key: G) -> Ordering
+    where
+        F: FnOnce(u32, u32) -> Ordering,
+        G: FnOnce(u32, u32) -> Ordering,
+    {
+        match a.0.cmp(&b.0) {
+            Ordering::Equal => {
+                if a.1 == b.1 {
+                    Ordering::Equal
+                } else {
+                    cmp_key(a.1, b.1)
+                }
+            }
+            ord => ord,
+        }
+    }
+}
+
+/// Generational handle identifying a registered incremental Top-K view on a [`Collection`] or
+/// [`crate::KeyedCollection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TopKViewId {
-    index: u32,
-    generation: u32,
+    pub(crate) index: u32,
+    pub(crate) generation: u32,
 }
 
 struct Entry<T, K> {
     key: K,
     value: T,
-    rev: u64,
+    rev: NonZeroU64,
 }
 
 struct TopKWatch<T> {
@@ -55,9 +189,51 @@ struct TopKWatch<T> {
     k: usize,
     filter: Option<Box<dyn Fn(&T) -> bool>>,
     /// Cached `(slot_idx, entry_rev)` pairs for exact membership + payload change detection.
-    slots: Vec<(u32, u64)>,
+    slots: Vec<(u32, NonZeroU64)>,
     dirty: bool,
     version: u64,
+}
+
+#[inline]
+fn next_nonzero_rev(next_rev: &mut u64) -> NonZeroU64 {
+    *next_rev = next_rev.wrapping_add(1).max(1);
+    NonZeroU64::new(*next_rev).expect("nonzero rev")
+}
+
+fn alloc_slot_parts<T, K>(
+    entries: &mut Vec<Option<Entry<T, K>>>,
+    free_slots: &mut Vec<u32>,
+    next_rev: &mut u64,
+    key: K,
+    value: T,
+) -> u32 {
+    let entry = Entry {
+        key,
+        value,
+        rev: next_nonzero_rev(next_rev),
+    };
+    if let Some(slot) = free_slots.pop() {
+        entries[slot as usize] = Some(entry);
+        slot
+    } else {
+        let slot = entries.len() as u32;
+        entries.push(Some(entry));
+        slot
+    }
+}
+
+fn replace_entry_value_parts<T, K>(
+    entries: &mut [Option<Entry<T, K>>],
+    next_rev: &mut u64,
+    slot: u32,
+    value: T,
+) {
+    let rev = next_nonzero_rev(next_rev);
+    let entry = entries[slot as usize]
+        .as_mut()
+        .expect("replacing live slot");
+    entry.value = value;
+    entry.rev = rev;
 }
 
 impl<T> TopKWatch<T> {
@@ -72,18 +248,23 @@ impl<T> TopKWatch<T> {
 
 /// Exact incremental filtered + sorted collection backed by a 2-level Chunked Sorted Block Index.
 ///
-/// - Stores each `T` exactly once in an internal slot arena (`u32` indices inside sorted blocks).
+/// - Stores each `T` exactly once in an internal slot arena (`u32` indices inside sorted blocks,
+///   or inline `(S, u32)` pairs when constructed via [`Self::with_sort_key`]).
 /// - Guarantees deterministic total ordering by breaking comparator ties with `K: Ord`.
 /// - Supports `O(log N)` incremental updates and `O(1)` Top-K boundary pruning for watched views.
-pub struct Collection<T, K, IdFn, Cmp, Flt = AcceptAll> {
+pub struct Collection<T, K, IdFn, Cmp, Flt = AcceptAll, Sk = NoSortKey>
+where
+    Sk: SortKey<T, Cmp>,
+{
     get_id: IdFn,
     cmp: Cmp,
     filter: Flt,
+    sort_key: Sk,
     entries: Vec<Option<Entry<T, K>>>,
     free_slots: Vec<u32>,
     by_id: BTreeMap<K, u32>,
-    heads: Vec<u32>,
-    blocks: Vec<Vec<u32>>,
+    heads: Vec<Sk::IndexItem>,
+    blocks: Vec<Vec<Sk::IndexItem>>,
     indexed_len: usize,
     version: u64,
     next_rev: u64,
@@ -92,7 +273,7 @@ pub struct Collection<T, K, IdFn, Cmp, Flt = AcceptAll> {
     free_views: Vec<u32>,
 }
 
-impl<T, K, IdFn, Cmp> Collection<T, K, IdFn, Cmp, AcceptAll>
+impl<T, K, IdFn, Cmp> Collection<T, K, IdFn, Cmp, AcceptAll, NoSortKey>
 where
     K: Ord + Clone,
     IdFn: Fn(&T) -> K,
@@ -104,7 +285,7 @@ where
     }
 }
 
-impl<T, K, IdFn, Cmp, Flt> Collection<T, K, IdFn, Cmp, Flt>
+impl<T, K, IdFn, Cmp, Flt> Collection<T, K, IdFn, Cmp, Flt, NoSortKey>
 where
     K: Ord + Clone,
     IdFn: Fn(&T) -> K,
@@ -117,18 +298,7 @@ where
     }
 }
 
-impl<T, K, IdFn, Cmp, Flt> core::fmt::Debug for Collection<T, K, IdFn, Cmp, Flt> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Collection")
-            .field("len", &self.by_id.len())
-            .field("indexed_len", &self.indexed_len)
-            .field("blocks", &self.blocks.len())
-            .field("version", &self.version)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T, K, IdFn, Cmp, Flt> Collection<T, K, IdFn, Cmp, Flt>
+impl<T, K, IdFn, Cmp, Flt> Collection<T, K, IdFn, Cmp, Flt, NoSortKey>
 where
     K: Ord + Clone,
     IdFn: Fn(&T) -> K,
@@ -141,6 +311,7 @@ where
             get_id,
             cmp: compare,
             filter,
+            sort_key: NoSortKey,
             entries: Vec::new(),
             free_slots: Vec::new(),
             by_id: BTreeMap::new(),
@@ -155,6 +326,108 @@ where
         }
     }
 
+    /// Rebuilds the index under a new comparator and filter. A predicate panic leaves the old
+    /// ordering intact. Function-pointer or boxed predicates allow switching callback types.
+    pub fn set_ordering(&mut self, compare: Cmp, filter: Flt) {
+        let mut slots: Vec<_> = self
+            .by_id
+            .values()
+            .copied()
+            .filter(|&slot| filter.matches(&self.entry(slot).value))
+            .collect();
+        slots.sort_unstable_by(|&a, &b| {
+            let left = self.entry(a);
+            let right = self.entry(b);
+            compare(&left.value, &right.value).then_with(|| left.key.cmp(&right.key))
+        });
+        let n_blocks = slots.len().div_ceil(BLOCK_TARGET);
+        let mut blocks = Vec::with_capacity(n_blocks);
+        let mut heads = Vec::with_capacity(n_blocks);
+        for chunk in slots.chunks(BLOCK_TARGET) {
+            heads.push(chunk[0]);
+            let mut blk = Vec::with_capacity(BLOCK_MAX);
+            blk.extend_from_slice(chunk);
+            blocks.push(blk);
+        }
+        self.blocks = blocks;
+        self.heads = heads;
+        self.indexed_len = slots.len();
+        self.filter = filter;
+        self.cmp = compare;
+        self.version += 1;
+        self.mark_all_views_dirty();
+    }
+}
+
+impl<T, K, IdFn, S, SkFn> Collection<T, K, IdFn, BySortKey, AcceptAll, CachedSortKey<S, SkFn>>
+where
+    K: Ord + Clone,
+    IdFn: Fn(&T) -> K,
+    S: Ord + Copy,
+    SkFn: Fn(&T) -> S,
+{
+    /// Creates an unfiltered incremental collection that caches `S: Ord + Copy` inline alongside
+    /// each slot index in `heads` and `blocks`, eliminating random arena cache misses during
+    /// binary search.
+    pub const fn with_sort_key(get_id: IdFn, sort_key: SkFn) -> Self {
+        Self::with_sort_key_and_filter(get_id, sort_key, AcceptAll)
+    }
+}
+
+impl<T, K, IdFn, Flt, S, SkFn> Collection<T, K, IdFn, BySortKey, Flt, CachedSortKey<S, SkFn>>
+where
+    K: Ord + Clone,
+    IdFn: Fn(&T) -> K,
+    Flt: ItemFilter<T>,
+    S: Ord + Copy,
+    SkFn: Fn(&T) -> S,
+{
+    /// Creates a filtered incremental collection with inline cached sort keys.
+    pub const fn with_sort_key_and_filter(get_id: IdFn, sort_key: SkFn, filter: Flt) -> Self {
+        Self {
+            get_id,
+            cmp: BySortKey,
+            filter,
+            sort_key: CachedSortKey {
+                extract: sort_key,
+                _marker: PhantomData,
+            },
+            entries: Vec::new(),
+            free_slots: Vec::new(),
+            by_id: BTreeMap::new(),
+            heads: Vec::new(),
+            blocks: Vec::new(),
+            indexed_len: 0,
+            version: 0,
+            next_rev: 0,
+            views: Vec::new(),
+            view_gens: Vec::new(),
+            free_views: Vec::new(),
+        }
+    }
+}
+
+impl<T, K, IdFn, Cmp, Flt, Sk> core::fmt::Debug for Collection<T, K, IdFn, Cmp, Flt, Sk>
+where
+    Sk: SortKey<T, Cmp>,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Collection")
+            .field("len", &self.by_id.len())
+            .field("indexed_len", &self.indexed_len)
+            .field("blocks", &self.blocks.len())
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, K, IdFn, Cmp, Flt, Sk> Collection<T, K, IdFn, Cmp, Flt, Sk>
+where
+    K: Ord + Clone,
+    IdFn: Fn(&T) -> K,
+    Flt: ItemFilter<T>,
+    Sk: SortKey<T, Cmp>,
+{
     /// Total number of items stored (including items excluded by the collection filter).
     #[inline]
     pub fn len(&self) -> usize {
@@ -189,7 +462,7 @@ where
     /// Returns the item and its revision for detecting replacements during a detached edit.
     pub fn get_with_revision(&self, id: &K) -> Option<(&T, u64)> {
         let entry = self.entry(*self.by_id.get(id)?);
-        Some((&entry.value, entry.rev))
+        Some((&entry.value, entry.rev.get()))
     }
 
     /// Returns `true` if `id` is present in the collection.
@@ -201,8 +474,11 @@ where
     /// Iterates over all indexed items in exact deterministic sorted order.
     pub fn iter_sorted(&self) -> impl Iterator<Item = &T> {
         self.blocks.iter().flat_map(|blk| {
-            blk.iter()
-                .filter_map(|&slot| self.entries[slot as usize].as_ref().map(|e| &e.value))
+            blk.iter().filter_map(|&idx_item| {
+                self.entries[Sk::slot(idx_item) as usize]
+                    .as_ref()
+                    .map(|e| &e.value)
+            })
         })
     }
 
@@ -224,7 +500,7 @@ where
             let new_in = self.filter.matches(&item);
             let order = {
                 let entry = self.entry(slot);
-                (self.cmp)(&entry.value, &item)
+                self.sort_key.cmp_values(&self.cmp, &entry.value, &item)
             };
 
             if old_in {
@@ -235,37 +511,42 @@ where
                 if order == Ordering::Equal {
                     self.replace_entry_value(slot, item);
                 } else {
-                    let bi = self.find_block(slot);
-                    let old_pos = self.lower_bound(&self.blocks[bi], slot);
+                    let old_idx = self.index_item(slot);
+                    let bi = self.find_block(old_idx);
+                    let old_pos = self.lower_bound(&self.blocks[bi], old_idx);
                     self.replace_entry_value(slot, item);
+                    let new_idx = self.index_item(slot);
                     let fits_left = bi == 0
-                        || self.total_cmp_slots(
+                        || self.cmp_index_items(
                             *self.blocks[bi - 1].last().expect("non-empty block"),
-                            slot,
+                            new_idx,
                         ) == Ordering::Less;
                     let fits_right = bi + 1 == self.blocks.len()
-                        || self.total_cmp_slots(slot, self.heads[bi + 1]) == Ordering::Less;
+                        || self.cmp_index_items(new_idx, self.heads[bi + 1]) == Ordering::Less;
                     if fits_left && fits_right {
+                        self.blocks[bi][old_pos] = new_idx;
                         if order == Ordering::Greater {
-                            let new_pos = self.lower_bound(&self.blocks[bi][..old_pos], slot);
+                            let new_pos = self.lower_bound(&self.blocks[bi][..old_pos], new_idx);
                             self.blocks[bi][new_pos..=old_pos].rotate_right(1);
                         } else {
-                            let rel = self.lower_bound(&self.blocks[bi][old_pos + 1..], slot);
+                            let rel = self.lower_bound(&self.blocks[bi][old_pos + 1..], new_idx);
                             let new_pos = old_pos + rel;
                             self.blocks[bi][old_pos..=new_pos].rotate_left(1);
                         }
                         self.heads[bi] = self.blocks[bi][0];
                     } else {
                         self.remove_at(bi, old_pos);
-                        self.index_insert(slot);
+                        self.index_insert(new_idx);
                     }
                 }
             } else if old_in {
-                self.index_remove(slot);
+                let old_idx = self.index_item(slot);
+                self.index_remove(old_idx);
                 self.replace_entry_value(slot, item);
             } else if new_in {
                 self.replace_entry_value(slot, item);
-                self.index_insert(slot);
+                let new_idx = self.index_item(slot);
+                self.index_insert(new_idx);
             } else {
                 self.replace_entry_value(slot, item);
             }
@@ -281,7 +562,8 @@ where
         let slot = self.alloc_slot(id.clone(), item);
         self.by_id.insert(id, slot);
         if new_in {
-            self.index_insert(slot);
+            let new_idx = self.index_item(slot);
+            self.index_insert(new_idx);
         }
         self.version += 1;
         if new_in {
@@ -305,24 +587,47 @@ where
         };
 
         if self.by_id.is_empty() {
+            let (lower_bound, _) = iter.size_hint();
+            self.entries.reserve(lower_bound.saturating_add(2));
             for item in core::iter::once(first)
                 .chain(core::iter::once(second))
                 .chain(iter)
             {
                 let id = (self.get_id)(&item);
-                if let Some(&slot) = self.by_id.get(&id) {
-                    self.replace_entry_value(slot, item);
-                } else {
-                    let slot = self.alloc_slot(id.clone(), item);
-                    self.by_id.insert(id, slot);
+                match self.by_id.entry(id) {
+                    MapEntry::Occupied(occ) => {
+                        let slot = *occ.get();
+                        replace_entry_value_parts(
+                            &mut self.entries,
+                            &mut self.next_rev,
+                            slot,
+                            item,
+                        );
+                    }
+                    MapEntry::Vacant(vac) => {
+                        let key = vac.key().clone();
+                        let slot = alloc_slot_parts(
+                            &mut self.entries,
+                            &mut self.free_slots,
+                            &mut self.next_rev,
+                            key,
+                            item,
+                        );
+                        vac.insert(slot);
+                    }
                 }
             }
 
-            let mut indexed: Vec<u32> = self
+            let mut indexed: Vec<Sk::IndexItem> = self
                 .by_id
                 .values()
                 .copied()
-                .filter(|&slot| self.filter.matches(&self.entry(slot).value))
+                .filter_map(|slot| {
+                    let val = &self.entry(slot).value;
+                    self.filter
+                        .matches(val)
+                        .then(|| self.sort_key.make_item(val, slot))
+                })
                 .collect();
 
             if !indexed.is_empty() {
@@ -345,7 +650,8 @@ where
                 let old_in = self.filter.matches(&self.entry(slot).value);
                 let new_in = self.filter.matches(&item);
                 let order = if old_in && new_in {
-                    (self.cmp)(&self.entry(slot).value, &item)
+                    self.sort_key
+                        .cmp_values(&self.cmp, &self.entry(slot).value, &item)
                 } else {
                     Ordering::Equal
                 };
@@ -356,17 +662,21 @@ where
                     if order == Ordering::Equal {
                         self.replace_entry_value(slot, item);
                     } else {
-                        self.index_remove(slot);
+                        let old_idx = self.index_item(slot);
+                        self.index_remove(old_idx);
                         self.replace_entry_value(slot, item);
-                        self.index_insert(slot);
+                        let new_idx = self.index_item(slot);
+                        self.index_insert(new_idx);
                     }
                 } else {
                     if old_in {
-                        self.index_remove(slot);
+                        let old_idx = self.index_item(slot);
+                        self.index_remove(old_idx);
                     }
                     self.replace_entry_value(slot, item);
                     if new_in {
-                        self.index_insert(slot);
+                        let new_idx = self.index_item(slot);
+                        self.index_insert(new_idx);
                     }
                 }
                 if !all_dirty && new_in {
@@ -380,7 +690,8 @@ where
                 let slot = self.alloc_slot(id.clone(), item);
                 self.by_id.insert(id, slot);
                 if new_in {
-                    self.index_insert(slot);
+                    let new_idx = self.index_item(slot);
+                    self.index_insert(new_idx);
                     if !all_dirty {
                         self.mark_views_after(slot, true);
                         all_dirty = self.views.iter().flatten().all(|v| v.dirty || v.k == 0);
@@ -415,7 +726,8 @@ where
         let new_in = self.filter.matches(&next);
         if old_in {
             self.mark_views_before(slot, true);
-            self.index_remove(slot);
+            let old_idx = self.index_item(slot);
+            self.index_remove(old_idx);
         }
         self.by_id.remove(id);
         self.free_slot(slot);
@@ -423,18 +735,21 @@ where
         let (target_slot, displaced_in) = if let Some(&disp_slot) = self.by_id.get(&next_id) {
             let disp_in = self.filter.matches(&self.entry(disp_slot).value);
             if disp_in {
-                self.index_remove(disp_slot);
+                let disp_idx = self.index_item(disp_slot);
+                self.index_remove(disp_idx);
             }
             self.replace_entry_value(disp_slot, next);
             if new_in {
-                self.index_insert(disp_slot);
+                let new_idx = self.index_item(disp_slot);
+                self.index_insert(new_idx);
             }
             (disp_slot, disp_in)
         } else {
             let new_slot = self.alloc_slot(next_id.clone(), next);
             self.by_id.insert(next_id, new_slot);
             if new_in {
-                self.index_insert(new_slot);
+                let new_idx = self.index_item(new_slot);
+                self.index_insert(new_idx);
             }
             (new_slot, false)
         };
@@ -462,17 +777,21 @@ where
         let old_in = self.filter.matches(&self.entry(slot).value);
         if old_in {
             self.mark_views_before(slot, true);
-            self.index_remove(slot);
+            let old_idx = self.index_item(slot);
+            self.index_remove(old_idx);
         }
 
-        self.next_rev += 1;
-        let rev = self.next_rev;
+        let rev = next_nonzero_rev(&mut self.next_rev);
         // Re-index the entry if `mutator` or `get_id` panics so `by_id` and `blocks` stay in sync.
         let mut guard = DropGuard::new(self, |col| {
-            if let Some(entry) = col.entries.get(slot as usize).and_then(Option::as_ref)
-                && col.filter.matches(&entry.value)
-            {
-                col.index_insert(slot);
+            let idx_item = col
+                .entries
+                .get(slot as usize)
+                .and_then(Option::as_ref)
+                .filter(|entry| col.filter.matches(&entry.value))
+                .map(|entry| col.sort_key.make_item(&entry.value, slot));
+            if let Some(idx_item) = idx_item {
+                col.index_insert(idx_item);
             }
             col.version += 1;
             col.mark_all_views_dirty();
@@ -491,7 +810,8 @@ where
         let new_in = this.filter.matches(&this.entry(slot).value);
         if &next_id == id {
             if new_in {
-                this.index_insert(slot);
+                let new_idx = this.index_item(slot);
+                this.index_insert(new_idx);
             }
             this.version += 1;
             if new_in {
@@ -505,7 +825,8 @@ where
         let displaced_in = if let Some(disp_slot) = this.by_id.insert(next_id.clone(), slot) {
             let disp_in = this.filter.matches(&this.entry(disp_slot).value);
             if disp_in {
-                this.index_remove(disp_slot);
+                let disp_idx = this.index_item(disp_slot);
+                this.index_remove(disp_idx);
             }
             this.free_slot(disp_slot);
             disp_in
@@ -516,7 +837,8 @@ where
             entry.key = next_id;
         }
         if new_in {
-            this.index_insert(slot);
+            let new_idx = this.index_item(slot);
+            this.index_insert(new_idx);
         }
         this.version += 1;
         if displaced_in {
@@ -533,7 +855,8 @@ where
         let old_in = self.filter.matches(&self.entry(slot).value);
         if old_in {
             self.mark_views_before(slot, true);
-            self.index_remove(slot);
+            let old_idx = self.index_item(slot);
+            self.index_remove(old_idx);
         }
         let removed = self.free_slot(slot);
         self.version += 1;
@@ -574,7 +897,7 @@ where
             out.extend(
                 block[offset..offset + take]
                     .iter()
-                    .map(|&slot| &self.entry(slot).value),
+                    .map(|&idx_item| &self.entry(Sk::slot(idx_item)).value),
             );
             if out.len() == limit {
                 break;
@@ -605,14 +928,13 @@ where
             .get(index)
             .map_or(&[][..], Vec::as_slice)
             .iter()
-            .map(|&slot| &self.entry(slot).value)
+            .map(|&idx_item| &self.entry(Sk::slot(idx_item)).value)
     }
 
     /// Replaces the rows and ordering while preserving registered view handles.
     pub fn replace_contents(&mut self, mut next: Self) -> Self {
         for entry in next.entries.iter_mut().flatten() {
-            self.next_rev += 1;
-            entry.rev = self.next_rev;
+            entry.rev = next_nonzero_rev(&mut self.next_rev);
         }
         next.next_rev = self.next_rev;
         next.version = self.version + 1;
@@ -621,29 +943,6 @@ where
         next.free_views = core::mem::take(&mut self.free_views);
         next.mark_all_views_dirty();
         core::mem::replace(self, next)
-    }
-
-    /// Rebuilds the index under a new comparator and filter. A predicate panic leaves the old
-    /// ordering intact. Function-pointer or boxed predicates allow switching callback types.
-    pub fn set_ordering(&mut self, compare: Cmp, filter: Flt) {
-        let mut slots: Vec<_> = self
-            .by_id
-            .values()
-            .copied()
-            .filter(|&slot| filter.matches(&self.entry(slot).value))
-            .collect();
-        slots.sort_unstable_by(|&a, &b| {
-            let left = self.entry(a);
-            let right = self.entry(b);
-            compare(&left.value, &right.value).then_with(|| left.key.cmp(&right.key))
-        });
-        self.blocks = slots.chunks(BLOCK_TARGET).map(<[u32]>::to_vec).collect();
-        self.heads = self.blocks.iter().map(|b| b[0]).collect();
-        self.indexed_len = slots.len();
-        self.filter = filter;
-        self.cmp = compare;
-        self.version += 1;
-        self.mark_all_views_dirty();
     }
 
     /// Extracts cloned copies of the top `k` indexed items in `O(k)`.
@@ -664,8 +963,8 @@ where
         }
         let mut out = Vec::with_capacity(k.min(self.indexed_len));
         'outer: for blk in &self.blocks {
-            for &slot in blk {
-                let item = &self.entry(slot).value;
+            for &idx_item in blk {
+                let item = &self.entry(Sk::slot(idx_item)).value;
                 if pred(item) {
                     out.push(item);
                     if out.len() >= k {
@@ -812,12 +1111,31 @@ where
             .collect()
     }
 
+    /// Maps each currently materialized item of a Top-K view directly into a single `Vec`.
+    pub fn view_mapped<U, F>(&self, id: TopKViewId, mut f: F) -> Vec<U>
+    where
+        F: FnMut(&T) -> U,
+    {
+        let Some(view) = self.get_view(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(view.slots.len());
+        for &(slot, rev) in &view.slots {
+            if let Some(e) = self.entries.get(slot as usize).and_then(Option::as_ref)
+                && e.rev == rev
+            {
+                out.push(f(&e.value));
+            }
+        }
+        out
+    }
+
     /// Returns cloned copies of the currently materialized items of a Top-K view.
     pub fn view_cloned(&self, id: TopKViewId) -> Vec<T>
     where
         T: Clone,
     {
-        self.view_items(id).into_iter().cloned().collect()
+        self.view_mapped(id, T::clone)
     }
 
     /// Number of currently active Top-K views.
@@ -845,31 +1163,23 @@ where
             .filter(|v| v.generation == id.generation)
     }
 
+    #[inline]
+    fn index_item(&self, slot: u32) -> Sk::IndexItem {
+        self.sort_key.make_item(&self.entry(slot).value, slot)
+    }
+
     fn alloc_slot(&mut self, key: K, value: T) -> u32 {
-        self.next_rev += 1;
-        let entry = Entry {
+        alloc_slot_parts(
+            &mut self.entries,
+            &mut self.free_slots,
+            &mut self.next_rev,
             key,
             value,
-            rev: self.next_rev,
-        };
-        if let Some(slot) = self.free_slots.pop() {
-            self.entries[slot as usize] = Some(entry);
-            slot
-        } else {
-            let slot = self.entries.len() as u32;
-            self.entries.push(Some(entry));
-            slot
-        }
+        )
     }
 
     fn replace_entry_value(&mut self, slot: u32, value: T) {
-        self.next_rev += 1;
-        let rev = self.next_rev;
-        let entry = self.entries[slot as usize]
-            .as_mut()
-            .expect("replacing live slot");
-        entry.value = value;
-        entry.rev = rev;
+        replace_entry_value_parts(&mut self.entries, &mut self.next_rev, slot, value);
     }
 
     fn free_slot(&mut self, slot: u32) -> Option<Entry<T, K>> {
@@ -881,21 +1191,27 @@ where
     }
 
     #[inline]
-    fn total_cmp_slots(&self, a: u32, b: u32) -> Ordering {
-        if a == b {
-            return Ordering::Equal;
-        }
-        let ea = self.entry(a);
-        let eb = self.entry(b);
-        (self.cmp)(&ea.value, &eb.value).then_with(|| ea.key.cmp(&eb.key))
+    fn cmp_index_items(&self, a: Sk::IndexItem, b: Sk::IndexItem) -> Ordering {
+        self.sort_key.cmp_index_items(
+            a,
+            b,
+            |sa, sb| {
+                let ea = self.entry(sa);
+                let eb = self.entry(sb);
+                self.sort_key
+                    .cmp_values(&self.cmp, &ea.value, &eb.value)
+                    .then_with(|| ea.key.cmp(&eb.key))
+            },
+            |sa, sb| self.entry(sa).key.cmp(&self.entry(sb).key),
+        )
     }
 
-    fn find_block(&self, slot: u32) -> usize {
+    fn find_block(&self, item: Sk::IndexItem) -> usize {
         let mut lo = 0usize;
         let mut hi = self.heads.len();
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1);
-            if self.total_cmp_slots(self.heads[mid], slot) == Ordering::Greater {
+            if self.cmp_index_items(self.heads[mid], item) == Ordering::Greater {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -904,12 +1220,12 @@ where
         lo.saturating_sub(1)
     }
 
-    fn lower_bound(&self, blk: &[u32], slot: u32) -> usize {
+    fn lower_bound(&self, blk: &[Sk::IndexItem], item: Sk::IndexItem) -> usize {
         let mut lo = 0usize;
         let mut hi = blk.len();
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1);
-            if self.total_cmp_slots(blk[mid], slot) == Ordering::Less {
+            if self.cmp_index_items(blk[mid], item) == Ordering::Less {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -918,45 +1234,47 @@ where
         lo
     }
 
-    fn index_insert(&mut self, slot: u32) {
+    fn index_insert(&mut self, item: Sk::IndexItem) {
         if self.blocks.is_empty() {
-            let mut blk = Vec::with_capacity(BLOCK_TARGET);
-            blk.push(slot);
+            let mut blk = Vec::with_capacity(BLOCK_MAX);
+            blk.push(item);
             self.blocks.push(blk);
-            self.heads.push(slot);
+            self.heads.push(item);
             self.indexed_len += 1;
             return;
         }
 
-        let bi = self.find_block(slot);
-        let pos = self.lower_bound(&self.blocks[bi], slot);
+        let bi = self.find_block(item);
+        let pos = self.lower_bound(&self.blocks[bi], item);
         let blk = &mut self.blocks[bi];
         if pos == blk.len() {
-            blk.push(slot);
+            blk.push(item);
         } else {
-            blk.insert(pos, slot);
+            blk.insert(pos, item);
         }
         if pos == 0 {
-            self.heads[bi] = slot;
+            self.heads[bi] = item;
         }
         self.indexed_len += 1;
 
         if self.blocks[bi].len() > BLOCK_MAX {
             let split_at = self.blocks[bi].len() >> 1;
-            let right = self.blocks[bi].split_off(split_at);
+            let mut right = Vec::with_capacity(BLOCK_MAX);
+            right.extend_from_slice(&self.blocks[bi][split_at..]);
+            self.blocks[bi].truncate(split_at);
             let right_head = right[0];
             self.blocks.insert(bi + 1, right);
             self.heads.insert(bi + 1, right_head);
         }
     }
 
-    fn index_remove(&mut self, slot: u32) {
+    fn index_remove(&mut self, item: Sk::IndexItem) {
         if self.blocks.is_empty() {
             return;
         }
-        let bi = self.find_block(slot);
-        let pos = self.lower_bound(&self.blocks[bi], slot);
-        if pos >= self.blocks[bi].len() || self.blocks[bi][pos] != slot {
+        let bi = self.find_block(item);
+        let pos = self.lower_bound(&self.blocks[bi], item);
+        if pos >= self.blocks[bi].len() || Sk::slot(self.blocks[bi][pos]) != Sk::slot(item) {
             return;
         }
         self.remove_at(bi, pos);
@@ -993,27 +1311,46 @@ where
         }
     }
 
-    fn build_bulk_index(&mut self, slots: &mut [u32]) {
+    fn build_bulk_index(&mut self, items: &mut [Sk::IndexItem]) {
         let entries = &self.entries;
         let cmp = &self.cmp;
-        slots.sort_unstable_by(|&a, &b| {
-            let ea = entries[a as usize].as_ref().expect("bulk slot occupied");
-            let eb = entries[b as usize].as_ref().expect("bulk slot occupied");
-            (cmp)(&ea.value, &eb.value).then_with(|| ea.key.cmp(&eb.key))
+        let sort_key = &self.sort_key;
+        items.sort_unstable_by(|&a, &b| {
+            sort_key.cmp_index_items(
+                a,
+                b,
+                |sa, sb| {
+                    let ea = entries[sa as usize].as_ref().expect("bulk slot occupied");
+                    let eb = entries[sb as usize].as_ref().expect("bulk slot occupied");
+                    sort_key
+                        .cmp_values(cmp, &ea.value, &eb.value)
+                        .then_with(|| ea.key.cmp(&eb.key))
+                },
+                |sa, sb| {
+                    let ea = entries[sa as usize].as_ref().expect("bulk slot occupied");
+                    let eb = entries[sb as usize].as_ref().expect("bulk slot occupied");
+                    ea.key.cmp(&eb.key)
+                },
+            )
         });
 
-        for chunk in slots.chunks(BLOCK_TARGET) {
+        let n_blocks = items.len().div_ceil(BLOCK_TARGET);
+        self.heads.reserve(n_blocks);
+        self.blocks.reserve(n_blocks);
+        for chunk in items.chunks(BLOCK_TARGET) {
             self.heads.push(chunk[0]);
-            self.blocks.push(chunk.to_vec());
+            let mut blk = Vec::with_capacity(BLOCK_MAX);
+            blk.extend_from_slice(chunk);
+            self.blocks.push(blk);
         }
-        self.indexed_len = slots.len();
+        self.indexed_len = items.len();
     }
 
     fn extract_slots(
         &self,
         k: usize,
         extra_filter: Option<&dyn Fn(&T) -> bool>,
-    ) -> Vec<(u32, u64)> {
+    ) -> Vec<(u32, NonZeroU64)> {
         if k == 0 || self.indexed_len == 0 {
             return Vec::new();
         }
@@ -1025,14 +1362,16 @@ where
                         break;
                     }
                     let take = blk.len().min(k - out.len());
-                    for &slot in &blk[..take] {
+                    for &idx_item in &blk[..take] {
+                        let slot = Sk::slot(idx_item);
                         out.push((slot, self.entry(slot).rev));
                     }
                 }
             }
             Some(ef) => {
                 'outer: for blk in &self.blocks {
-                    for &slot in blk {
+                    for &idx_item in blk {
+                        let slot = Sk::slot(idx_item);
                         let e = self.entry(slot);
                         if ef(&e.value) {
                             out.push((slot, e.rev));
@@ -1054,6 +1393,7 @@ where
         }
         let entries = &self.entries;
         let cmp = &self.cmp;
+        let sort_key = &self.sort_key;
         let old_entry = entries[slot as usize].as_ref().expect("live old slot");
 
         for view_opt in &mut self.views {
@@ -1079,7 +1419,8 @@ where
                 view.dirty = true;
                 continue;
             };
-            let ord = (cmp)(&old_entry.value, &boundary_entry.value)
+            let ord = sort_key
+                .cmp_values(cmp, &old_entry.value, &boundary_entry.value)
                 .then_with(|| old_entry.key.cmp(&boundary_entry.key));
             if ord != Ordering::Greater {
                 view.dirty = true;
@@ -1094,6 +1435,7 @@ where
         }
         let entries = &self.entries;
         let cmp = &self.cmp;
+        let sort_key = &self.sort_key;
         let new_entry = entries[slot as usize].as_ref().expect("live new slot");
 
         for view_opt in &mut self.views {
@@ -1119,7 +1461,8 @@ where
                 view.dirty = true;
                 continue;
             };
-            let ord = (cmp)(&new_entry.value, &boundary_entry.value)
+            let ord = sort_key
+                .cmp_values(cmp, &new_entry.value, &boundary_entry.value)
                 .then_with(|| new_entry.key.cmp(&boundary_entry.key));
             if ord != Ordering::Greater {
                 view.dirty = true;

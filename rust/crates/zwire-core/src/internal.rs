@@ -140,6 +140,16 @@ pub fn strip_layer_intents(scope: &Scope, id: NodeId, layer_seq: u64) {
     scope.strip_layer_intents_impl(id, layer_seq);
 }
 
+/// Atomically captures `(base_val, base_ver, eff_val, eff_ver)` and optionally strips all
+/// optimistic intents belonging to `remove_layer` in a single borrow.
+pub fn snapshot_and_strip_layer(
+    scope: &Scope,
+    id: NodeId,
+    remove_layer: Option<u64>,
+) -> Option<(AnyVal, u64, AnyVal, u64)> {
+    scope.snapshot_and_strip_layer_impl(id, remove_layer)
+}
+
 /// Re-folds an atom's committed base through all active optimistic intents and propagates any
 /// effective change.
 pub fn recompute_atom_effective_value(scope: &Scope, id: NodeId) -> Result<(), CoreError> {
@@ -255,6 +265,11 @@ pub fn pop_write_capture(scope: &Scope, token: u64) {
 /// the top capture.
 pub fn should_forward_captured_write(scope: &Scope) -> bool {
     scope.should_forward_captured_write_impl()
+}
+
+/// Returns `true` if there is any active write capture or instrumentation `on_write` listener.
+pub fn has_write_listeners(scope: &Scope) -> bool {
+    scope.has_write_listeners_impl()
 }
 
 /// Forwards a buffered write capture to outer captures / base instrumentation after `settle()`

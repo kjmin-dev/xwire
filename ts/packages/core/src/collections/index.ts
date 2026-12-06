@@ -494,6 +494,7 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
       },
     });
     this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
+    this._scope._hasExt = true;
     this._c = col;
     this._k = k;
     this._fl = fl;

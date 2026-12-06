@@ -10,6 +10,7 @@
 //! cargo bench -p zwire --bench engine_bench -- --quick
 //! ```
 
+use core::cmp::Reverse;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -200,6 +201,54 @@ fn bench_collection_top_k(quick: bool) {
     });
 }
 
+fn bench_pure_collection_top_k(quick: bool) {
+    let scope = Scope::new();
+    let rows_n = if quick { 5_000u32 } else { 50_000u32 };
+    let col = PureReactiveCollection::with_filter(
+        &scope,
+        |r: &Row| r.id,
+        |r: &Row| Reverse(r.score),
+        |r| r.active && r.score >= 700,
+    );
+    let mut seed = 0x1234_5678u32;
+    let mut next_u32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    col.upsert_many((0..rows_n).map(|id| {
+        let r = next_u32();
+        Row {
+            id,
+            score: i32::try_from(r % 1_000).unwrap_or(0),
+            active: (r & 1) == 0,
+        }
+    }));
+    let top50 = col.top_k_signal(50);
+    let _sub = scope.subscribe(top50, |rows| {
+        black_box(rows.len());
+    });
+    black_box(scope.with(top50, Vec::len));
+
+    let iters = if quick { 1_000 } else { 50_000 };
+    let label = if quick {
+        "B5b PureReactiveCollection 5k upsert + Top-50"
+    } else {
+        "B5b PureReactiveCollection 50k upsert + Top-50"
+    };
+    run_timed(label, iters, |_| {
+        let id = next_u32() % rows_n;
+        let score = i32::try_from(next_u32() % 1_000).unwrap_or(0);
+        col.upsert(Row {
+            id,
+            score,
+            active: true,
+        });
+        black_box(scope.with(top50, Vec::len));
+    });
+}
+
 fn bench_wire_json_roundtrip(quick: bool) {
     let payload = r#"{"count":42,"enabled":true,"tags":["fast","zero-dep","no-std"],"user":"Ada"}"#;
     let iters = if quick { 1_000 } else { 50_000 };
@@ -222,5 +271,6 @@ fn main() {
     bench_sync_scope_contention(quick);
     bench_optimistic_rebase(quick);
     bench_collection_top_k(quick);
+    bench_pure_collection_top_k(quick);
     bench_wire_json_roundtrip(quick);
 }

@@ -283,11 +283,12 @@ The runtime crates support `no_std` with `alloc`; `SyncScope` requires the `sync
 
 ## 10. `zwire-collections`
 
-- **`Collection<T, K, Cmp, Flt>`:** Standalone 2-level Chunked B-Tree (`BLOCK_TARGET = 128`, single-copy slot arena — zero `T: Clone` required).
-  - Constructors: `Collection::new(get_id, compare)` (using `AcceptAll` filter), `Collection::with_filter(get_id, compare, filter)` (`ItemFilter`)
+- **`Collection<T, K, Cmp, Flt, Sk = NoSortKey>`:** Standalone 2-level Chunked B-Tree (`BLOCK_TARGET = 128`, single-copy slot arena with `NonZeroU64` revision niche — zero `T: Clone` required).
+  - Constructors: `Collection::new(get_id, compare)` (using `AcceptAll` filter), `Collection::with_filter(get_id, compare, filter)` (`ItemFilter`), `Collection::with_sort_key(get_id, sort_key)` / `Collection::with_sort_key_and_filter(get_id, sort_key, filter)` (inline `SortKey` strategy: `NoSortKey`, `CachedSortKey`, `BySortKey`)
   - Mutations: `insert`, `upsert`, `upsert_many`, `update_in_place`, `delete`, `clear`
   - `range(offset, limit)` borrows a sorted window and skips complete blocks. `iter_sorted()` traverses the index. `set_ordering(compare, filter)` installs new predicates and preserves view handles.
-  - Queries & incremental views: `get`, `contains_key`, `len`, `indexed_len`, `top_k(k)`, `watch_top_k(k) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `view_items(id)`
+  - Queries & incremental views: `get`, `contains_key`, `len`, `indexed_len`, `top_k(k)`, `watch_top_k(k) -> TopKViewId`, `unwatch_top_k(id)`, `sync_view(id)`, `view_items(id)`, `view_mapped(id, f)`
+- **`KeyedCollection<T, K, S, IdFn, SkFn, Flt = AcceptAll>`:** `BTreeSet<(S, K, u32)>`-backed incremental collection for pure `Ord + Copy` sort keys with `O(1)` Top-K boundary pruning (`new`, `with_filter`, `from_parts`, `upsert`, `upsert_many`, `delete`, `clear`, `get`, `contains_key`, `len`, `is_empty`, `indexed_len`, `top_k`, `top_k_refs`, `watch_top_k`, `unwatch_top_k`, `sync_view`, `view_mapped`, `view_items`, `view_cloned`).
 
 With the facade's `sync` and `collections` features, `SyncReactiveCollection::new(&scope, id, compare)` supports multi-writer updates, filtered queries, `top_k_signal(k)` and `range_signal(offset, limit)`. Edits copy the key index and share row payloads. The sorted index breaks ties by key.
 
@@ -315,6 +316,7 @@ With the facade's `sync` and `collections` features, `SyncReactiveCollection::ne
 - **`ReactiveCollection<T, K>`:** Bridges `zwire-collections` + `zwire-core` via `Scope`'s `_flushHooks` slot, exposing reactive `col.top_k_signal(k)` with 1x/batch coalesced materialization and STM `Draft` compatibility.
 - `ReactiveCollection` also exposes `get_range`, `range_signal`, `iter_sorted`, `len_signal`, `indexed_len_signal`, `get_signal`, `has_signal`, and `set_ordering`. Reactive reconfiguration accepts new closure types. Index policy callbacks run against detached values. A competing callback write wins, and `try_upsert`, `try_upsert_many`, or `set_ordering` returns false for the superseded edit.
 - `TransactionalCollection::edit(|rows: &mut RowEdit<_, _>| ...)` and `optimistic(&mut layer, |rows| ...)` support grouped row upserts, updates and deletions. A draft intercepts `edit` within `draft.run`. Each edit clones the row map once, and each optimistic callback reruns on authoritative changes.
+- **`PureReactiveCollection<T, K, S, IdFn, SkFn, Flt = AcceptAll>`:** High-frequency reactive collection backed directly by `KeyedCollection` for pure non-reentrant `id`, `sort_key`, and `filter` closures (`new`, `with_filter`, `from_parts`, `upsert`, `upsert_many`, `delete`, `clear`, `get`, `contains_key`, `len`, `is_empty`, `indexed_len`, `get_top_k`, `top_k_signal`, `dispose_top_k_signal`), releasing internal borrows before notifying `Scope`.
 - **`zwire::prelude::*`:** Ergonomic re-export of all enabled crates' primary types and functions.
 
 ---

@@ -126,17 +126,10 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
     }
 
     pub(super) fn materialize(&self, view: TopKViewId, refresh: bool) -> Option<Vec<T>> {
-        let values: Vec<_> = {
-            let mut col = self.data.borrow_mut();
-            if refresh && !col.sync_view(view) {
-                return None;
-            }
-            col.view_items(view)
-                .into_iter()
-                .map(|r| Rc::clone(&r.item))
-                .collect()
-        };
-        Some(values.into_iter().map(|r| (*r).clone()).collect())
+        if refresh && !self.data.borrow_mut().sync_view(view) {
+            return None;
+        }
+        Some(self.data.borrow().view_mapped(view, |r| (*r.item).clone()))
     }
 
     fn snapshot(&self) -> BTreeMap<K, Row<T, K>> {
@@ -200,25 +193,34 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         RankGap::Between(low, high)
     }
 
+    #[inline]
+    fn assign_single_gap_rank(low: u128, high: u128) -> Option<u128> {
+        let gap = high.checked_sub(low)?;
+        if gap < 2 {
+            return None;
+        }
+        let half = gap / 2;
+        let stride = (1u128 << 64).min(half);
+        let r = if low == 0 && high == u128::MAX {
+            half
+        } else if low == 0 {
+            high - stride
+        } else if high == u128::MAX {
+            low + stride
+        } else {
+            low + half
+        };
+        Some(r)
+    }
+
     fn assign_gap_ranks(low: u128, high: u128, count: usize) -> Option<Vec<u128>> {
+        if count == 1 {
+            return Self::assign_single_gap_rank(low, high).map(|r| alloc::vec![r]);
+        }
         let gap = high.checked_sub(low)?;
         let slots = (count as u128) + 1;
         if gap < slots {
             return None;
-        }
-        if count == 1 {
-            let half = gap / 2;
-            let stride = (1u128 << 64).min(half);
-            let r = if low == 0 && high == u128::MAX {
-                half
-            } else if low == 0 {
-                high - stride
-            } else if high == u128::MAX {
-                low + stride
-            } else {
-                low + half
-            };
-            return Some(alloc::vec![r]);
         }
         let step = gap / slots;
         let mut out = Vec::with_capacity(count);
@@ -231,9 +233,7 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
     fn rank(&self, row: &Row<T, K>, compare: &Compare<T>, version: u64) -> Option<u128> {
         match self.rank_gap(row, compare, version) {
             RankGap::Existing(r) => Some(r),
-            RankGap::Between(low, high) => {
-                Self::assign_gap_ranks(low, high, 1).and_then(|v| v.into_iter().next())
-            }
+            RankGap::Between(low, high) => Self::assign_single_gap_rank(low, high),
             RankGap::Stale => None,
         }
     }
@@ -258,7 +258,8 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         item: T,
         old_id: Option<&K>,
         version: u64,
-    ) -> Option<(RowDelta<T, K>, bool)> {
+        need_delta: bool,
+    ) -> Option<(Option<RowDelta<T, K>>, bool)> {
         let (cmp, filter) = self.order.borrow().clone();
         let mut row = Row {
             id: (self.id)(&item),
@@ -279,15 +280,22 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         }
         if let Some(rank) = rank {
             row.rank = rank;
-            let (old_target, old_migrated) = {
-                let col = self.data.borrow();
-                let old_t = col.get(&row.id).cloned();
-                let old_m = old_id
-                    .filter(|&o| o != &row.id)
-                    .and_then(|o| col.get(o).cloned());
-                (old_t, old_m)
+            let delta = if need_delta {
+                let (old_target, old_migrated) = {
+                    let col = self.data.borrow();
+                    let old_t = col.get(&row.id).cloned();
+                    let old_m = old_id
+                        .filter(|&o| o != &row.id)
+                        .and_then(|o| col.get(o).cloned());
+                    (old_t, old_m)
+                };
+                Some(RowDelta {
+                    old: old_migrated.or(old_target),
+                    new: Some(row.clone()),
+                })
+            } else {
+                None
             };
-            let new_meta = row.clone();
             let mut col = self.data.borrow_mut();
             let removed = if let Some(old) = old_id
                 && old != &row.id
@@ -299,20 +307,21 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
             col.upsert(row);
             drop(col);
             drop(removed);
-            Some((
-                RowDelta {
-                    old: old_migrated.or(old_target),
-                    new: Some(new_meta),
-                },
-                false,
-            ))
+            Some((delta, false))
         } else {
             // Repeated insertions between the same neighbors can exhaust their numeric gap.
             let mut rows = self.snapshot();
-            let old_row = old_id
-                .and_then(|old| rows.remove(old))
-                .or_else(|| rows.get(&row.id).cloned());
-            let new_meta = row.clone();
+            let old_row = if need_delta {
+                old_id
+                    .and_then(|old| rows.remove(old))
+                    .or_else(|| rows.get(&row.id).cloned())
+            } else {
+                if let Some(old) = old_id {
+                    rows.remove(old);
+                }
+                None
+            };
+            let new_meta = need_delta.then(|| row.clone());
             rows.insert(row.id.clone(), row);
             let next = Self::sorted(rows, &cmp);
             if self.data.borrow().version() != version {
@@ -320,13 +329,11 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
             }
             let previous = self.data.borrow_mut().replace_contents(next);
             drop(previous);
-            Some((
-                RowDelta {
-                    old: old_row,
-                    new: Some(new_meta),
-                },
-                true,
-            ))
+            let delta = need_delta.then(|| RowDelta {
+                old: old_row,
+                new: new_meta,
+            });
+            Some((delta, true))
         }
     }
 
@@ -406,7 +413,15 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
                         {
                             i += 1;
                         }
-                        if let Some(ranks) = Self::assign_gap_ranks(low, high, i - start) {
+                        let run = i - start;
+                        if run == 1 {
+                            if let Some(r) = Self::assign_single_gap_rank(low, high) {
+                                indexed_rows[gaps[start].0].rank = r;
+                            } else {
+                                needs_rebuild = true;
+                                break;
+                            }
+                        } else if let Some(ranks) = Self::assign_gap_ranks(low, high, run) {
                             for (slot, r) in gaps[start..i].iter().zip(ranks) {
                                 indexed_rows[slot.0].rank = r;
                             }

@@ -500,3 +500,163 @@ fn same_block_moves_and_upsert_many_preserve_order_and_top_k_pruning() {
     let top_ids: Vec<u32> = col.view_items(top5).into_iter().map(|r| r.id).collect();
     assert_eq!(top_ids, vec![0, 250, 1, 2, 3]);
 }
+
+#[test]
+fn with_sort_key_parity_ties_moves_and_view_mapped() {
+    let mut col = Collection::with_sort_key_and_filter(
+        |r: &Row| r.id,
+        |r: &Row| core::cmp::Reverse(r.score),
+        |r: &Row| r.active,
+    );
+    let mut oracle: BTreeMap<u32, Row> = BTreeMap::new();
+
+    let initial: Vec<Row> = (0..400u32)
+        .map(|i| Row {
+            id: i,
+            score: i32::try_from(i % 25).unwrap(),
+            active: i % 5 != 0,
+            tag: format!("init{i}"),
+        })
+        .collect();
+    for r in &initial {
+        oracle.insert(r.id, r.clone());
+    }
+    col.upsert_many(initial);
+
+    let v_top10 = col.watch_top_k(10);
+    let mut seed = 0x5EED_CAFEu64;
+    let mut next_u32 = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 32) as u32
+    };
+
+    for step in 0..800u32 {
+        let op = next_u32() % 10;
+        let id = next_u32() % 450;
+        if op < 5 {
+            let row = Row {
+                id,
+                score: i32::try_from(next_u32() % 30).unwrap(),
+                active: next_u32() % 4 != 0,
+                tag: format!("u{step}"),
+            };
+            oracle.insert(id, row.clone());
+            col.upsert(row);
+        } else if op < 8 {
+            let new_score = i32::try_from(next_u32() % 30).unwrap();
+            let new_active = next_u32() % 4 != 0;
+            if let Some(r) = oracle.get_mut(&id) {
+                r.score = new_score;
+                r.active = new_active;
+                r.tag = format!("m{step}");
+            }
+            col.mutate(&id, |r| {
+                r.score = new_score;
+                r.active = new_active;
+                r.tag = format!("m{step}");
+            });
+        } else {
+            oracle.remove(&id);
+            col.delete(&id);
+        }
+    }
+
+    col.sync_dirty_views();
+    let mut expected: Vec<&Row> = oracle.values().filter(|r| r.active).collect();
+    expected.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+
+    assert_eq!(col.len(), oracle.len());
+    assert_eq!(col.indexed_len(), expected.len());
+    assert_eq!(col.iter_sorted().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        col.view_mapped(v_top10, |r| r.id),
+        expected.iter().take(10).map(|r| r.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn keyed_collection_parity_and_boundary_pruning() {
+    use crate::KeyedCollection;
+
+    let mut keyed = KeyedCollection::with_filter(
+        |r: &Row| r.id,
+        |r: &Row| core::cmp::Reverse(r.score),
+        |r: &Row| r.active,
+    );
+    let mut oracle: BTreeMap<u32, Row> = BTreeMap::new();
+
+    let initial: Vec<Row> = (0..300u32)
+        .map(|i| Row {
+            id: i,
+            score: i32::try_from(i % 100).unwrap(),
+            active: i % 3 != 0,
+            tag: format!("init{i}"),
+        })
+        .collect();
+    for r in &initial {
+        oracle.insert(r.id, r.clone());
+    }
+    keyed.upsert_many(initial);
+
+    let v_top10 = keyed.watch_top_k(10);
+    assert!(!keyed.is_view_dirty(v_top10));
+
+    // Mutate a row strictly below the top-10 boundary: view must stay clean.
+    keyed.upsert(Row {
+        id: 9_999,
+        score: -10,
+        active: true,
+        tag: String::from("low"),
+    });
+    oracle.insert(
+        9_999,
+        Row {
+            id: 9_999,
+            score: -10,
+            active: true,
+            tag: String::from("low"),
+        },
+    );
+    assert!(!keyed.is_view_dirty(v_top10));
+
+    let mut seed = 0xCAFE_BABEu64;
+    let mut next_u32 = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 32) as u32
+    };
+
+    for step in 0..600u32 {
+        let op = next_u32() % 5;
+        let id = next_u32() % 350;
+        if op == 0 {
+            let r1 = oracle.remove(&id);
+            let r2 = keyed.delete(&id);
+            assert_eq!(r1, r2);
+        } else {
+            let row = Row {
+                id,
+                score: i32::try_from(next_u32() % 100).unwrap(),
+                active: next_u32() % 3 != 0,
+                tag: format!("u{step}"),
+            };
+            oracle.insert(id, row.clone());
+            keyed.upsert(row);
+        }
+        keyed.sync_view(v_top10);
+    }
+
+    let mut expected: Vec<&Row> = oracle.values().filter(|r| r.active).collect();
+    expected.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    let expected_top10: Vec<Row> = expected.iter().take(10).map(|r| (*r).clone()).collect();
+
+    assert_eq!(keyed.len(), oracle.len());
+    assert_eq!(keyed.indexed_len(), expected.len());
+    assert_eq!(keyed.top_k(10), expected_top10);
+    assert_eq!(keyed.view_cloned(v_top10), expected_top10);
+    assert!(keyed.unwatch_top_k(v_top10));
+    assert!(!keyed.unwatch_top_k(v_top10));
+
+    keyed.clear();
+    assert!(keyed.is_empty());
+    assert_eq!(keyed.indexed_len(), 0);
+}
