@@ -1,6 +1,6 @@
 # React order book with a Rust WASM engine
 
-The Rust engine ranks bids in a `ReactiveCollection` and exposes its committed balance, best bid and desk note through `WireScope`. The React client hydrates those values and subscribes through `@zwire/react`.
+The Rust engine ranks bids in a `ReactiveCollection` and exposes its committed balance, best bid and desk note through `WireScope`. The React client hydrates those values, subscribes through `@zwire/react`, and holds the reservation in a component-owned optimistic layer from `@zwire/react/tx` (`useOptimisticLayer`).
 
 1. Choose **Reserve 150**. The available balance changes from 1,000 to 850 in a TypeScript optimistic layer.
 2. Choose **Apply market update**. Rust raises the best bid to 125 and credits 500 in one batch. The displayed balance becomes 1,350 while the reservation is active.

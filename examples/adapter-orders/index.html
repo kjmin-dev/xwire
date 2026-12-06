@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zwire · Orders (%FRAMEWORK%)</title>
+<style>
+  :root { color-scheme: light dark; font: 1.1rem/1.5 system-ui, sans-serif }
+  body { margin: 3rem auto; max-width: 36rem; padding: 1rem }
+  dl { display: grid; grid-template-columns: 1fr 1fr; font-variant-numeric: tabular-nums }
+  dd { font-weight: 650; text-align: right }
+  button { font: inherit; margin: .25rem; padding: .35rem }
+  output { margin-inline-start: .5rem }
+</style>
+<div id="app"></div>
+<script type="module">
+  import { createServer, defineBoard, mount } from './view.js';
+  const unmount = mount(document.querySelector('#app'), {
+    board: defineBoard(createServer(1000)),
+    state: { balance: 1000 },
+  });
+  addEventListener('pagehide', (event) => { if (!event.persisted) unmount(); });
+</script>
+</html>

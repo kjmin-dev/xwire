@@ -1,0 +1,19 @@
+{
+  "extends": "../../ts/tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "paths": {
+      "vue": ["../../ts/node_modules/vue/dist/vue.d.mts"],
+      "svelte": ["../../ts/node_modules/svelte/types/index.d.ts"],
+      "solid-js": ["../../ts/node_modules/solid-js/types/index.d.ts"],
+      "@solidjs/web": ["../../ts/node_modules/@solidjs/web/types/index.d.ts"],
+      "@zwire/core": ["../../ts/packages/core/dist/index.d.ts"],
+      "@zwire/core/*": ["../../ts/packages/core/dist/*/index.d.ts"],
+      "@zwire/vue": ["../../ts/packages/adapters/vue/dist/index.d.ts"],
+      "@zwire/vue/*": ["../../ts/packages/adapters/vue/dist/*.d.ts"],
+      "@zwire/solid": ["../../ts/packages/adapters/solid/dist/index.d.ts"],
+      "@zwire/solid/*": ["../../ts/packages/adapters/solid/dist/*.d.ts"]
+    }
+  },
+  "include": ["shared/*.ts", "vue/*.ts", "solid/*.ts", "svelte/*.ts", "components.d.ts"]
+}

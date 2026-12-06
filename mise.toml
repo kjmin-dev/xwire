@@ -73,8 +73,17 @@ cargo test --workspace --doc
 """
 
 [tasks."test:examples"]
-description = "Run the cross-language Rust server <-> TypeScript client sync demo"
+description = "Run the Rust <-> TypeScript sync demo and the Vue, Solid and Svelte order boards"
+depends = ["test:adapter-examples"]
 run = "node ./examples/rust-ts-sync/run.ts"
+
+[tasks."test:adapter-examples"]
+description = "Build and exercise the Vue, Solid and Svelte order boards (requires ts and ts/bench dependencies)"
+run = """
+npm --prefix ts run build
+node ./examples/adapter-orders/build.mjs
+node ./examples/adapter-orders/smoke.mjs
+"""
 
 [tasks.test]
 description = "Run TypeScript, Rust, bridge, and cross-language example test suites"

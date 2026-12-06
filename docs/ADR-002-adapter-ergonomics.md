@@ -318,10 +318,10 @@ Servers that serialize state themselves create the scope explicitly, render insi
 
 ## 7. Documentation and examples
 
-* **Adapter READMEs.** Each gets install, a quick start, and the same four recipes written in that framework's syntax: optimistic mutation, lists, scope and SSR (Next.js App Router, Nuxt, SolidStart, SvelteKit respectively), and async resources. Each ends with the migration table.
+* **Adapter READMEs.** Each gets install, a quick start, and the same recipes written in that framework's syntax: state per scope, optimistic mutation, lists, async resources, and scope and SSR (Next.js App Router, Nuxt, a Solid root, SvelteKit respectively). Each ends with the migration table. The meta-framework snippets are documentation only and are not exercised by a test.
 * **`docs/API.md` section 7.** Rewritten per subpath. `scripts/check-docs.ts` compares this file against the emitted declarations, so the export tables change in the same PR as the exports.
 * **`examples/wasm-orderbook`.** Rewritten on `useOptimisticLayer` and `ScopeProvider`, removing the module-level `reservation` variable and the `held` state.
-* **New examples.** One runnable example each for Vue, Solid, and Svelte, implementing the same small app (a scoped definition, an optimistic action, a collection list, a resource) against an in-memory fake server, with a headless smoke script. `mise run test:examples` runs all of them. Cost: three more build toolchains and their CI time to maintain.
+* **New examples.** `examples/adapter-orders` implements the same small app (a scoped definition, hydration, an optimistic action, a Top-K list, a lazy resource) in Vue, Solid, and Svelte against an in-memory server, with a headless smoke script. `mise run test:adapter-examples` builds and runs all three, `mise run test:examples` depends on it, and CI runs it in the examples job. The build reuses the bundler and compilers the test workspace already installs, so no toolchain was added; as a result the Solid view builds its DOM without JSX, because no Solid 2 JSX compiler is installed there.
 
 ---
 

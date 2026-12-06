@@ -1,10 +1,10 @@
 import { createElement as h, useState, type SubmitEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createScope } from '@zwire/core';
-import { useSignal } from '@zwire/react';
+import { ScopeProvider, useSignal } from '@zwire/react';
+import { useOptimisticLayer } from '@zwire/react/tx';
 import { hydratable } from '@zwire/core/protocol';
 import { connectWasm } from '@zwire/core/protocol/wasm';
-import { createOptimisticLayer, type OptimisticLayer } from '@zwire/core/tx';
 
 import type { OrderBook } from './dist/engine.js';
 
@@ -15,12 +15,12 @@ export function mountBook(container: Element, engine: OrderBook): () => void {
   const balance = hydratable('balance', 0, { scope });
   const best = hydratable('best', 0, { scope });
   const note = hydratable('note', '', { scope });
-  let reservation: OptimisticLayer | undefined;
 
   function Book() {
-    const available = useSignal(balance, { scope });
-    const bid = useSignal(best, { scope });
-    const [held, setHeld] = useState(false);
+    const available = useSignal(balance);
+    const bid = useSignal(best);
+    // One optimistic layer owned by this component; unmounting reverts it.
+    const reservation = useOptimisticLayer();
     const [ack, setAck] = useState('');
     return h(
       'main',
@@ -39,17 +39,11 @@ export function mountBook(container: Element, engine: OrderBook): () => void {
         {
           id: 'hold',
           onClick() {
-            if (reservation) {
-              reservation.revert();
-              reservation = undefined;
-            } else {
-              reservation = createOptimisticLayer(scope);
-              reservation.update(balance, (value) => value - 150);
-            }
-            setHeld(Boolean(reservation));
+            if (reservation.active) reservation.revert();
+            else reservation.update(balance, (value) => value - 150);
           },
         },
-        held ? 'Release reservation' : 'Reserve 150',
+        reservation.active ? 'Release reservation' : 'Reserve 150',
       ),
       h(
         'button',
@@ -80,10 +74,9 @@ export function mountBook(container: Element, engine: OrderBook): () => void {
   }
 
   const root = createRoot(container);
-  root.render(h(Book));
+  root.render(h(ScopeProvider, { scope }, h(Book)));
   return () => {
     root.unmount();
-    reservation?.revert();
     connection.dispose();
     scope.dispose();
     peer.free();

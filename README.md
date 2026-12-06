@@ -110,7 +110,7 @@ zwire/
 ├── rust/          # Rust 1.100 workspace (engine, collections, transactions, protocol, derive macro and facade)
 ├── bridges/wasm/  # Optional wasm-bindgen connection for a Rust scope
 ├── bridges/serde/ # Optional no_std serde serialization bridge for WireValue and StatePatch
-├── examples/      # Native Rust/TS sync and React/WASM order book
+├── examples/      # Native Rust/TS sync, React/WASM order book, and Vue/Solid/Svelte order boards
 ├── docs/          # Architecture, API reference, benchmarks, Rust guidelines, releasing
 ├── changes/       # Conflict-free changelog fragments
 ├── scripts/       # Monorepo-wide sync-spec, changelog, version-bump, and OIDC publishers
@@ -120,6 +120,8 @@ zwire/
 ## Documentation
 
 - [React + Rust WASM order book](examples/wasm-orderbook/README.md) — reserve funds, apply a Rust update and observe the optimistic rebase in the UI.
+- [Order board in Vue, Solid and Svelte](examples/adapter-orders/README.md) — per-scope state, hydration, optimistic actions, Top-K lists and a lazy resource through each adapter.
+- **[ADR-002: Adapter Ergonomics](docs/ADR-002-adapter-ergonomics.md)** — adapter dependency rule, hook conventions and per-flow APIs
 - **[Architecture Specification](docs/ARCHITECTURE.md)** — 3-layer star topology, 5 lazy slots, TS & Rust invariants
 - **[Complete API Reference](docs/API.md)** — the `@zwire/core` subpaths, 4 UI adapters, and the `zwire*` Rust crates
 - **[Wire Protocol Specification](spec/protocol.md)** — canonical JSON rules, `i64`/`u64` boundaries, hydration, and `StatePatch`
