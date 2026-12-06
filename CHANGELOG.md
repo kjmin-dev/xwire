@@ -2,6 +2,22 @@
 
 Unreleased entries live as individual fragment files under [`changes/`](changes/README.md) to avoid merge conflicts across concurrent pull requests, and are promoted into versioned sections here via `mise run release:changelog` before tagging a release.
 
+## 0.4.0
+
+- **Adapters** — **Breaking:** remove the `/hooks` subpath from `@zwire/{react,vue,solid,svelte}`. `useCollectionTopK` moves to a new `/collections` subpath and takes an options object (`{ filter, scope }`).
+- **Adapters** — Add `useCollectionRange`, `useCollectionItem`, and `useCollectionSize` to `/collections`; the hooks keep one reactive view per argument change and accept `QueryCollection` or, for ranges, `TransactionalCollection`.
+- **Adapters** — Add a `/resource` subpath: `useResource(resource)` reads `status` / `data` / `error` / `pending` with `refetch` and `mutate` and never suspends, and `useSuspenseResource(resource)` integrates with React Suspense and error boundaries and with Solid 2 `<Loading>` / `<Errored>`.
+- **Adapters** — Add a `/protocol` subpath: `useHydrate(state)` applies a dehydrated snapshot to the active scope before descendants read and at most once per snapshot object, with a `HydrationBoundary` component for React, Vue, and Solid.
+- **Adapters** — Rewrite the `@zwire/{react,vue,solid,svelte}` READMEs around recipes (state per scope, optimistic mutation, lists, async resources, scope and SSR) with a 0.3 → 0.4 migration table, and refresh `docs/API.md`, `docs/BENCHMARKS.md` bundle rows, and `docs/ADR-002-adapter-ergonomics.md`.
+- **Adapters** — **Breaking:** every hook in `@zwire/{react,vue,solid,svelte}` now takes an options object as its last parameter instead of a positional `scope` (`useSignal(signal, { scope })`, `useSelector(source, selector, { equals, scope })`; `useSelector(source, selector, equals)` is unchanged). `useStoreScope` is renamed to `useScope()` and the `useAtomValue` / `useDeferredAtomValue` aliases are removed in favor of `useSignal` / `useDeferredSignal`.
+- **Adapters** — Add `useScoped(definition)`, and make `ScopeProvider`'s `scope` optional: without one it creates a scope under the enclosing scope and disposes it on unmount (`mode` overrides the inherited mode). `provideScope()` in Vue and Svelte gains the same behavior and returns the scope. Adapters may now import their mirror `@zwire/core/<x>` subpath from `@zwire/<fw>/<x>` (see `docs/ADR-002-adapter-ergonomics.md`).
+- **Adapters** — **Breaking:** replace the factory-injected `useOptimistic(createOptimisticLayer)` and `useDraft(createDraft)` accessors in `@zwire/{react,vue,solid,svelte}/hooks` with zero-argument hooks in a new `/tx` subpath that mirrors `@zwire/core/tx`. `useOptimisticLayer()` and `useDraft()` return handles with reactive `active` / `open` state and call their methods directly (`layer.update(...)`, `draft.set(...)`).
+- **Adapters** — Add `useOptimisticAction(fn, { settle, concurrency, abortOnUnmount })` to `/tx`: an async optimistic mutation over `runOptimistic` with reactive `pending` / `error`, `run` / `runAsync`, parallel, latest-wins, or drop concurrency, and requests that finish after unmount by default.
+- **Core** — Add `scoped(factory)` to `@zwire/core`: a module-level definition that instantiates its state lazily once per scope, untracked and detached from the calling owner.
+- **Examples** — Add `examples/adapter-orders`, one order board implemented in Vue, Solid, and Svelte on a shared `scoped()` model, with `mise run test:adapter-examples` building and smoke-testing all three; rewrite the React WASM order book on `ScopeProvider` and `useOptimisticLayer`.
+- **Resource** — Fix a `lazy` resource's `state` never notifying subscribers that subscribed through a scope other than the resource's own.
+- **Vue** — **Breaking:** `useSignal`, `useAtom`, and `useSelector` throw when called outside `setup()` or an effect scope instead of returning a ref that never updates.
+
 ## 0.3.0
 
 - **Benchmarks** — Refresh V8 and JSC benchmark snapshots (`ts/bench/results_v8.json`, `ts/bench/results_jsc.json`) and `docs/BENCHMARKS.md` for `@zwire/*`.
