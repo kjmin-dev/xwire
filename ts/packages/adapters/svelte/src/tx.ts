@@ -47,6 +47,14 @@ function tracker(subscribe: (listener: () => void) => () => void): () => void {
   return createSubscriber((update) => subscribe(update));
 }
 
+function onComponentDestroy(fn: () => void, name: string): void {
+  try {
+    onDestroy(fn);
+  } catch {
+    throw new Error(`[${PKG}] ${name}() must be called during component initialization`);
+  }
+}
+
 /**
  * Holds one optimistic layer for this component. The first `update` opens it, `settle` or
  * `revert` closes it, and destroying the component reverts a layer that is still open.
@@ -55,7 +63,7 @@ export function useOptimisticLayer(options?: HookOptions): OptimisticLayerHandle
   const scope = options?.scope ?? useScope();
   const ctl = layerController(() => scope, PKG);
   const track = tracker(ctl.subscribe);
-  onDestroy(ctl.unmount);
+  onComponentDestroy(ctl.unmount, 'useOptimisticLayer');
   return {
     get active(): boolean {
       track();
@@ -79,7 +87,7 @@ export function useOptimisticAction<A extends unknown[], R>(
   const scope = options?.scope ?? useScope();
   const ctl = actionController<A, R>(() => scope, fn, options);
   const track = tracker(ctl.subscribe);
-  onDestroy(ctl.unmount);
+  onComponentDestroy(ctl.unmount, 'useOptimisticAction');
   return {
     get pending(): boolean {
       track();
@@ -103,7 +111,7 @@ export function useDraft(options?: DraftOptions): DraftHandle {
   const scope = options?.scope ?? useScope();
   const ctl = draftController(() => scope, options?.base, PKG);
   const track = tracker(ctl.subscribe);
-  onDestroy(ctl.unmount);
+  onComponentDestroy(ctl.unmount, 'useDraft');
   return {
     get open(): boolean {
       track();

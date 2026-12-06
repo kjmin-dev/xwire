@@ -152,6 +152,10 @@ export function createProjection<T extends Record<string, any>>(
       listener: Subscriber<R>,
       options?: SubscribeFieldOptions<R>,
     ): Unsubscribe {
+      const targetScope = options?.scope;
+      if (targetScope !== undefined && (targetScope.mode === 'ssr' || targetScope.disposed)) {
+        return noop;
+      }
       retain();
       const prevOwner = sc._owner;
       sc._owner = undefined;
@@ -171,7 +175,8 @@ export function createProjection<T extends Record<string, any>>(
         unsub();
         release();
       };
-      if (sc._owner !== undefined) onCleanup(stop, sc);
+      const ownerScope = targetScope !== undefined ? (targetScope as typeof sc) : sc;
+      if (ownerScope._owner !== undefined) onCleanup(stop, ownerScope);
       return stop;
     },
   };

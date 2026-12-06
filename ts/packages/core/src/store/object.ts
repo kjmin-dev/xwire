@@ -11,12 +11,14 @@ import {
   resolveScope,
   runBatch,
   runUntracked,
+  subscribe,
   type DraftStoreTarget,
 } from '../core/internal.ts';
 import type { Atom, EqualityFn, ReactiveScope, Subscriber, Unsubscribe } from '../core/types.ts';
 
 export interface SubscribeFieldOptions<R> {
   equals?: EqualityFn<R>;
+  scope?: ReactiveScope;
 }
 
 export interface ObjectStore<T extends Record<string, any>> extends Atom<T> {
@@ -528,9 +530,11 @@ class ObjectStoreImpl<T extends Record<string, any>>
     listener: Subscriber<R>,
     options?: SubscribeFieldOptions<R>,
   ): Unsubscribe {
+    const scope = options?.scope;
+    if (scope !== undefined && (scope.mode === 'ssr' || scope.disposed)) return () => {};
     const px = getSelectorProxy(this);
     const comp = new ComputedNode(this._sc, () => selector(px), { equals: options?.equals });
-    return comp.subscribe(listener);
+    return subscribe(comp, listener, scope);
   }
 
   subscribe(listener: Subscriber<T>): Unsubscribe {

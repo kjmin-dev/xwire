@@ -1,7 +1,13 @@
 // Framework-neutral state machines behind the `/tx` hooks. Each adapter ships its own copy:
 // adapters never import one another.
-import { batch, createRoot, onCleanup, type ReactiveScope, type ReadableSignal } from '@zwire/core';
-import type { WritableSignal } from '@zwire/core';
+import {
+  batch,
+  createRoot,
+  onCleanup,
+  type ReactiveScope,
+  type ReadableSignal,
+  type WritableSignal,
+} from '@zwire/core';
 import {
   createDraft,
   createOptimisticLayer,
@@ -144,10 +150,16 @@ export function actionController<A extends unknown[], R>(
   let fn = initialFn;
   let options = initialOptions;
   const { emit, subscribe } = emitter();
-  const inFlight = new Set<AbortController>();
-  let last: Promise<R> | undefined;
+  const inFlight = new Map<AbortController, Promise<R> | undefined>();
   let current: ActionState = IDLE;
   let mounted = true;
+  const activePromise = (): Promise<R> | undefined => {
+    let latest: Promise<R> | undefined;
+    for (const p of inFlight.values()) {
+      if (p !== undefined) latest = p;
+    }
+    return latest;
+  };
   const publish = (error: unknown): void => {
     const pending = inFlight.size > 0;
     if (current.pending === pending && Object.is(current.error, error)) return;
@@ -155,17 +167,28 @@ export function actionController<A extends unknown[], R>(
     if (mounted) emit();
   };
   const abortAll = (): void => {
-    for (const controller of Array.from(inFlight)) controller.abort();
+    for (const controller of Array.from(inFlight.keys())) controller.abort();
   };
   const runAsync = (...args: A): Promise<R> => {
     const mode = options?.concurrency ?? 'parallel';
-    if (mode === 'drop' && last !== undefined) return last;
+    if (mode === 'drop' && inFlight.size > 0) {
+      const existing = activePromise();
+      if (existing !== undefined) return existing;
+    }
     if (mode === 'latest') abortAll();
     const scope = getScope();
+    if (scope.disposed) {
+      return Promise.reject(
+        typeof DOMException === 'function'
+          ? new DOMException('Scope disposed', 'AbortError')
+          : new Error('Scope disposed'),
+      );
+    }
     const call = fn;
     const settle = options?.settle;
     const controller = new AbortController();
     let done = false;
+    let userReverted = false;
     // Disposing the scope aborts the call; the root is released as soon as the call finishes.
     const release = createRoot((dispose) => {
       onCleanup(() => {
@@ -176,16 +199,34 @@ export function actionController<A extends unknown[], R>(
     const finish = (failure: unknown, failed: boolean): void => {
       done = true;
       inFlight.delete(controller);
-      if (inFlight.size === 0) last = undefined;
       release();
-      publish(failed && !controller.signal.aborted ? failure : current.error);
+      publish(failed && !controller.signal.aborted && !userReverted ? failure : current.error);
     };
-    inFlight.add(controller);
-    const result = runOptimistic(scope, (tx) => call(tx, ...args), {
-      signal: controller.signal,
-      settle,
-    });
-    last = result;
+    inFlight.set(controller, undefined);
+    const result = runOptimistic(
+      scope,
+      (tx) =>
+        call(
+          {
+            layer: tx.layer,
+            get signal(): AbortSignal {
+              return tx.signal;
+            },
+            update: (sig, updater) => tx.update(sig, updater),
+            settle: (serverUpdate) => tx.settle(serverUpdate),
+            revert(): void {
+              userReverted = true;
+              tx.revert();
+            },
+          },
+          ...args,
+        ),
+      {
+        signal: controller.signal,
+        settle,
+      },
+    );
+    inFlight.set(controller, result);
     publish(undefined);
     result.then(
       () => finish(undefined, false),
@@ -198,7 +239,7 @@ export function actionController<A extends unknown[], R>(
     subscribe,
     runAsync,
     run(...args): void {
-      if (options?.concurrency === 'drop' && last !== undefined) return;
+      if (options?.concurrency === 'drop' && inFlight.size > 0) return;
       runAsync(...args).catch(() => {
         // Reported through `error`.
       });
@@ -262,7 +303,17 @@ export function draftController(
     subscribe,
     get: (signal) => (open() ? draft!.get(signal) : signal.get()),
     set(signal, next): void {
-      ensure().set(signal, next);
+      const wasOpen = open();
+      const target = ensure();
+      try {
+        target.set(signal, next);
+      } catch (err) {
+        if (!wasOpen) {
+          draft = undefined;
+          if (!target.closed) target.discard();
+        }
+        throw err;
+      }
       changed();
     },
     run<R>(fn: () => R): R {
@@ -277,6 +328,7 @@ export function draftController(
       try {
         draft!.commit(options);
       } finally {
+        if (draft?.closed) draft = undefined;
         changed();
       }
     },

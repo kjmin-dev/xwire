@@ -9,6 +9,7 @@ import {
   resolveScope,
   runBatch,
   runUntracked,
+  subscribe,
   type DraftStoreTarget,
 } from '../core/internal.ts';
 import type {
@@ -22,6 +23,7 @@ import type {
 
 export interface DeepSelectOptions<R> {
   equals?: EqualityFn<R>;
+  scope?: ReactiveScope;
 }
 
 export interface DeepStore<T extends Record<string, any>> extends Atom<T> {
@@ -623,7 +625,9 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     listener: Subscriber<R>,
     options?: DeepSelectOptions<R>,
   ): Unsubscribe {
-    return this.select(selector, options).subscribe(listener);
+    const scope = options?.scope;
+    if (scope !== undefined && (scope.mode === 'ssr' || scope.disposed)) return () => {};
+    return subscribe(this.select(selector, options), listener, scope);
   }
 
   subscribe(listener: Subscriber<T>): Unsubscribe {
