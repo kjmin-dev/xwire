@@ -208,3 +208,42 @@ export function catchError<T>(
     return undefined;
   }
 }
+
+/** A per-scope definition: call it with a scope to get that scope's instance. */
+export interface Scoped<T> {
+  (scope?: ReactiveScope): T;
+}
+
+const BUILDING: unique symbol = /* @__PURE__ */ Symbol();
+
+/**
+ * Defines state once at module level and instantiates it lazily per scope. The factory runs
+ * untracked and detached from the calling owner, so what it creates lives as long as the scope.
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export function scoped<T>(factory: (scope: ReactiveScope) => T): Scoped<T> {
+  const instances = new WeakMap<ReactiveScope, { readonly v: T } | typeof BUILDING>();
+  return (scope?: ReactiveScope): T => {
+    const sc = (scope as ScopeImpl | undefined) ?? (defaultScope as ScopeImpl);
+    if (sc.disposed) throw new Error('[@zwire/core] scoped(): scope is disposed');
+    const hit = instances.get(sc);
+    if (hit === BUILDING) throw new Error('[@zwire/core] scoped(): factory re-entered itself');
+    if (hit !== undefined) return hit.v;
+    instances.set(sc, BUILDING);
+    const prevOwner = sc._owner;
+    const prevActive = _activeOwnerScope;
+    sc._owner = undefined;
+    _activeOwnerScope = undefined;
+    try {
+      const v = runUntracked(sc, () => factory(sc));
+      instances.set(sc, { v });
+      return v;
+    } catch (err) {
+      instances.delete(sc);
+      throw err;
+    } finally {
+      sc._owner = prevOwner;
+      _activeOwnerScope = prevActive;
+    }
+  };
+}

@@ -20,6 +20,7 @@ import { renderToString } from 'vue/server-renderer';
 import {
   createScope,
   defaultScope,
+  scoped,
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
@@ -31,10 +32,10 @@ import {
   ScopeProvider,
   provideScope,
   useAtom,
-  useAtomValue,
-  useSelector,
   useSignal,
-  useStoreScope,
+  useSelector,
+  useScope,
+  useScoped,
 } from '@zwire/vue';
 import { captureDiagnostics, subLinkCount } from './harness.ts';
 
@@ -107,7 +108,7 @@ try {
   const ScopeProbe = defineComponent({
     props: { override: { type: Object, default: undefined } },
     setup(props) {
-      observed.push(useStoreScope(props.override as ReactiveScope | undefined));
+      observed.push((props.override as ReactiveScope | undefined) ?? useScope());
       return () => null;
     },
   });
@@ -138,7 +139,7 @@ try {
   assert.strictEqual(observed.at(-1), sc2);
 
   // Outside any injection context the default scope is used without warnings
-  assert.strictEqual(useStoreScope(), defaultScope);
+  assert.strictEqual(useScope(), defaultScope);
 
   // 2) useSignal: reactive updates, batch coalescing into one render, computed sources
   const count = sc1.atom(1);
@@ -151,7 +152,7 @@ try {
           defineComponent({
             setup() {
               const c = useSignal(count);
-              const d = useAtomValue(doubled);
+              const d = useSignal(doubled);
               return () => {
                 signalRenders++;
                 return h('span', `${c.value}/${d.value}`);
@@ -329,7 +330,7 @@ try {
   const plainScope = effectScope();
   const plainSeen: number[] = [];
   plainScope.run(() => {
-    const value = useSignal(plain, sc1);
+    const value = useSignal(plain, { scope: sc1 });
     watchEffect(() => plainSeen.push(value.value), { flush: 'sync' });
   });
   base.set(3);
@@ -435,10 +436,14 @@ try {
   assert.strictEqual(subLinkCount(sigA), 0);
   assert.strictEqual(subLinkCount(sigB), 0);
 
-  // Calling useSignal outside any effect scope must not leak an orphan subscription
+  // Outside any effect scope a composable could never update, so it reports the misuse
   const orphanAtom = sc1.atom(42);
-  const orphanRef = useSignal(orphanAtom, sc1);
-  assert.strictEqual(orphanRef.value, 42);
+  assert.throws(
+    () => useSignal(orphanAtom, { scope: sc1 }),
+    /\[@zwire\/vue\] useSignal\(\) must be called inside setup\(\) or an effect scope/,
+  );
+  assert.throws(() => useAtom(orphanAtom), /\[@zwire\/vue\] useAtom\(\)/);
+  assert.throws(() => useSelector(orphanAtom, (n) => n), /\[@zwire\/vue\] useSelector\(\)/);
   assert.strictEqual(subLinkCount(orphanAtom), 0);
 
   // useSelector with ObjectStore uses subscribeField (unrelated keys do not trigger re-eval)
@@ -456,8 +461,7 @@ try {
               selCalls++;
               return s.a;
             },
-            undefined,
-            fScope,
+            { scope: fScope },
           );
           return () => {
             renders++;
@@ -480,6 +484,66 @@ try {
     assert.ok(selCalls > baseSelCalls);
     fView.unmount();
     fScope.dispose();
+  }
+
+  // ScopeProvider / provideScope() without a scope, useScoped, option objects, misuse errors
+  {
+    const scopedModel = scoped((scope) => ({ scope, n: scope.atom(1) }));
+    const scopesSeen: ReactiveScope[] = [];
+    const ModelView = defineComponent({
+      props: ['override'],
+      setup(props) {
+        const override = props.override as ReactiveScope | undefined;
+        const m = useScoped(scopedModel, { scope: override });
+        scopesSeen.push(m.scope);
+        const n = useSignal(m.n, { scope: override });
+        const twice = useSelector(m.n, (v) => v * 2, { equals: Object.is });
+        return () => h('span', `${n.value}:${twice.value}`);
+      },
+    });
+    const ownedView = mountInto({ render: () => h(ScopeProvider, null, () => h(ModelView)) });
+    const ownedScope = scopesSeen.at(-1)!;
+    assert.notStrictEqual(ownedScope, defaultScope);
+    assert.strictEqual(ownedScope.mode, 'client');
+    scopedModel(ownedScope).n.set(2);
+    await nextTick();
+    assert.strictEqual(ownedView.el.textContent, '2:4');
+    ownedView.unmount();
+    assert.strictEqual(ownedScope.disposed, true, 'unmount disposes the ownedScope scope');
+
+    // `mode` applies to the ownedScope scope, `options.scope` overrides, and the parent cascades
+    const parent = createScope();
+    const outer = createScope();
+    let provided: ReactiveScope | undefined;
+    const nestedView = mountInto({
+      render: () =>
+        h(ScopeProvider, { scope: parent }, () => [
+          h(ScopeProvider, { mode: 'ssr' }, () => h(ModelView)),
+          h(ModelView, { override: outer }),
+          h(
+            defineComponent({
+              setup() {
+                provided = provideScope();
+                assert.strictEqual(useScope(), parent, 'provideScope() provides to descendants');
+                return () => h(ModelView);
+              },
+            }),
+          ),
+        ]),
+    });
+    assert.strictEqual(scopesSeen.at(-3)!.mode, 'ssr');
+    assert.strictEqual(scopesSeen.at(-2), outer);
+    assert.strictEqual(scopesSeen.at(-1), provided);
+    assert.notStrictEqual(provided, parent);
+    parent.dispose();
+    assert.strictEqual(provided!.disposed, true, 'disposing the enclosing scope cascades');
+    assert.strictEqual(scopesSeen.at(-3)!.disposed, true);
+    nestedView.unmount();
+    assert.throws(
+      () => effectScope().run(() => provideScope(parent)),
+      /\[@zwire\/vue\] provideScope\(\) received a disposed scope/,
+    );
+    outer.dispose();
   }
 
   // Vue's development build must not have reported any warning (hydration mismatch, misuse, ...)

@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { createComponent, type Element as SolidElement } from 'solid-js';
 import { renderToString } from '@solidjs/web';
 import { createScope, defaultScope, type Atom, type ReactiveScope } from '@zwire/core';
-import { ScopeProvider, useAtomValue, useSelector, useSignal, useStoreScope } from '@zwire/solid';
+import { ScopeProvider, useSignal, useSelector, useScope } from '@zwire/solid';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 
 type User = { name: string; score: number };
 
 function SsrProfile(props: { user: Atom<User>; expectedScope: ReactiveScope }): SolidElement {
-  assert.strictEqual(useStoreScope(), props.expectedScope);
-  const full = useAtomValue(props.user);
+  assert.strictEqual(useScope(), props.expectedScope);
+  const full = useSignal(props.user);
   const name = useSelector(props.user, (u) => u.name);
   const dynamic = useSignal(() => props.user);
   return `${name()}:${full().score}:${dynamic().score}`;
@@ -50,8 +50,8 @@ function testSsrRenderingAndScopeIsolation(): void {
   const html = renderToString(
     () =>
       createComponent(() => {
-        assert.strictEqual(useStoreScope(), defaultScope);
-        return useSignal(clientUser, clientScope)().name;
+        assert.strictEqual(useScope(), defaultScope);
+        return useSignal(clientUser, { scope: clientScope })().name;
       }, {}),
     { noScripts: true },
   );

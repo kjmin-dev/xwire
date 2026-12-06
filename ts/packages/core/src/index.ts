@@ -5,7 +5,9 @@ export {
   getOwner,
   onCleanup,
   runWithOwner,
+  scoped,
   type Owner,
+  type Scoped,
 } from './core/owner.ts';
 export { shallowEqual } from './core/shallow.ts';
 export {

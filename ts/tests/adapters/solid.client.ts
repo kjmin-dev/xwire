@@ -10,6 +10,7 @@ import {
   createRoot,
   createSignal,
   flush,
+  untrack,
   type Accessor,
   type Element as SolidElement,
 } from 'solid-js';
@@ -17,6 +18,7 @@ import { insert, render } from '@solidjs/web';
 import {
   createScope,
   defaultScope,
+  scoped,
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
@@ -27,10 +29,10 @@ import {
   ScopeContext,
   ScopeProvider,
   useAtom,
-  useAtomValue,
-  useSelector,
+  useScoped,
   useSignal,
-  useStoreScope,
+  useSelector,
+  useScope,
 } from '@zwire/solid';
 import { captureDiagnostics, subLinkCount } from './harness.ts';
 
@@ -50,6 +52,15 @@ function text(read: Accessor<string>): SolidElement {
 function provide(scope: ReactiveScope, child: () => SolidElement): SolidElement {
   return createComponent(ScopeProvider, {
     scope,
+    get children(): SolidElement {
+      return child();
+    },
+  });
+}
+
+function own(child: () => SolidElement, mode?: 'client' | 'ssr'): SolidElement {
+  return createComponent(ScopeProvider, {
+    mode,
     get children(): SolidElement {
       return child();
     },
@@ -90,7 +101,7 @@ try {
   const sc2 = createScope();
   const observed: ReactiveScope[] = [];
   function ScopeProbe(props: { override?: ReactiveScope }): SolidElement {
-    observed.push(useStoreScope(props.override));
+    observed.push(props.override ?? useScope());
     return null;
   }
 
@@ -121,7 +132,7 @@ try {
     provide(sc1, () =>
       createComponent(() => {
         const c = useSignal(count);
-        const d = useAtomValue(doubled);
+        const d = useSignal(doubled);
         return text(() => {
           signalRuns++;
           return `${c()}/${d()}`;
@@ -251,7 +262,7 @@ try {
   const plainSeen: string[] = [];
   const disposePlain = createRoot((dispose) => {
     const fn = useSignal(handler);
-    const value = useSignal(plain, sc1);
+    const value = useSignal(plain, { scope: sc1 });
     assert.strictEqual(fn(), first);
     createEffect(
       () => `${fn()()}:${value()}`,
@@ -335,8 +346,7 @@ try {
           selCalls++;
           return s.a;
         },
-        undefined,
-        fScope,
+        { scope: fScope },
       );
       return text(() => String(a()));
     });
@@ -351,6 +361,57 @@ try {
     assert.ok(selCalls > baseSelCalls);
     fView.dispose();
     fScope.dispose();
+  }
+
+  // ScopeProvider without a scope, useScoped, option objects, misuse errors
+  {
+    const scopedModel = scoped((scope) => ({ scope, n: scope.atom(1) }));
+    const scopesSeen: ReactiveScope[] = [];
+    function ModelView(props: { override?: ReactiveScope }): SolidElement {
+      const override = untrack(() => props.override);
+      const m = useScoped(scopedModel, { scope: override });
+      scopesSeen.push(m.scope);
+      const n = useSignal(m.n, { scope: override });
+      const twice = useSelector(m.n, (v) => v * 2, { equals: Object.is });
+      return text(() => `${n()}:${twice()}`);
+    }
+    const ownedView = mount(() => own(() => createComponent(ModelView, {})));
+    const ownedScope = scopesSeen.at(-1)!;
+    assert.notStrictEqual(ownedScope, defaultScope);
+    assert.strictEqual(ownedScope.mode, 'client');
+    scopedModel(ownedScope).n.set(2);
+    flush();
+    assert.strictEqual(ownedView.el.textContent, '2:4');
+    ownedView.dispose();
+    assert.strictEqual(
+      ownedScope.disposed,
+      true,
+      'disposal of the owner disposes the ownedScope scope',
+    );
+
+    const parent = createScope();
+    const outer = createScope();
+    const nestedView = mount(() =>
+      provide(parent, () => [
+        own(() => createComponent(ModelView, {}), 'ssr'),
+        createComponent(ModelView, { override: outer }),
+        own(() => createComponent(ModelView, {})),
+      ]),
+    );
+    // Provider children are evaluated lazily, so identify the three scopes by what they are
+    const nested = scopesSeen.slice(-3);
+    assert.ok(nested.includes(outer));
+    assert.strictEqual(nested.filter((sc) => sc.mode === 'ssr').length, 1);
+    const cascaded = nested.find((sc) => sc !== outer && sc.mode === 'client')!;
+    assert.notStrictEqual(cascaded, parent);
+    parent.dispose();
+    assert.strictEqual(cascaded.disposed, true, 'disposing the enclosing scope cascades');
+    nestedView.dispose();
+    assert.throws(
+      () => mount(() => provide(parent, () => null)),
+      /\[@zwire\/solid\] ScopeProvider received a disposed scope/,
+    );
+    outer.dispose();
   }
 
   // Solid's development build must not have reported any diagnostic (owned write, strict read, ...)

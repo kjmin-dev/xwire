@@ -130,6 +130,7 @@ async function verifyRuntimeExportsAndSmoke() {
         'effect',
         'onUnwatched',
         'onWatched',
+        'scoped',
         'subscribe',
         'untracked',
       ],
@@ -167,12 +168,11 @@ async function verifyRuntimeExportsAndSmoke() {
         'ScopeProvider',
         'SelectorStabilizer',
         'useAtom',
-        'useAtomValue',
-        'useDeferredAtomValue',
         'useDeferredSignal',
         'useSelector',
         'useSignal',
-        'useStoreScope',
+        'useScope',
+        'useScoped',
       ],
     },
     {
@@ -183,10 +183,10 @@ async function verifyRuntimeExportsAndSmoke() {
         'ScopeProvider',
         'provideScope',
         'useAtom',
-        'useAtomValue',
         'useSelector',
         'useSignal',
-        'useStoreScope',
+        'useScope',
+        'useScoped',
       ],
     },
     {
@@ -197,10 +197,10 @@ async function verifyRuntimeExportsAndSmoke() {
         'toReadable',
         'toWritable',
         'useAtom',
-        'useAtomValue',
         'useSelector',
         'useSignal',
-        'useStoreScope',
+        'useScope',
+        'useScoped',
       ],
     },
   ];
@@ -212,10 +212,10 @@ async function verifyRuntimeExportsAndSmoke() {
         'ScopeContext',
         'ScopeProvider',
         'useAtom',
-        'useAtomValue',
         'useSelector',
         'useSignal',
-        'useStoreScope',
+        'useScope',
+        'useScoped',
       ],
     });
   }
@@ -393,7 +393,7 @@ async function verifyRuntimeExportsAndSmoke() {
   const reactSsrScope = core.createScope({ mode: 'ssr' });
   const reactUser = reactSsrScope.atom({ name: 'Ada', score: 42 });
   function ProfileView() {
-    const activeScope = react.useStoreScope();
+    const activeScope = react.useScope();
     assert.strictEqual(activeScope, reactSsrScope);
     const full = react.useSignal(reactUser);
     const deferred = react.useDeferredSignal(reactUser);
@@ -410,7 +410,7 @@ async function verifyRuntimeExportsAndSmoke() {
   const vueUser = vueSsrScope.atom({ name: 'Ada', score: 42 });
   const VueProfile = defineComponent({
     setup() {
-      assert.strictEqual(vue.useStoreScope(), vueSsrScope);
+      assert.strictEqual(vue.useScope(), vueSsrScope);
       const full = vue.useSignal(vueUser);
       const model = vue.useAtom(vueUser);
       const name = vue.useSelector(vueUser, (u) => u.name);
@@ -427,7 +427,7 @@ async function verifyRuntimeExportsAndSmoke() {
   // 9) @zwire/svelte (server runtime: read-through refs + store contract)
   const svelteScope = core.createScope();
   const svelteUser = svelteScope.atom({ name: 'Ada', score: 42 });
-  assert.strictEqual(svelte.useStoreScope(), core.defaultScope);
+  assert.strictEqual(svelte.useScope(), core.defaultScope);
   assert.strictEqual(svelte.useSignal(svelteUser).current.score, 42);
   assert.strictEqual(svelte.useSelector(svelteUser, (u) => u.name).current, 'Ada');
   const svelteModel = svelte.useAtom(svelteUser);
@@ -448,7 +448,7 @@ async function verifyRuntimeExportsAndSmoke() {
     const solidSsrScope = core.createScope({ mode: 'ssr' });
     const solidUser = solidSsrScope.atom({ name: 'Ada', score: 42 });
     const SolidProfile = () => {
-      assert.strictEqual(solid.useStoreScope(), solidSsrScope);
+      assert.strictEqual(solid.useScope(), solidSsrScope);
       const full = solid.useSignal(solidUser);
       const name = solid.useSelector(solidUser, (u) => u.name);
       return `${name()}:${full().score}`;

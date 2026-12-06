@@ -1,7 +1,6 @@
 import {
   computed,
   customRef,
-  getCurrentScope,
   toRaw,
   toValue,
   watchEffect,
@@ -17,14 +16,20 @@ import {
   type WritableSignal,
 } from '@zwire/core';
 
-import { scopeSource } from './context.ts';
+import { assertEffectScope, scopeSource, type HookOptions } from './context.ts';
 export {
   ScopeKey,
   ScopeProvider,
   provideScope,
-  useStoreScope,
+  useScope,
+  useScoped,
+  type HookOptions,
   type ScopeProviderProps,
 } from './context.ts';
+
+export interface SelectorOptions<S> extends HookOptions {
+  equals?: EqualityFn<S>;
+}
 
 function isFieldSubscribable<T>(s: ReadableSignal<T>): s is FieldSubscribable<T> {
   return typeof (s as Partial<FieldSubscribable<T>>).subscribeField === 'function';
@@ -42,11 +47,9 @@ function bridge<T>(
 ): Ref<T> {
   const sc = scopeSource(scope);
   return customRef<T>((track, trigger) => {
-    if (getCurrentScope()) {
-      watchEffect((onCleanup) => onCleanup(toValue(sc).subscribe(resolve(signal), trigger)), {
-        flush: 'sync',
-      });
-    }
+    watchEffect((onCleanup) => onCleanup(toValue(sc).subscribe(resolve(signal), trigger)), {
+      flush: 'sync',
+    });
     return {
       get(): T {
         track();
@@ -65,19 +68,19 @@ function bridge<T>(
  */
 export function useSignal<T>(
   signal: MaybeRefOrGetter<ReadableSignal<T>>,
-  scope?: ReactiveScope,
+  options?: HookOptions,
 ): Readonly<Ref<T>> {
-  return bridge(signal, scope);
+  assertEffectScope('useSignal');
+  return bridge(signal, options?.scope);
 }
-
-export const useAtomValue: typeof useSignal = useSignal;
 
 /** Two-way ref over a writable zwire signal, suitable for `v-model`. */
 export function useAtom<T>(
   signal: MaybeRefOrGetter<WritableSignal<T>>,
-  scope?: ReactiveScope,
+  options?: HookOptions,
 ): Ref<T> {
-  return bridge(signal, scope, (value) => {
+  assertEffectScope('useAtom');
+  return bridge(signal, options?.scope, (value) => {
     resolve(signal).set(() => value);
   });
 }
@@ -89,25 +92,24 @@ export function useAtom<T>(
 export function useSelector<T, S>(
   source: MaybeRefOrGetter<ReadableSignal<T>>,
   selector: (value: T) => S,
-  equals?: EqualityFn<S>,
-  scope?: ReactiveScope,
+  equalsOrOptions?: EqualityFn<S> | SelectorOptions<S>,
 ): ComputedRef<S> {
-  const eq = equals ?? Object.is;
-  const sc = scopeSource(scope);
+  assertEffectScope('useSelector');
+  const opts = typeof equalsOrOptions === 'function' ? undefined : equalsOrOptions;
+  const eq = (typeof equalsOrOptions === 'function' ? equalsOrOptions : opts?.equals) ?? Object.is;
+  const sc = scopeSource(opts?.scope);
   const tracked = customRef<T>((track, trigger) => {
-    if (getCurrentScope()) {
-      watchEffect(
-        (onCleanup) => {
-          const sig = resolve(source);
-          onCleanup(
-            isFieldSubscribable(sig)
-              ? sig.subscribeField(selector, trigger, { equals: eq })
-              : toValue(sc).subscribe(sig, trigger),
-          );
-        },
-        { flush: 'sync' },
-      );
-    }
+    watchEffect(
+      (onCleanup) => {
+        const sig = resolve(source);
+        onCleanup(
+          isFieldSubscribable(sig)
+            ? sig.subscribeField(selector, trigger, { equals: eq })
+            : toValue(sc).subscribe(sig, trigger),
+        );
+      },
+      { flush: 'sync' },
+    );
     return {
       get(): T {
         track();

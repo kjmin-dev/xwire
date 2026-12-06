@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo } from 'react';
 import type { ReactiveScope, ReadableSignal } from '@zwire/core';
-import { useSignal, useStoreScope } from './index.ts';
+import { useScope, useSignal } from './index.ts';
 
 type TransactionHandle =
   | { readonly active: boolean; revert(): void }
@@ -37,7 +37,8 @@ function useTransactionHandle<H extends TransactionHandle>(
   create: (scope: ReactiveScope) => H,
   scope?: ReactiveScope,
 ): () => H {
-  const activeScope = useStoreScope(scope);
+  const ctx = useScope();
+  const activeScope = scope ?? ctx;
   const owner = useMemo(() => createOwner(create, activeScope), [create, activeScope]);
   useEffect(() => {
     owner.open();
@@ -68,5 +69,5 @@ export function useCollectionTopK<T>(
   scope?: ReactiveScope,
 ): readonly T[] {
   const signal = useMemo(() => collection.topK(k), [collection, k]);
-  return useSignal(signal, scope);
+  return useSignal(signal, { scope });
 }

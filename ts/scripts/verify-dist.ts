@@ -484,7 +484,7 @@ export {
 `;
 
   const adaptersSource = `
-import { atom, computed, createScope, type Atom, type Computed } from '@zwire/core';
+import { atom, computed, createScope, scoped, type Atom, type Computed } from '@zwire/core';
 import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
 import { createCollection } from '@zwire/core/collections';
 import { useDraft, useOptimistic } from '@zwire/react/hooks';
@@ -494,12 +494,11 @@ import {
   ScopeProvider,
   SelectorStabilizer,
   useAtom as useReactAtom,
-  useAtomValue,
-  useDeferredAtomValue,
   useDeferredSignal,
+  useScope,
+  useScoped,
   useSelector,
   useSignal,
-  useStoreScope,
 } from '@zwire/react';
 import {
   ScopeKey,
@@ -542,22 +541,26 @@ const openDraft = useDraft(createDraft, scope);
 const openLayer = useOptimistic(createOptimisticLayer, scope);
 openLayer().update(count, (n) => n + 1);
 openDraft().set(count, 3);
-const [reactValue, setReact] = useReactAtom(count, scope);
-const [solidValue, setSolid] = useSolidAtom(() => count, scope);
+const [reactValue, setReact] = useReactAtom(count, { scope });
+const [solidValue, setSolid] = useSolidAtom(() => count, { scope });
+const model = scoped((sc) => ({ total: sc.atom(0) }));
+const reactTotal: Atom<number> = useScoped(model, { scope }).total;
+const reactPick: string = useSelector(nested, (s) => s.user.name, { equals: Object.is, scope });
+const reactPickShort: string = useSelector(nested, (s) => s.user.name, Object.is);
 setReact(reactValue + solidValue());
 setSolid((n) => n + 1);
 
-const vueCount: Readonly<Ref<number>> = useVueSignal(() => count, scope);
-const vueModel: Ref<number> = useVueAtom(count, scope);
+const vueCount: Readonly<Ref<number>> = useVueSignal(() => count, { scope });
+const vueModel: Ref<number> = useVueAtom(count, { scope });
 const vueName: ComputedRef<string> = useVueSelector(nested, (s) => s.user.name);
 const solidSource: MaybeAccessor<Atom<number>> = () => count;
-const solidCount: Accessor<number> = useSolidSignal(solidSource, scope);
+const solidCount: Accessor<number> = useSolidSignal(solidSource, { scope });
 const solidName: Accessor<string> = useSolidSelector(nested, (s) => s.user.name);
-const svelteCount: SignalRef<number> = useSvelteSignal(() => count, scope);
-const svelteModel: AtomRef<number> = useSvelteAtom(count, scope);
+const svelteCount: SignalRef<number> = useSvelteSignal(() => count, { scope });
+const svelteModel: AtomRef<number> = useSvelteAtom(count, { scope });
 const svelteName: SignalRef<string> = useSvelteSelector(nested, (s) => s.user.name);
-const svelteReadable: Readable<number> = toReadable(doubled, scope);
-const svelteWritable: Writable<number> = toWritable(count, scope);
+const svelteReadable: Readable<number> = toReadable(doubled, { scope });
+const svelteWritable: Writable<number> = toWritable(count, { scope });
 
 export {
   ScopeContext,
@@ -577,12 +580,13 @@ export {
   svelteName,
   svelteReadable,
   svelteWritable,
-  useAtomValue,
-  useDeferredAtomValue,
+  reactPick,
+  reactPickShort,
+  reactTotal,
   useDeferredSignal,
+  useScope,
   useSelector,
   useSignal,
-  useStoreScope,
   vueCount,
   vueModel,
   vueName,

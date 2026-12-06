@@ -54,5 +54,5 @@ export function useCollectionTopK<T>(
   k: MaybeRefOrGetter<number>,
   scope?: ReactiveScope,
 ): Readonly<Ref<readonly T[]>> {
-  return useSignal(() => toValue(collection).topK(toValue(k)), scope);
+  return useSignal(() => toValue(collection).topK(toValue(k)), { scope });
 }

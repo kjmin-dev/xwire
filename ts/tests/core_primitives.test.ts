@@ -10,6 +10,7 @@ import {
   isNotReady,
   onCleanup,
   runWithOwner,
+  scoped,
   shallowEqual,
   watch,
 } from '../packages/core/src/index.ts';
@@ -992,7 +993,91 @@ async function testAsyncErgonomics(): Promise<void> {
   scope.dispose();
 }
 
+function testScopedDefinitions(): void {
+  let builds = 0;
+  const counter = scoped((scope) => {
+    builds++;
+    const count = scope.atom(1);
+    return { scope, count, doubled: scope.computed(() => count.get() * 2) };
+  });
+
+  // One instance per scope, built on first use; omitting the scope resolves the default scope
+  const a = createScope();
+  const b = createScope();
+  assert.strictEqual(builds, 0);
+  assert.strictEqual(counter(a), counter(a));
+  assert.notStrictEqual(counter(a), counter(b));
+  assert.strictEqual(counter(a).scope, a);
+  assert.strictEqual(builds, 2);
+  counter(a).count.set(5);
+  assert.strictEqual(counter(a).doubled.get(), 10);
+  assert.strictEqual(counter(b).doubled.get(), 2);
+  assert.strictEqual(counter(), counter());
+  assert.strictEqual(builds, 3);
+
+  // A child scope resolves its own instance
+  const child = createChildScope(a);
+  assert.notStrictEqual(counter(child), counter(a));
+
+  // First use inside a computation is untracked and detached from that computation's owner
+  const c = createScope();
+  const trigger = c.atom(0);
+  let ticks = 0;
+  let cleaned = 0;
+  const ticking = scoped((scope) => {
+    const source = scope.atom(0);
+    scope.effect(() => {
+      source.get();
+      ticks++;
+      return () => {
+        cleaned++;
+      };
+    });
+    return source;
+  });
+  let runs = 0;
+  const stop = c.effect(() => {
+    trigger.get();
+    ticking(c).peek();
+    runs++;
+  });
+  assert.strictEqual(runs, 1);
+  assert.strictEqual(ticks, 1);
+  ticking(c).set(1);
+  assert.strictEqual(ticks, 2);
+  assert.strictEqual(runs, 1, 'reads inside the factory are not tracked by the caller');
+  const cleanedBeforeRerun = cleaned;
+  trigger.set(1);
+  assert.strictEqual(runs, 2);
+  assert.strictEqual(cleaned, cleanedBeforeRerun, 'the factory effect outlives the caller');
+  ticking(c).set(2);
+  assert.strictEqual(ticks, 3);
+  stop();
+  ticking(c).set(3);
+  assert.strictEqual(ticks, 4);
+  c.dispose();
+
+  // Disposed scopes, self re-entry and a failing factory
+  assert.throws(() => counter(c), /\[@zwire\/core\] scoped\(\): scope is disposed/);
+  const loop: (scope?: ReturnType<typeof createScope>) => number = scoped(
+    (scope): number => loop(scope) + 1,
+  );
+  assert.throws(() => loop(a), /re-entered itself/);
+  let attempts = 0;
+  const flaky = scoped(() => {
+    if (++attempts === 1) throw new Error('boom');
+    return attempts;
+  });
+  assert.throws(() => flaky(a), /boom/);
+  assert.strictEqual(flaky(a), 2);
+  assert.strictEqual(flaky(a), 2);
+
+  a.dispose();
+  b.dispose();
+}
+
 export async function testCorePrimitives(): Promise<void> {
+  testScopedDefinitions();
   testHierarchyAndPeek();
   testLensAndGraph();
   testShallowEqual();

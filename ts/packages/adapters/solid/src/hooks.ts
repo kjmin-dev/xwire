@@ -1,6 +1,6 @@
 import { onCleanup, type Accessor } from 'solid-js';
 import type { ReactiveScope, ReadableSignal } from '@zwire/core';
-import { useSignal, useStoreScope, type MaybeAccessor } from './index.ts';
+import { useScope, useSignal, type MaybeAccessor } from './index.ts';
 
 type TransactionHandle =
   | { readonly active: boolean; revert(): void }
@@ -10,7 +10,7 @@ function useTransactionHandle<H extends TransactionHandle>(
   create: (scope: ReactiveScope) => H,
   scope?: ReactiveScope,
 ): () => H {
-  const activeScope = useStoreScope(scope);
+  const activeScope = scope ?? useScope();
   let current: H | undefined;
   let disposed = false;
   onCleanup(() => {
@@ -48,8 +48,11 @@ export function useCollectionTopK<T>(
   k: MaybeAccessor<number>,
   scope?: ReactiveScope,
 ): Accessor<readonly T[]> {
-  return useSignal(() => {
-    const active = typeof collection === 'function' ? collection() : collection;
-    return active.topK(typeof k === 'function' ? k() : k);
-  }, scope);
+  return useSignal(
+    () => {
+      const active = typeof collection === 'function' ? collection() : collection;
+      return active.topK(typeof k === 'function' ? k() : k);
+    },
+    { scope },
+  );
 }

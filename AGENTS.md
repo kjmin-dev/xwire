@@ -14,7 +14,7 @@
 | `spec/` | Language-neutral wire protocol (`protocol.md`, `wire.schema.json`, `conformance.json`) |
 | `ts/packages/core/src/core/` | `@zwire/core` Layer 0 push-pull engine (`scope.ts`, `internal.ts`, `flags.ts`, `types.ts`) |
 | `ts/packages/core/src/{tx,collections,protocol,store,optics,resource,devtools}/` | Tree-shakeable `@zwire/core/*` subpaths (compose with `core/` only) |
-| `ts/packages/adapters/{react,vue,solid,svelte}/` | Companion `@zwire/*` UI adapter packages (peer-depend on `@zwire/core` public API only) |
+| `ts/packages/adapters/{react,vue,solid,svelte}/` | Companion `@zwire/*` UI adapter packages (peer-depend on `@zwire/core`; subpaths mirror `@zwire/core/*` subpaths 1:1) |
 | `rust/crates/zwire{,-core,-tx,-collections,-protocol,-derive}/` | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace |
 | `bridges/{wasm,serde}/` | Optional dependency-bearing Rust bridge crates (`zwire-wasm` via `wasm-bindgen`, `zwire-serde` via `serde`) |
 | `examples/{rust-ts-sync,wasm-orderbook}/` | Live Rust ↔ TypeScript cross-language sync and React + Rust WASM order-book demos |
@@ -22,7 +22,7 @@
 
 ## Core Invariants (Non-Negotiable)
 
-- **Strict 2-Tier Star Topology**: Core (`ts/packages/core/src/core/`, `rust/crates/zwire-core/`) never imports companion subpaths/adapters/crates, and companions never import each other; cross-feature state uses the 5 lazy extension slots (`ts/packages/core/src/core/internal.ts`, `zwire_core::internal`), while UI adapter packages (`ts/packages/adapters/*`) depend solely on `@zwire/core`'s public entrypoint.
+- **Strict 2-Tier Star Topology**: Core (`ts/packages/core/src/core/`, `rust/crates/zwire-core/`) never imports companion subpaths/adapters/crates, and companions never import each other; cross-feature state uses the 5 lazy extension slots (`ts/packages/core/src/core/internal.ts`, `zwire_core::internal`), while UI adapter packages (`ts/packages/adapters/*`) depend only on published `@zwire/core` entry points: an adapter's root entry imports `@zwire/core` alone, and an adapter subpath `@zwire/<fw>/<x>` may additionally import only its mirror `@zwire/core/<x>`.
 - **Zero-Global Scopes**: No module-level mutable reactive state; isolate graphs per `ReactiveScope` / `Scope` / `SyncScope`.
 - **Re-entrancy & Deadlock Freedom (Rust)**: Release `RefCell` borrows and `MutexGuard` before every user callback; store `WeakScope` / `WeakSyncScope` (never strong clones) in scope-owned closures; zero external runtime dependencies.
 - **Cross-Language Parity**: Any change to optimistic rebase, STM drafts, Top-K collection semantics, or wire JSON format must update `spec/conformance.json`, run `mise run sync:spec`, and pass TS, Rust, and `examples/rust-ts-sync` verification.
@@ -42,3 +42,4 @@
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): 3-layer star topology, 5 lazy slots, TS & Rust invariants.
 - [`docs/RUST-1.100-GUIDELINES.md`](docs/RUST-1.100-GUIDELINES.md): Rust 1.100 patterns, Clippy baseline (`rust/Cargo.toml`, `rust/clippy.toml`), and non-lintable Rust rules.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) & [`docs/ADR-001-empirical-selection.md`](docs/ADR-001-empirical-selection.md): V8/JSC benchmark methodology and architectural ADRs.
+- [`docs/ADR-002-adapter-ergonomics.md`](docs/ADR-002-adapter-ergonomics.md): UI adapter dependency rule (mirror subpaths), hook conventions, and per-flow adapter APIs.

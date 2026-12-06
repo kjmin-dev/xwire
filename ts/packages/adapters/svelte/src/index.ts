@@ -1,12 +1,15 @@
-import { getContext, setContext } from 'svelte';
+import { getContext, onDestroy, setContext } from 'svelte';
 import { createSubscriber } from 'svelte/reactivity';
 import type { Readable, Writable } from 'svelte/store';
 import {
+  createChildScope,
   defaultScope,
   type EqualityFn,
   type FieldSubscribable,
   type ReactiveScope,
   type ReadableSignal,
+  type ScopeMode,
+  type Scoped,
   type WritableSignal,
 } from '@zwire/core';
 
@@ -27,21 +30,53 @@ export interface AtomRef<T> {
   current: T;
 }
 
-const SCOPE_KEY: unique symbol = /* @__PURE__ */ Symbol('zwire.scope');
-
-/** Provides `scope` to every descendant of the current component (call during component init). */
-export function provideScope(scope: ReactiveScope | (() => ReactiveScope)): void {
-  setContext(SCOPE_KEY, typeof scope === 'function' ? scope : () => scope);
+/** Options shared by every hook; `scope` overrides the scope provided through context. */
+export interface HookOptions {
+  scope?: ReactiveScope;
 }
 
-export function useStoreScope(override?: ReactiveScope): ReactiveScope {
-  if (override !== undefined) return override;
+export interface SelectorOptions<S> extends HookOptions {
+  equals?: EqualityFn<S>;
+}
+
+const SCOPE_KEY: unique symbol = /* @__PURE__ */ Symbol('zwire.scope');
+
+/**
+ * Provides a scope to every descendant of the current component (call during component init) and
+ * returns it. Without a scope, or while a getter returns `undefined`, it provides a scope it
+ * creates under the enclosing one and disposes with the component.
+ */
+export function provideScope(
+  scope?: ReactiveScope | (() => ReactiveScope | undefined),
+  options?: { mode?: ScopeMode },
+): ReactiveScope {
+  const parent = useScope();
+  let owned: ReactiveScope | undefined;
+  const own = (): ReactiveScope => (owned ??= createChildScope(parent, { mode: options?.mode }));
+  const get = (): ReactiveScope => {
+    const given = typeof scope === 'function' ? scope() : scope;
+    if (given === undefined) return own();
+    if (given.disposed) throw new Error('[@zwire/svelte] provideScope() received a disposed scope');
+    return given;
+  };
+  onDestroy(() => owned?.dispose());
+  setContext(SCOPE_KEY, get);
+  return get();
+}
+
+/** The scope provided through context, or `defaultScope` outside component initialisation. */
+export function useScope(): ReactiveScope {
   try {
     return getContext<(() => ReactiveScope) | undefined>(SCOPE_KEY)?.() ?? defaultScope;
   } catch {
     // Outside component initialisation there is no context to read.
     return defaultScope;
   }
+}
+
+/** The instance of a `scoped()` definition for the active scope. */
+export function useScoped<T>(definition: Scoped<T>, options?: HookOptions): T {
+  return definition(options?.scope ?? useScope());
 }
 
 /**
@@ -72,9 +107,9 @@ function tracker<T, Sig extends ReadableSignal<T>>(
  */
 export function useSignal<T>(
   signal: MaybeGetter<ReadableSignal<T>>,
-  scope?: ReactiveScope,
+  options?: HookOptions,
 ): SignalRef<T> {
-  const read = tracker<T, ReadableSignal<T>>(signal, useStoreScope(scope));
+  const read = tracker<T, ReadableSignal<T>>(signal, options?.scope ?? useScope());
   return {
     get current(): T {
       return read().get();
@@ -82,14 +117,12 @@ export function useSignal<T>(
   };
 }
 
-export const useAtomValue: typeof useSignal = useSignal;
-
 /** Two-way view over a writable zwire signal; assigning `current` writes the signal. */
 export function useAtom<T>(
   signal: MaybeGetter<WritableSignal<T>>,
-  scope?: ReactiveScope,
+  options?: HookOptions,
 ): AtomRef<T> {
-  const read = tracker<T, WritableSignal<T>>(signal, useStoreScope(scope));
+  const read = tracker<T, WritableSignal<T>>(signal, options?.scope ?? useScope());
   return {
     get current(): T {
       return read().get();
@@ -107,11 +140,11 @@ export function useAtom<T>(
 export function useSelector<T, S>(
   source: MaybeGetter<ReadableSignal<T>>,
   selector: (value: T) => S,
-  equals?: EqualityFn<S>,
-  scope?: ReactiveScope,
+  equalsOrOptions?: EqualityFn<S> | SelectorOptions<S>,
 ): SignalRef<S> {
-  const activeScope = useStoreScope(scope);
-  const eq = equals ?? Object.is;
+  const opts = typeof equalsOrOptions === 'function' ? undefined : equalsOrOptions;
+  const activeScope = opts?.scope ?? useScope();
+  const eq = (typeof equalsOrOptions === 'function' ? equalsOrOptions : opts?.equals) ?? Object.is;
   let has = false;
   let last: S;
   let active: ReadableSignal<T> | undefined;
@@ -159,8 +192,8 @@ export function useSelector<T, S>(
 }
 
 /** Adapts a zwire signal to the Svelte store contract (`$store` auto-subscription). */
-export function toReadable<T>(signal: ReadableSignal<T>, scope?: ReactiveScope): Readable<T> {
-  const activeScope = useStoreScope(scope);
+export function toReadable<T>(signal: ReadableSignal<T>, options?: HookOptions): Readable<T> {
+  const activeScope = options?.scope ?? useScope();
   return {
     subscribe(run) {
       const stop = activeScope.subscribe(signal, run);
@@ -176,9 +209,9 @@ export function toReadable<T>(signal: ReadableSignal<T>, scope?: ReactiveScope):
 }
 
 /** Adapts a writable zwire signal to a Svelte writable store (`bind:value={$store}`). */
-export function toWritable<T>(signal: WritableSignal<T>, scope?: ReactiveScope): Writable<T> {
+export function toWritable<T>(signal: WritableSignal<T>, options?: HookOptions): Writable<T> {
   return {
-    subscribe: toReadable(signal, scope).subscribe,
+    subscribe: toReadable(signal, options).subscribe,
     set(value) {
       signal.set(() => value);
     },
