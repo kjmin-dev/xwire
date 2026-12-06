@@ -1,0 +1,23 @@
+[package]
+name = "zwire-serde"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Optional serde Serialize/Deserialize bridge for zwire-protocol WireValue, WireCodec, and StatePatch"
+repository = "https://github.com/kjmin-dev/zwire"
+readme = "README.md"
+keywords = ["reactive", "serde", "wire", "protocol", "no-std"]
+categories = ["encoding", "no-std"]
+
+[features]
+default = ["std"]
+std = ["serde/std", "zwire-protocol/std"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["alloc"] }
+zwire-protocol = { path = "../../rust/crates/zwire-protocol", version = "0.2.0", default-features = false }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+zwire = { path = "../../rust/crates/zwire", version = "0.2.0" }

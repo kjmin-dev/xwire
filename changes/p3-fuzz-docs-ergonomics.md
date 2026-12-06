@@ -1,0 +1,5 @@
+- **Store** — Add `ObjectStore.deleteKey(key)` and `DeepStore.deleteKey(key)`, and fix optimistic-layer deletion tracking and committed-snapshot comparison in `ObjectStore`.
+- **Optics** — Add LRU eviction via `AtomMapOptions.maxEntries`, preserving watched and active-intent entries.
+- **Rust** — Add the optional `#![no_std]` (`alloc`) `zwire-serde` bridge crate under `bridges/serde/` for `WireValue`, `WireCodec`, and `StatePatch` serialization while keeping `rust/` zero-dependency.
+- **Spec** — Upgrade `spec/conformance.json` to v4 with diamond error-recovery and shared-seed TS/Rust (`Scope` and `SyncScope`) differential fuzz vectors; expand TS fuzz suites and add automated `docs/API.md` export-drift verification (`check:docs`).
+- **Benchmarks** — Refresh V8 and JSC benchmark snapshots (`ts/bench/results_v8.json`, `ts/bench/results_jsc.json`) and `docs/BENCHMARKS.md` for `@zwire/*`.

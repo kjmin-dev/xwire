@@ -19,6 +19,7 @@ const RUST_CRATE_MANIFESTS = [
   'rust/crates/zwire-protocol/Cargo.toml',
   'rust/crates/zwire/Cargo.toml',
   'bridges/wasm/Cargo.toml',
+  'bridges/serde/Cargo.toml',
 ] as const;
 
 function main(): void {
@@ -60,7 +61,7 @@ function main(): void {
     );
     fs.writeFileSync(
       abs,
-      rel === 'bridges/wasm/Cargo.toml'
+      rel.startsWith('bridges/')
         ? updated.replace(/^version = "[^"]+"/m, `version = "${nextVersion}"`)
         : updated,
       'utf8',

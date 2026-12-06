@@ -94,6 +94,7 @@ jobs:
           npm run verify:dist
           npm run verify:dist:bun
           npm run verify:dist:runtime
+          npm run check:docs
           npm test
           npm run test:bun
 
@@ -117,6 +118,17 @@ jobs:
           cargo test --workspace --doc
           cargo check --workspace --target wasm32-unknown-unknown --no-default-features
           cargo check -p zwire --target wasm32-unknown-unknown --no-default-features --features "core tx collections protocol"
+          cargo fmt --manifest-path ../bridges/wasm/Cargo.toml --check
+          cargo fmt --manifest-path ../bridges/serde/Cargo.toml --check
+          cargo clippy --manifest-path ../bridges/wasm/Cargo.toml --all-targets --all-features -- -D warnings
+          cargo clippy --manifest-path ../bridges/serde/Cargo.toml --all-targets --all-features -- -D warnings
+          cargo clippy --manifest-path ../bridges/serde/Cargo.toml --no-default-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path ../bridges/wasm/Cargo.toml --all-features --no-deps
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path ../bridges/serde/Cargo.toml --all-features --no-deps
+          cargo check --manifest-path ../bridges/wasm/Cargo.toml --target wasm32-unknown-unknown
+          cargo check --manifest-path ../bridges/serde/Cargo.toml --target wasm32-unknown-unknown --no-default-features
+          cargo test --manifest-path ../bridges/serde/Cargo.toml --all-targets --all-features
+          cargo test --manifest-path ../bridges/serde/Cargo.toml --doc
 
       - name: Verify cross-language example
         run: node ./examples/rust-ts-sync/run.ts

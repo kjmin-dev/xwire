@@ -105,10 +105,12 @@
         "collectionTopKCases",
         "collectionTransaction",
         "bridgeReplay",
-        "wireFixtures"
+        "wireFixtures",
+        "errorRecoveryDiamond",
+        "differentialFuzz"
       ],
       "properties": {
-        "version": { "type": "integer", "const": 3 },
+        "version": { "type": "integer", "const": 4 },
         "optimisticRebaseCases": {
           "type": "array",
           "items": {
@@ -265,6 +267,54 @@
             "hydratedJson": { "type": "string" },
             "statePatchesJson": { "type": "string" },
             "nestedEscapedJson": { "type": "string" }
+          }
+        },
+        "errorRecoveryDiamond": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "depth",
+            "initial",
+            "failValue",
+            "recoverValue",
+            "modulo",
+            "expectedInitialValue",
+            "expectedRecoveredValue",
+            "expectedRecoveredNodeEvals",
+            "expectedNotifications"
+          ],
+          "properties": {
+            "depth": { "type": "integer", "minimum": 1 },
+            "initial": { "type": "integer" },
+            "failValue": { "type": "integer" },
+            "recoverValue": { "type": "integer" },
+            "modulo": { "type": "integer", "minimum": 1 },
+            "expectedInitialValue": { "type": "integer" },
+            "expectedRecoveredValue": { "type": "integer" },
+            "expectedRecoveredNodeEvals": { "type": "integer", "minimum": 1 },
+            "expectedNotifications": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "differentialFuzz": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "seed",
+            "steps",
+            "expectedFinalAtoms",
+            "expectedFinalComputeds",
+            "expectedFinalCommitted",
+            "expectedTotalNotifications",
+            "expectedTraceHash"
+          ],
+          "properties": {
+            "seed": { "type": "integer", "minimum": 1 },
+            "steps": { "type": "integer", "minimum": 1 },
+            "expectedFinalAtoms": { "type": "array", "items": { "type": "integer" } },
+            "expectedFinalComputeds": { "type": "array", "items": { "type": "integer" } },
+            "expectedFinalCommitted": { "type": "array", "items": { "type": "integer" } },
+            "expectedTotalNotifications": { "type": "integer", "minimum": 0 },
+            "expectedTraceHash": { "type": "string", "pattern": "^0x[0-9a-f]{16}$" }
           }
         }
       }

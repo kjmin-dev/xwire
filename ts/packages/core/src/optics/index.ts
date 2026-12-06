@@ -25,6 +25,7 @@ export interface AtomMapOptions<V = any> {
   eviction?: AtomMapEviction;
   equals?: EqualityFn<V>;
   ttl?: number;
+  maxEntries?: number;
 }
 
 export interface AtomMap<K, V> {
@@ -121,18 +122,8 @@ function clearTimer<K, V>(m: AtomMapImpl<K, V>, key: K): void {
   }
 }
 
-function tryEvict<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
-  if (m._m.get(key) !== atom) return;
-  if (atom.flags & F_WATCHING) return;
-  if (atom._ext !== undefined && atom._ext.intents !== undefined && atom._ext.intents.length > 0) {
-    return;
-  }
-  if (m._ev === 'unchanged') {
-    const init = m._in!.get(key) as V;
-    const eq = m._eq;
-    const cur = atom._val;
-    if (!(eq !== undefined ? eq(cur, init) : Object.is(cur, init))) return;
-  }
+function evictEntry<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
+  clearTimer(m, key);
   m._m.delete(key);
   m._in?.delete(key);
   if (m._la === atom) {
@@ -141,36 +132,65 @@ function tryEvict<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
   }
 }
 
+function isPinnedAtom<V>(atom: AtomNode<V>): boolean {
+  return (
+    (atom.flags & F_WATCHING) !== 0 ||
+    (atom._ext !== undefined && atom._ext.intents !== undefined && atom._ext.intents.length > 0)
+  );
+}
+
+function tryEvict<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
+  if (m._m.get(key) !== atom || isPinnedAtom(atom)) return;
+  if (m._ev === 'unchanged') {
+    const init = m._in!.get(key) as V;
+    const eq = m._eq;
+    const cur = atom._val;
+    if (!(eq !== undefined ? eq(cur, init) : Object.is(cur, init))) return;
+  }
+  evictEntry(m, key, atom);
+}
+
+function enforceMaxEntries<K, V>(m: AtomMapImpl<K, V>, skipKey: K | typeof UNSET): void {
+  const mx = m._mx;
+  if (!(mx > 0) || m._m.size <= mx) return;
+  for (const [k, a] of m._m) {
+    if (Object.is(k, skipKey) || isPinnedAtom(a)) continue;
+    evictEntry(m, k, a);
+    if (m._m.size <= mx) break;
+  }
+}
+
 function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
   const init = m._fn(key);
   let atom!: AtomNode<V>;
   const opts: AtomOptions<V> = {};
   if (m._eq !== undefined) opts.equals = m._eq;
-  if (m._ev !== 'none') {
-    if (m._ev === 'unchanged') {
-      (m._in ??= new Map()).set(key, init);
-    }
-    if (m._tl > 0) {
-      opts.onWatched = () => {
-        clearTimer(m, key);
-      };
+  const ev = m._ev;
+  if (ev !== 'none' || m._mx > 0) {
+    if (ev === 'unchanged') (m._in ??= new Map()).set(key, init);
+    const onIdle = (): void => {
+      if (ev !== 'none') tryEvict(m, key, atom);
+      enforceMaxEntries(m, UNSET);
+    };
+    if (ev !== 'none' && m._tl > 0) {
+      opts.onWatched = () => clearTimer(m, key);
       opts.onUnwatched = () => {
         clearTimer(m, key);
         const id = setTimeout(() => {
           m._tm?.delete(key);
-          tryEvict(m, key, atom);
+          onIdle();
         }, m._tl);
         (id as { unref?: () => void }).unref?.();
         (m._tm ??= new Map()).set(key, id);
+        enforceMaxEntries(m, UNSET);
       };
     } else {
-      opts.onUnwatched = () => {
-        tryEvict(m, key, atom);
-      };
+      opts.onUnwatched = onIdle;
     }
   }
   atom = m._sc.atom(init, opts);
   m._m.set(key, atom);
+  enforceMaxEntries(m, key);
   return atom;
 }
 
@@ -180,6 +200,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   declare _ev: AtomMapEviction;
   declare _eq: EqualityFn<V> | undefined;
   declare _tl: number;
+  declare _mx: number;
   declare _m: Map<K, AtomNode<V>>;
   declare _in: Map<K, V> | undefined;
   declare _tm: Map<K, ReturnType<typeof setTimeout>> | undefined;
@@ -192,6 +213,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     this._ev = opts?.eviction ?? 'unchanged';
     this._eq = opts?.equals;
     this._tl = opts?.ttl !== undefined && opts.ttl > 0 ? opts.ttl : 0;
+    this._mx = opts?.maxEntries ?? 0;
     this._m = new Map();
     this._in = undefined;
     this._tm = undefined;
@@ -213,6 +235,9 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     let atom = this._m.get(key);
     if (atom === undefined) {
       atom = createMapEntry(this, key);
+    } else if (this._mx > 0) {
+      this._m.delete(key);
+      this._m.set(key, atom);
     }
     this._lk = key;
     this._la = atom;
@@ -222,7 +247,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   peek(key: K): Atom<V> | undefined {
     if (this._la !== undefined && Object.is(this._lk, key)) return this._la;
     const atom = this._m.get(key);
-    if (atom !== undefined) {
+    if (atom !== undefined && this._mx === 0) {
       this._lk = key;
       this._la = atom;
     }
@@ -238,13 +263,13 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   delete(key: K): boolean {
-    clearTimer(this, key);
-    this._in?.delete(key);
-    if (Object.is(this._lk, key)) {
-      this._lk = UNSET;
-      this._la = undefined;
+    const atom = this._m.get(key);
+    if (atom === undefined) {
+      clearTimer(this, key);
+      return false;
     }
-    return this._m.delete(key);
+    evictEntry(this, key, atom);
+    return true;
   }
 
   clear(): void {

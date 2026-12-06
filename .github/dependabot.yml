@@ -38,3 +38,21 @@ updates:
       cargo-dependencies:
         patterns:
           - '*'
+
+  - package-ecosystem: cargo
+    directory: /bridges/wasm
+    schedule:
+      interval: weekly
+    groups:
+      cargo-dependencies:
+        patterns:
+          - '*'
+
+  - package-ecosystem: cargo
+    directory: /bridges/serde
+    schedule:
+      interval: weekly
+    groups:
+      cargo-dependencies:
+        patterns:
+          - '*'

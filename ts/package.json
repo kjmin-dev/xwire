@@ -13,6 +13,7 @@
     "verify:dist": "node ./scripts/verify-dist.ts",
     "verify:dist:bun": "bun ./scripts/verify-dist.ts",
     "verify:dist:runtime": "node ./scripts/verify-dist-runtime.mjs",
+    "check:docs": "node ../scripts/check-docs.ts",
     "typecheck": "tsrs -p tsconfig.json --noEmit --fast && tsrs -p tsconfig.packages.json --noEmit --fast",
     "typecheck:bench": "tsrs -p bench/tsconfig.json --noEmit --fast",
     "lint": "oxlint",

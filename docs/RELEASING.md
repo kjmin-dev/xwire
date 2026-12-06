@@ -23,6 +23,7 @@ Configure Trusted Publishing on each package with the same GitHub Actions identi
 | npm | `@zwire/solid` | https://www.npmjs.com/package/@zwire/solid/access |
 | npm | `@zwire/svelte` | https://www.npmjs.com/package/@zwire/svelte/access |
 | crates.io | `zwire-wasm` | https://crates.io/crates/zwire-wasm/settings |
+| crates.io | `zwire-serde` | https://crates.io/crates/zwire-serde/settings |
 | crates.io | `zwire-derive` | https://crates.io/crates/zwire-derive/settings |
 | crates.io | `zwire-core` | https://crates.io/crates/zwire-core/settings |
 | crates.io | `zwire-collections` | https://crates.io/crates/zwire-collections/settings |

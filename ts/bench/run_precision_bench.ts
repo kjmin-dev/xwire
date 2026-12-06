@@ -2709,7 +2709,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       id: 'zwire_store_object',
       label: '@zwire/core/store { createObjectStore }',
       exportExpr: `export { createObjectStore } from './packages/core/src/store/index.ts';`,
-      budgetGzipBytes: 2099,
+      budgetGzipBytes: 2140,
       budgetKind: 'delta',
     },
     {

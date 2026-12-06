@@ -13,11 +13,12 @@
 | :--- | :--- |
 | `spec/` | Language-neutral wire protocol (`protocol.md`, `wire.schema.json`, `conformance.json`) |
 | `ts/packages/core/src/core/` | `@zwire/core` Layer 0 push-pull engine (`scope.ts`, `internal.ts`, `flags.ts`, `types.ts`) |
-| `ts/packages/core/src/{tx,collections,protocol,store,optics}/` | Tree-shakeable `@zwire/core/*` subpaths (compose with `core/` only) |
+| `ts/packages/core/src/{tx,collections,protocol,store,optics,resource,devtools}/` | Tree-shakeable `@zwire/core/*` subpaths (compose with `core/` only) |
 | `ts/packages/adapters/{react,vue,solid,svelte}/` | Companion `@zwire/*` UI adapter packages (peer-depend on `@zwire/core` public API only) |
-| `rust/crates/zwire{,-core,-tx,-collections,-protocol}/` | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace |
-| `examples/rust-ts-sync/` | Live zero-dependency Rust server ↔ TypeScript client cross-language sync demo |
-| `ts/tests/`, `ts/bench/`, `ts/scripts/`, `scripts/` | 24-suite Node/Bun tests, 15-run isolated benchmarks, dist verifiers, monorepo release scripts |
+| `rust/crates/zwire{,-core,-tx,-collections,-protocol,-derive}/` | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace |
+| `bridges/{wasm,serde}/` | Optional dependency-bearing Rust bridge crates (`zwire-wasm` via `wasm-bindgen`, `zwire-serde` via `serde`) |
+| `examples/{rust-ts-sync,wasm-orderbook}/` | Live Rust ↔ TypeScript cross-language sync and React + Rust WASM order-book demos |
+| `ts/tests/`, `ts/bench/`, `ts/scripts/`, `scripts/` | 27-suite Node/Bun tests, 15-run isolated benchmarks, dist & docs verifiers, monorepo release scripts |
 
 ## Core Invariants (Non-Negotiable)
 
@@ -30,9 +31,9 @@
 
 - Pinned runtimes: `mise.toml` (`node 26.14.0`, `bun 1.3.11`) and `rust/rust-toolchain.toml` (`1.100.0`, Edition 2024).
 - Unified task runner (`mise.toml`):
-  - `mise run check` (`check:spec`, `check:changelog`, `check:ts`, `check:rust`)
-  - `mise run build:ts` (`build`, `verify:dist`, `verify:dist:bun`, `verify:dist:runtime`)
-  - `mise run test` (`test:ts`, `test:rust`, `test:examples`)
+  - `mise run check` (`check:spec`, `check:changelog`, `check:ts`, `check:rust`, `check:bridges`)
+  - `mise run build:ts` (`build`, `verify:dist`, `verify:dist:bun`, `verify:dist:runtime`), then `mise run check:docs`
+  - `mise run test` (`test:ts`, `test:rust`, `test:bridges`, `test:examples`)
 - Additional TS bench/bundle checks (`cd ts`): `npm run typecheck:bench`, `node ./bench/run_precision_bench.ts --check-bundles`, `bun ./bench/run_precision_bench.ts --check-bundles`.
 - Additional Rust packaging check (`cd rust`): `cargo package --offline --workspace` + local-registry test (see `.github/workflows/ci.yml`).
 
