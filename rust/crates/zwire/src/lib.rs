@@ -75,8 +75,8 @@ pub mod prelude {
     #[cfg(feature = "core")]
     pub use crate::core::{
         Atom, AtomOptions, BatchGuard, Computed, ComputedOptions, CoreError, EvalContext,
-        HookGuard, NodeId, Owner, OwnerId, Scope, ScopeMode, Scoped, Signal, Subscription,
-        WatchOptions, WeakScope,
+        GraphNodeInfo, GraphNodeKind, GraphNodeState, HookGuard, NodeId, Owner, OwnerId, Scope,
+        ScopeMode, Scoped, Signal, Subscription, WatchOptions, WeakScope,
     };
     #[cfg(feature = "sync")]
     pub use crate::core::{

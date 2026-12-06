@@ -2134,3 +2134,102 @@ fn sync_scope_child_scoped_scheduler_projection_and_catch_error() {
     sc.set(n, 3);
     assert_eq!(sc.get(proj), vec![2, 3]);
 }
+
+#[test]
+fn scope_and_sync_scope_inspect_graph_v2() {
+    use crate::{ComputedOptions, GraphNodeKind, GraphNodeState};
+
+    let scope = Scope::new();
+    let a = scope.atom_with_eq(10i32, AtomOptions::new().label("price"));
+    let b = scope.computed_with(
+        move |cx, _| cx.get(a) * 2,
+        ComputedOptions::new()
+            .label("doubled")
+            .equals(|x, y| x == y),
+    );
+    let seen = Rc::new(Cell::new(0i32));
+    let seen_c = Rc::clone(&seen);
+    let _eff = scope.effect(move |cx| {
+        seen_c.set(cx.get(b));
+        None
+    });
+    assert_eq!(seen.get(), 20);
+
+    let snap = scope.inspect_graph();
+    let a_info = snap.iter().find(|n| n.id == a.id()).expect("atom");
+    let b_info = snap.iter().find(|n| n.id == b.id()).expect("computed");
+    assert_eq!(a_info.kind, GraphNodeKind::Atom);
+    assert_eq!(a_info.label.as_deref(), Some("price"));
+    assert_eq!(a_info.state, GraphNodeState::Clean);
+    assert_eq!(b_info.kind, GraphNodeKind::Computed);
+    assert_eq!(b_info.label.as_deref(), Some("doubled"));
+    assert_eq!(b_info.dependencies, vec![a.id()]);
+    assert!(a_info.subscribers.contains(&b.id()));
+    let effects: Vec<_> = snap
+        .iter()
+        .filter(|n| n.kind == GraphNodeKind::Effect)
+        .collect();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(
+        snap.iter()
+            .filter(|n| n.kind == GraphNodeKind::Subscription)
+            .count(),
+        0
+    );
+    assert_eq!(effects[0].subscribers, Vec::new());
+
+    scope.dispose_scope();
+    assert_eq!(scope.inspect_graph(), Vec::new());
+
+    #[cfg(feature = "sync")]
+    {
+        use crate::{SyncAtomOptions, SyncComputedOptions, SyncScope};
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicI32, Ordering};
+
+        let sync = SyncScope::new();
+        let sa = sync.atom_with_eq(5i32, SyncAtomOptions::new().label("sync_price"));
+        let sb = sync.computed_with(
+            move |cx, _| cx.get(sa) + 1,
+            SyncComputedOptions::new()
+                .label("sync_next")
+                .equals(|x, y| x == y),
+        );
+        let s_seen = Arc::new(AtomicI32::new(0));
+        let s_seen_c = Arc::clone(&s_seen);
+        let _seff = sync.effect(move |cx| {
+            s_seen_c.store(cx.get(sb), Ordering::SeqCst);
+            None
+        });
+        assert_eq!(s_seen.load(Ordering::SeqCst), 6);
+
+        let ssnap = sync.inspect_graph();
+        let sa_info = ssnap.iter().find(|n| n.id == sa.id()).expect("sync atom");
+        let sb_info = ssnap
+            .iter()
+            .find(|n| n.id == sb.id())
+            .expect("sync computed");
+        assert_eq!(sa_info.kind, GraphNodeKind::Atom);
+        assert_eq!(sa_info.label.as_deref(), Some("sync_price"));
+        assert_eq!(sb_info.kind, GraphNodeKind::Computed);
+        assert_eq!(sb_info.label.as_deref(), Some("sync_next"));
+        assert_eq!(sb_info.dependencies, vec![sa.id()]);
+        assert_eq!(
+            ssnap
+                .iter()
+                .filter(|n| n.kind == GraphNodeKind::Effect)
+                .count(),
+            1
+        );
+        assert_eq!(
+            ssnap
+                .iter()
+                .filter(|n| n.kind == GraphNodeKind::Subscription)
+                .count(),
+            0
+        );
+
+        sync.dispose_scope();
+        assert_eq!(sync.inspect_graph(), Vec::new());
+    }
+}

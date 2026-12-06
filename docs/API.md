@@ -100,9 +100,9 @@ const content = resource(async (signal) => {
 }, { scope });
 ```
 
-### Graph snapshots with `@zwire/core/devtools`
+### Graph snapshots & event recording with `@zwire/core/devtools`
 
-Use `createInspectableScope(options?)` when you need graph snapshots. Pass `{ label }` when creating an atom or computed to name it. `scope.inspectGraph()` returns nodes with scope-local IDs, kinds, dependency and active subscriber IDs, and the ordered optimistic layer ID for each intent on an atom. An unwatched computed keeps its forward dependencies. Snapshots inspect links without evaluating user code. The recorder holds weak references so abandoned nodes can be collected.
+Use `attachDevtools(scope?, options?: DevtoolsOptions): DevtoolsHandle` to attach graph inspection and a bounded event ring buffer (`maxEvents`, default 256; `includeValues`, default `false`) to any existing `ReactiveScope`, or `createInspectableScope(options?, devtoolsOptions?): InspectableScope` for a convenience scope with `inspectGraph()`, `events()`, `clearEvents()`, `toMermaid()`, and `toDot()`. Pass `{ label }` when creating an atom or computed to name it. `inspectGraph()` returns `GraphNode[]` with scope-local IDs, kinds (`'atom' | 'computed' | 'effect' | 'subscription'`), `GraphNodeState` (`'clean' | 'pending' | 'dirty' | 'error' | 'disposed'`), versions, dependency and active subscriber IDs (excluding internal `effect()` backing subscriptions), optimistic layer sequences, optional `value`/`committedValue`, and per-computed `computeCount`/`lastDurationMs`. `events()` returns a chronological snapshot of `DevtoolsEvent` (`write`, `compute`, `flush`, `error`). The recorder holds weak references so abandoned nodes can be collected.
 
 ## 2. `@zwire/core/tx`
 
@@ -307,8 +307,9 @@ The runtime crates support `no_std` with `alloc`; `SyncScope` requires the `sync
 
 - **Single-threaded arena (`Scope`, `no_std + alloc`):**
   - `Scope::new()`, `Scope::ssr()`, `Scope::with_mode(ScopeMode)`, `Scope::with_scheduler(mode, sched)`, `scope.child_scope()`, `scope.on_dispose(f)`, `scope.flush()`, `Scoped<T>`, `scope.dispose(signal) -> bool`, `scope.dispose_id(id) -> bool`, `scope.dispose_scope()`, `scope.is_disposed()`
-  - `scope.atom(val)` / `scope.atom_with(val, AtomOptions)` -> `Atom<T>` (scope-bound `Copy` generational handle; `NodeId` / `Signal<T>`)
-  - `scope.computed(|cx| ...)` / `scope.computed_with(..., ComputedOptions)` -> `Computed<T>` (scope-bound `Copy`; `EvalContext` with `cx.peek` / `cx.try_peek`), `scope.projection(initial, |cx, draft| ...)`
+  - `scope.atom(val)` / `scope.atom_with(val, AtomOptions)` (`label`, `key`, `equals`, `on_watched`, `on_unwatched`) -> `Atom<T>` (scope-bound `Copy` generational handle; `NodeId` / `Signal<T>`)
+  - `scope.computed(|cx| ...)` / `scope.computed_with(..., ComputedOptions)` (`label`, `equals`, `on_watched`, `on_unwatched`) -> `Computed<T>` (scope-bound `Copy`; `EvalContext` with `cx.peek` / `cx.try_peek`), `scope.projection(initial, |cx, draft| ...)`
+  - Graph inspection: `scope.inspect_graph() -> Vec<GraphNodeInfo>` (`GraphNodeKind`, `GraphNodeState`, labels, dependencies/subscribers without duplicate `effect()` backing subs, `optimistic_layers`)
   - Auto-tracking effects & watchers: `scope.effect(|cx| ...) -> Subscription` (returns `Option<CleanupFn>`), `scope.split_effect(track, run) -> Subscription`, `scope.watch(sig, cb, WatchOptions) -> Subscription`, `scope.subscribe_selected(sig, selector, listener) -> Subscription`
   - Zero-`Clone` reads: `scope.with(sig, |v| ...)`, `scope.get_rc(sig)`, plus `scope.get(sig)` (`T: Clone`), `scope.try_get(sig) -> Result<T, CoreError>`, `scope.peek(sig)` / `scope.try_peek(sig)`
   - Writes & batching: `scope.set(atom, val)`, `scope.update(atom, |v| ...)`, `scope.batch(|| ...)`, `scope.batch_guard() -> BatchGuard<'_>`, `scope.untracked(|| ...)`
@@ -316,7 +317,7 @@ The runtime crates support `no_std` with `alloc`; `SyncScope` requires the `sync
   - Weak back-references: `scope.downgrade() -> WeakScope`
 - **Thread-safe arena (`SyncScope`, `feature = "sync"`, `Send + Sync`):**
   - `SyncScope::new()`, `SyncScope::ssr()`, `SyncScope::with_scheduler(mode, sched)`, `sync.child_scope()`, `sync.on_dispose(f)`, `sync.flush()`, `SyncScoped<T>`, `sync.projection(initial, |cx, draft| ...)`, `sync.dispose(signal) -> bool`, `sync.dispose_id(id) -> bool`, `sync.dispose_scope()`, `sync.is_disposed()`, `sync.downgrade() -> WeakSyncScope`
-  - `sync.atom` / `atom_with` (`SyncAtomOptions`) -> `SyncAtom<T>` / `SyncSignal<T>`, `sync.computed` / `computed_with` (`SyncComputedOptions`) -> `SyncComputed<T>` (`SyncEvalContext` with `peek`/`try_peek`), `sync.effect` (`SyncCleanupFn`), `sync.split_effect`, `sync.watch`, `sync.subscribe_selected` -> `SyncSubscription`
+  - `sync.atom` / `atom_with` (`SyncAtomOptions` with `label`, `key`, `equals`, `on_watched`, `on_unwatched`) -> `SyncAtom<T>` / `SyncSignal<T>`, `sync.computed` / `computed_with` (`SyncComputedOptions` with `label`) -> `SyncComputed<T>` (`SyncEvalContext` with `peek`/`try_peek`), `sync.effect` (`SyncCleanupFn`), `sync.split_effect`, `sync.watch`, `sync.subscribe_selected` -> `SyncSubscription`, `sync.inspect_graph() -> Vec<GraphNodeInfo>`
   - `sync.get`, `sync.try_get`, `sync.peek`, `sync.try_peek`, `sync.get_arc`, `sync.with`, `sync.set`, `sync.update` (optimistic retry), `sync.try_update_once`, `sync.batch`, `sync.batch_guard() -> SyncBatchGuard<'_>`, `sync.subscribe`, `sync.on_watched` / `sync.on_unwatched` -> `SyncHookGuard`, `sync.has_commit_observers()`
   - `SyncAtomOptions::key` assigns a protocol key. Register a `WireCodec` through `register_sync_hydratable` to encode and decode that atom.
   - The arena uses `std::sync::RwLock` for shared concurrent reads and releases locks before equality, replay, encoding and subscriber callbacks; `Drop` cleans up remaining hooks and owners. The `sync` feature requires `std`. The single-threaded `Scope` remains available with `alloc` on embedded targets.

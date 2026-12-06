@@ -27,8 +27,9 @@ pub use sync::{
     SyncEvalContext, SyncHookGuard, SyncScope, SyncSignal, SyncSubscription, WeakSyncScope,
 };
 pub use types::{
-    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
-    NodeId, OwnerId, ScopeMode, Signal, Subscription, WatchOptions,
+    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, GraphNodeInfo,
+    GraphNodeKind, GraphNodeState, HookGuard, NodeId, OwnerId, ScopeMode, Signal, Subscription,
+    WatchOptions,
 };
 #[cfg(feature = "sync")]
 pub use {changes::SyncChanges, owner::SyncOwner, owner::SyncScoped};

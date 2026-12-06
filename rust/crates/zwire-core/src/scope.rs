@@ -16,9 +16,9 @@ use crate::internal::{
     AnyVal, AtomExt, DraftInterceptor, LayerIntentRecord, ScopeInstrumentation, WriteCaptureFn,
 };
 use crate::types::{
-    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
-    NodeId, OwnerId, ScopeMode, Signal, Subscription, TypedEqFn, UnwatchedCallback, WatchOptions,
-    WatchedCallback,
+    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, GraphNodeInfo,
+    GraphNodeKind, GraphNodeState, HookGuard, NodeId, OwnerId, ScopeMode, Signal, Subscription,
+    TypedEqFn, UnwatchedCallback, WatchOptions, WatchedCallback,
 };
 
 const NONE: u32 = u32::MAX;
@@ -409,6 +409,7 @@ pub(crate) struct ScopeInner {
     flush_hooks: VecDeque<(u64, Rc<dyn Fn()>)>,
     keyed: BTreeMap<String, NodeId>,
     keyed_rev: BTreeMap<NodeId, String>,
+    labels: BTreeMap<NodeId, String>,
     hydrated: BTreeMap<String, AnyVal>,
     write_captures: Vec<(u64, WriteCaptureFn)>,
     inst_entries: Vec<InstEntry>,
@@ -450,6 +451,7 @@ impl ScopeInner {
             flush_hooks: VecDeque::new(),
             keyed: BTreeMap::new(),
             keyed_rev: BTreeMap::new(),
+            labels: BTreeMap::new(),
             hydrated: BTreeMap::new(),
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
@@ -1379,7 +1381,7 @@ impl Scope {
 
     /// Creates a writable [`Atom<T>`] using `T::eq` for change suppression.
     pub fn atom<T: PartialEq + 'static>(&self, initial: T) -> Atom<T> {
-        self.create_atom_inner(initial, default_eq::<T>(), None, None, None)
+        self.create_atom_inner(initial, default_eq::<T>(), None, None, None, None)
     }
 
     /// Creates a writable [`Atom<T>`] with custom [`AtomOptions<T>`].
@@ -1395,6 +1397,7 @@ impl Scope {
             initial,
             eq,
             options.key,
+            options.label,
             options.on_watched,
             options.on_unwatched,
         )
@@ -1414,6 +1417,7 @@ impl Scope {
             initial,
             eq,
             options.key,
+            options.label,
             options.on_watched,
             options.on_unwatched,
         )
@@ -1424,6 +1428,7 @@ impl Scope {
         initial: T,
         eq: EqFn,
         key: Option<String>,
+        label: Option<String>,
         on_watched: Option<WatchedCallback>,
         on_unwatched: Option<UnwatchedCallback>,
     ) -> Atom<T> {
@@ -1466,6 +1471,9 @@ impl Scope {
             }
             inner.keyed_rev.insert(id, k);
         }
+        if let Some(l) = label {
+            inner.labels.insert(id, l);
+        }
 
         Atom::from_id(id)
     }
@@ -1478,6 +1486,7 @@ impl Scope {
         self.create_computed_inner(
             Rc::new(move |cx, _prev| ValSlot::from_value(f(cx))),
             default_eq::<T>(),
+            None,
             None,
             None,
         )
@@ -1494,6 +1503,7 @@ impl Scope {
                 ValSlot::from_value(f(cx, typed_prev))
             }),
             default_eq::<T>(),
+            None,
             None,
             None,
         )
@@ -1515,6 +1525,7 @@ impl Scope {
                 ValSlot::from_value(f(cx, typed_prev))
             }),
             eq,
+            options.label,
             options.on_watched,
             options.on_unwatched,
         )
@@ -1524,6 +1535,7 @@ impl Scope {
         &self,
         compute_fn: ErasedComputeFn,
         eq: EqFn,
+        label: Option<String>,
         on_watched: Option<WatchedCallback>,
         on_unwatched: Option<UnwatchedCallback>,
     ) -> Computed<T> {
@@ -1550,6 +1562,9 @@ impl Scope {
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
             inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+        }
+        if let Some(l) = label {
+            inner.labels.insert(id, l);
         }
 
         Computed::from_id(id)
@@ -2703,6 +2718,7 @@ impl Scope {
             {
                 inner.keyed.remove(&old_key);
             }
+            inner.labels.remove(&id);
 
             let slot = &mut inner.nodes[id.index as usize];
             let disposed = slot.node.take();
@@ -2732,6 +2748,124 @@ impl Scope {
     /// Returns `true` if [`Self::dispose_scope`] has been called on this scope.
     pub fn is_disposed(&self) -> bool {
         self.inner.borrow().disposed
+    }
+
+    /// Returns a point-in-time snapshot of all live nodes in this scope's reactive graph.
+    ///
+    /// Internal backing subscriptions created by [`Self::effect`] are excluded so each user effect
+    /// is reported once with [`GraphNodeKind::Effect`].
+    pub fn inspect_graph(&self) -> Vec<GraphNodeInfo> {
+        let inner = self.inner.borrow();
+        if inner.disposed {
+            return Vec::new();
+        }
+        let sid = inner.scope_id;
+        let mut result = Vec::new();
+        for (idx, slot) in inner.nodes.iter().enumerate() {
+            let Some(node) = slot.node.as_ref() else {
+                continue;
+            };
+            let id = NodeId {
+                scope_id: sid,
+                index: idx as u32,
+                generation: slot.generation,
+            };
+            if let NodeKind::Effect(eff) = &node.kind
+                && eff.dep_link != NONE
+                && let Some(link) = inner
+                    .links
+                    .get(eff.dep_link as usize)
+                    .and_then(Option::as_ref)
+                && inner
+                    .node(link.dep_id(sid))
+                    .is_some_and(|dep| (dep.flags & F_USER_EFFECT) != 0)
+            {
+                continue;
+            }
+            let kind = match &node.kind {
+                NodeKind::Atom(_) => GraphNodeKind::Atom,
+                NodeKind::Computed(_) => {
+                    if (node.flags & F_USER_EFFECT) != 0 {
+                        GraphNodeKind::Effect
+                    } else {
+                        GraphNodeKind::Computed
+                    }
+                }
+                NodeKind::Effect(_) => GraphNodeKind::Subscription,
+            };
+            let state = if (node.flags & F_DISPOSED) != 0 {
+                GraphNodeState::Disposed
+            } else if (node.flags & F_ERROR) != 0 {
+                GraphNodeState::Error
+            } else if (node.flags & F_DIRTY) != 0 {
+                GraphNodeState::Dirty
+            } else if (node.flags & F_PENDING) != 0 {
+                GraphNodeState::Pending
+            } else {
+                GraphNodeState::Clean
+            };
+            let mut dependencies = Vec::new();
+            match &node.kind {
+                NodeKind::Atom(_) => {}
+                NodeKind::Computed(comp) => {
+                    let mut cur = comp.deps;
+                    while cur != NONE {
+                        if let Some(link) = inner.links.get(cur as usize).and_then(Option::as_ref) {
+                            dependencies.push(link.dep_id(sid));
+                            cur = link.next_dep;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                NodeKind::Effect(eff) => {
+                    if eff.dep_link != NONE
+                        && let Some(link) = inner
+                            .links
+                            .get(eff.dep_link as usize)
+                            .and_then(Option::as_ref)
+                    {
+                        dependencies.push(link.dep_id(sid));
+                    }
+                }
+            }
+            let mut subscribers = Vec::new();
+            let is_user_effect = (node.flags & F_USER_EFFECT) != 0;
+            let mut sub_cur = node.subs_head;
+            while sub_cur != NONE {
+                if let Some(link) = inner.links.get(sub_cur as usize).and_then(Option::as_ref) {
+                    let sub_id = link.sub_id(sid);
+                    let skip = is_user_effect
+                        && inner
+                            .node(sub_id)
+                            .is_some_and(|s| matches!(s.kind, NodeKind::Effect(_)));
+                    if !skip {
+                        subscribers.push(sub_id);
+                    }
+                    sub_cur = link.next_sub;
+                } else {
+                    break;
+                }
+            }
+            let optimistic_layers = match &node.kind {
+                NodeKind::Atom(atom) => atom
+                    .ext
+                    .as_ref()
+                    .map_or_default(|ext| ext.intents.iter().map(|i| i.layer_seq).collect()),
+                NodeKind::Computed(_) | NodeKind::Effect(_) => Vec::new(),
+            };
+            result.push(GraphNodeInfo {
+                id,
+                kind,
+                label: inner.labels.get(&id).cloned(),
+                state,
+                version: node.version,
+                dependencies,
+                subscribers,
+                optimistic_layers,
+            });
+        }
+        result
     }
 
     /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
@@ -2804,6 +2938,7 @@ impl Scope {
             let inst_entries = core::mem::take(&mut inner.inst_entries);
             inner.keyed.clear();
             inner.keyed_rev.clear();
+            inner.labels.clear();
             let hydrated = core::mem::take(&mut inner.hydrated);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
             let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);

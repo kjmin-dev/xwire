@@ -21,7 +21,10 @@ use crate::flags::{
     F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
     F_WATCHING,
 };
-use crate::types::{CoreError, ErrorSource, NodeId, OwnerId, ScopeMode, WatchOptions};
+use crate::types::{
+    CoreError, ErrorSource, GraphNodeInfo, GraphNodeKind, GraphNodeState, NodeId, OwnerId,
+    ScopeMode, WatchOptions,
+};
 
 /// Thread-safe type-erased value held by a sync atom.
 pub type SyncVal = Arc<dyn Any + Send + Sync>;
@@ -202,6 +205,7 @@ fn run_sync_unwatch_callback(cb: impl FnOnce()) {
 pub struct SyncAtomOptions<T: Send + Sync + 'static> {
     equals: Option<SyncTypedEqFn<T>>,
     key: Option<String>,
+    label: Option<String>,
     on_watched: Option<SyncWatchedCallback>,
     on_unwatched: Option<SyncUnwatchedCallback>,
 }
@@ -210,6 +214,7 @@ impl<T: Send + Sync + 'static> fmt::Debug for SyncAtomOptions<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SyncAtomOptions")
             .field("key", &self.key)
+            .field("label", &self.label)
             .field("has_equals", &self.equals.is_some())
             .field("has_on_watched", &self.on_watched.is_some())
             .field("has_on_unwatched", &self.on_unwatched.is_some())
@@ -229,6 +234,7 @@ impl<T: Send + Sync + 'static> SyncAtomOptions<T> {
         Self {
             equals: None,
             key: None,
+            label: None,
             on_watched: None,
             on_unwatched: None,
         }
@@ -237,6 +243,12 @@ impl<T: Send + Sync + 'static> SyncAtomOptions<T> {
     /// Registers this atom under a hydration or synchronization key.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    /// Sets an optional developer label reported by [`SyncScope::inspect_graph`].
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -273,6 +285,7 @@ impl<T: Send + Sync + 'static> SyncAtomOptions<T> {
 /// Configuration options for creating a [`SyncComputed<T>`] via [`SyncScope::computed_with`].
 pub struct SyncComputedOptions<T: Send + Sync + 'static> {
     equals: Option<SyncTypedEqFn<T>>,
+    label: Option<String>,
     on_watched: Option<SyncWatchedCallback>,
     on_unwatched: Option<SyncUnwatchedCallback>,
 }
@@ -280,6 +293,7 @@ pub struct SyncComputedOptions<T: Send + Sync + 'static> {
 impl<T: Send + Sync + 'static> fmt::Debug for SyncComputedOptions<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SyncComputedOptions")
+            .field("label", &self.label)
             .field("has_equals", &self.equals.is_some())
             .field("has_on_watched", &self.on_watched.is_some())
             .field("has_on_unwatched", &self.on_unwatched.is_some())
@@ -298,6 +312,7 @@ impl<T: Send + Sync + 'static> SyncComputedOptions<T> {
     pub fn new() -> Self {
         Self {
             equals: None,
+            label: None,
             on_watched: None,
             on_unwatched: None,
         }
@@ -309,6 +324,12 @@ impl<T: Send + Sync + 'static> SyncComputedOptions<T> {
         F: Fn(&T, &T) -> bool + Send + Sync + 'static,
     {
         self.equals = Some(Arc::new(eq));
+        self
+    }
+
+    /// Sets an optional developer label reported by [`SyncScope::inspect_graph`].
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -714,6 +735,7 @@ struct SyncScopeInner {
     compute_observers: BTreeMap<u64, extensions::ComputeObserver>,
     flush_observers: BTreeMap<u64, extensions::FlushObserver>,
     keys: BTreeMap<String, NodeId>,
+    labels: BTreeMap<NodeId, String>,
     pollers: BTreeMap<NodeId, Arc<dyn Fn() + Send + Sync>>,
     dispose_cleanups: Vec<SyncCleanupFn>,
     scheduler: Option<Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>>,
@@ -747,6 +769,7 @@ impl SyncScopeInner {
             compute_observers: BTreeMap::new(),
             flush_observers: BTreeMap::new(),
             keys: BTreeMap::new(),
+            labels: BTreeMap::new(),
             pollers: BTreeMap::new(),
             dispose_cleanups: Vec::new(),
             scheduler: None,
@@ -1889,7 +1912,7 @@ impl SyncScope {
 
     /// Creates a thread-safe [`SyncAtom<T>`] using `T::eq` for change suppression.
     pub fn atom<T: PartialEq + Send + Sync + 'static>(&self, initial: T) -> SyncAtom<T> {
-        self.create_atom_inner(initial, default_sync_eq::<T>(), None, None, None)
+        self.create_atom_inner(initial, default_sync_eq::<T>(), None, None, None, None)
     }
 
     /// Creates a thread-safe [`SyncAtom<T>`] with custom [`SyncAtomOptions<T>`].
@@ -1911,6 +1934,7 @@ impl SyncScope {
             options.on_watched,
             options.on_unwatched,
             options.key,
+            options.label,
         )
     }
 
@@ -1930,6 +1954,7 @@ impl SyncScope {
             options.on_watched,
             options.on_unwatched,
             options.key,
+            options.label,
         )
     }
 
@@ -1940,6 +1965,7 @@ impl SyncScope {
         on_watched: Option<SyncWatchedCallback>,
         on_unwatched: Option<SyncUnwatchedCallback>,
         key: Option<String>,
+        label: Option<String>,
     ) -> SyncAtom<T> {
         let mut inner = self.lock();
         let id = inner.alloc_node(SyncNode {
@@ -1962,6 +1988,9 @@ impl SyncScope {
         if let Some(key) = key {
             inner.keys.insert(key, id);
         }
+        if let Some(label) = label {
+            inner.labels.insert(id, label);
+        }
         SyncAtom::from_id(id)
     }
 
@@ -1974,6 +2003,7 @@ impl SyncScope {
         self.create_computed_inner(
             Arc::new(move |cx, _prev| SyncValSlot::from_value(f(cx))),
             default_sync_eq::<T>(),
+            None,
             None,
             None,
         )
@@ -1991,6 +2021,7 @@ impl SyncScope {
                 SyncValSlot::from_value(f(cx, typed_prev))
             }),
             default_sync_eq::<T>(),
+            None,
             None,
             None,
         )
@@ -2013,6 +2044,7 @@ impl SyncScope {
                 SyncValSlot::from_value(f(cx, typed_prev))
             }),
             eq,
+            options.label,
             options.on_watched,
             options.on_unwatched,
         )
@@ -2022,6 +2054,7 @@ impl SyncScope {
         &self,
         compute_fn: SyncComputeFn,
         eq: SyncEqFn,
+        label: Option<String>,
         on_watched: Option<SyncWatchedCallback>,
         on_unwatched: Option<SyncUnwatchedCallback>,
     ) -> SyncComputed<T> {
@@ -2042,6 +2075,9 @@ impl SyncScope {
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
             inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+        }
+        if let Some(label) = label {
+            inner.labels.insert(id, label);
         }
         SyncComputed::from_id(id)
     }
@@ -3034,6 +3070,7 @@ impl SyncScope {
             slot.generation = slot.generation.wrapping_add(1).max(1);
             inner.free_nodes.push(id.index);
             inner.keys.retain(|_, registered| *registered != id);
+            inner.labels.remove(&id);
             disposed
         };
         let _remove = DropGuard::new(id, |id| {
@@ -3055,6 +3092,119 @@ impl SyncScope {
     /// Returns `true` if [`Self::dispose_scope`] has been called on this scope.
     pub fn is_disposed(&self) -> bool {
         self.read_lock().disposed
+    }
+
+    /// Returns a point-in-time snapshot of all live nodes in this scope's reactive graph.
+    ///
+    /// Internal backing subscriptions created by [`Self::effect`] are excluded so each user effect
+    /// is reported once with [`GraphNodeKind::Effect`].
+    pub fn inspect_graph(&self) -> Vec<GraphNodeInfo> {
+        let inner = self.read_lock();
+        if inner.disposed {
+            return Vec::new();
+        }
+        let sid = inner.scope_id;
+        let mut result = Vec::new();
+        for (idx, slot) in inner.nodes.iter().enumerate() {
+            let Some(node) = slot.node.as_ref() else {
+                continue;
+            };
+            let id = NodeId {
+                scope_id: sid,
+                index: idx as u32,
+                generation: slot.generation,
+            };
+            if let SyncNodeKind::Effect(eff) = &node.kind
+                && let Some(link_idx) = eff.dep_link
+                && let Some(link) = inner.links.get(link_idx as usize).and_then(Option::as_ref)
+                && inner
+                    .node(link.dep)
+                    .is_some_and(|dep| (dep.flags & F_USER_EFFECT) != 0)
+            {
+                continue;
+            }
+            let kind = match &node.kind {
+                SyncNodeKind::Atom(_) => GraphNodeKind::Atom,
+                SyncNodeKind::Computed(_) => {
+                    if (node.flags & F_USER_EFFECT) != 0 {
+                        GraphNodeKind::Effect
+                    } else {
+                        GraphNodeKind::Computed
+                    }
+                }
+                SyncNodeKind::Effect(_) => GraphNodeKind::Subscription,
+            };
+            let state = if (node.flags & F_DISPOSED) != 0 {
+                GraphNodeState::Disposed
+            } else if (node.flags & F_ERROR) != 0 {
+                GraphNodeState::Error
+            } else if (node.flags & F_DIRTY) != 0 {
+                GraphNodeState::Dirty
+            } else if (node.flags & F_PENDING) != 0 {
+                GraphNodeState::Pending
+            } else {
+                GraphNodeState::Clean
+            };
+            let mut dependencies = Vec::new();
+            match &node.kind {
+                SyncNodeKind::Atom(_) => {}
+                SyncNodeKind::Computed(comp) => {
+                    let mut cur = comp.deps;
+                    while let Some(link_idx) = cur {
+                        if let Some(link) =
+                            inner.links.get(link_idx as usize).and_then(Option::as_ref)
+                        {
+                            dependencies.push(link.dep);
+                            cur = link.next_dep;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                SyncNodeKind::Effect(eff) => {
+                    if let Some(link_idx) = eff.dep_link
+                        && let Some(link) =
+                            inner.links.get(link_idx as usize).and_then(Option::as_ref)
+                    {
+                        dependencies.push(link.dep);
+                    }
+                }
+            }
+            let mut subscribers = Vec::new();
+            let is_user_effect = (node.flags & F_USER_EFFECT) != 0;
+            let mut sub_cur = node.subs_head;
+            while let Some(link_idx) = sub_cur {
+                if let Some(link) = inner.links.get(link_idx as usize).and_then(Option::as_ref) {
+                    let skip = is_user_effect
+                        && inner
+                            .node(link.sub)
+                            .is_some_and(|s| matches!(s.kind, SyncNodeKind::Effect(_)));
+                    if !skip {
+                        subscribers.push(link.sub);
+                    }
+                    sub_cur = link.next_sub;
+                } else {
+                    break;
+                }
+            }
+            let optimistic_layers = match &node.kind {
+                SyncNodeKind::Atom(atom) => {
+                    atom.overlay.as_ref().map_or_default(|ov| ov.layer_ids())
+                }
+                SyncNodeKind::Computed(_) | SyncNodeKind::Effect(_) => Vec::new(),
+            };
+            result.push(GraphNodeInfo {
+                id,
+                kind,
+                label: inner.labels.get(&id).cloned(),
+                state,
+                version: node.version,
+                dependencies,
+                subscribers,
+                optimistic_layers,
+            });
+        }
+        result
     }
 
     /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
@@ -3133,6 +3283,7 @@ impl SyncScope {
             let compute_observers = core::mem::take(&mut inner.compute_observers);
             let flush_observers = core::mem::take(&mut inner.flush_observers);
             inner.keys.clear();
+            inner.labels.clear();
             let pollers = core::mem::take(&mut inner.pollers);
             let extensions = core::mem::take(&mut inner.extensions);
             let remaining_hooks = core::mem::take(&mut inner.hooks);

@@ -19,7 +19,7 @@ import {
   subscribe,
   disposeScope,
 } from '../packages/core/src/index.ts';
-import { createInspectableScope } from '../packages/core/src/devtools/index.ts';
+import { attachDevtools, createInspectableScope } from '../packages/core/src/devtools/index.ts';
 import { focus, lens } from '../packages/core/src/optics/index.ts';
 import {
   attachInspector,
@@ -1174,11 +1174,78 @@ function testFreeFunctionScopeHandle(): void {
   assert.deepStrictEqual(seen, [2]);
 }
 
+function testDevtoolsV2(): void {
+  const scope = createScope();
+  const dt = attachDevtools(scope, { maxEvents: 4, includeValues: true });
+  const a = atom(1, { label: 'count "a"', scope });
+  const b = computed(() => a.get() * 2, { label: 'doubled', scope });
+  let seen = 0;
+  const stopEffect = effect(
+    () => {
+      seen = b.get();
+    },
+    { scope },
+  );
+  assert.equal(seen, 2);
+
+  const g1 = dt.inspectGraph();
+  const atomNode = g1.find((n) => n.label === 'count "a"')!;
+  const compNode = g1.find((n) => n.label === 'doubled')!;
+  const effNodes = g1.filter((n) => n.kind === 'effect');
+  const subNodes = g1.filter((n) => n.kind === 'subscription');
+  assert.equal(atomNode.state, 'clean');
+  assert.equal(atomNode.value, 1);
+  assert.equal(atomNode.committedValue, 1);
+  assert.equal(compNode.state, 'clean');
+  assert.equal(compNode.value, 2);
+  assert.equal(compNode.computeCount, 1);
+  assert.equal(effNodes.length, 1);
+  // Internal effect backing subscription must NOT be duplicated as a subscription node.
+  assert.equal(subNodes.length, 0);
+  assert.deepEqual(effNodes[0]!.subscribers, []);
+
+  // Optimistic layer value vs committedValue
+  const layer = createOptimisticLayer(scope);
+  layer.update(a, (v) => v + 10);
+  const gOpt = dt.inspectGraph();
+  const atomOpt = gOpt.find((n) => n.id === atomNode.id)!;
+  assert.equal(atomOpt.value, 11);
+  assert.equal(atomOpt.committedValue, 1);
+  assert.equal(atomOpt.optimisticLayers.length, 1);
+  layer.revert();
+
+  // Ring buffer capacity (maxEvents = 4)
+  for (let i = 2; i <= 7; i++) a.set(i);
+  const evs = dt.events();
+  assert.equal(evs.length, 4);
+  assert.ok(evs.some((e) => e.type === 'write' || e.type === 'compute' || e.type === 'flush'));
+  dt.clearEvents();
+  assert.deepEqual(dt.events(), []);
+
+  // Mermaid & DOT exports
+  const mermaid = dt.toMermaid();
+  assert.ok(mermaid.startsWith('graph LR\n'));
+  assert.ok(mermaid.includes('#quot;a#quot;'));
+  assert.ok(mermaid.includes(`n${atomNode.id} --> n${compNode.id}`));
+
+  const dot = dt.toDot();
+  assert.ok(dot.startsWith('digraph zwire {\n'));
+  assert.ok(dot.includes('count \\"a\\"\\n(atom)'));
+  assert.ok(dot.includes(`n${atomNode.id} -> n${compNode.id};`));
+
+  stopEffect();
+  dt.dispose();
+  assert.deepEqual(dt.inspectGraph(), []);
+  assert.deepEqual(dt.events(), []);
+  disposeScope(scope);
+}
+
 export async function testCorePrimitives(): Promise<void> {
   testFreeFunctionScopeHandle();
   testScopedDefinitions();
   testHierarchyAndPeek();
   testLensAndGraph();
+  testDevtoolsV2();
   testShallowEqual();
   testCreateSelector();
   testFocusTrieAndSetValue();
