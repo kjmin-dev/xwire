@@ -11,6 +11,8 @@
 //   4. zwire-tx          (depends on zwire-core)
 //   5. zwire-protocol    (depends on zwire-core and optionally zwire-derive)
 //   6. zwire             (facade)
+//   7. zwire-wasm        (optional bridge, depends on zwire)
+//   8. zwire-serde       (optional bridge, depends on zwire-protocol)
 //
 // Already-published versions are detected via the crates.io sparse index and skipped so a rerun
 // after a partial failure resumes cleanly.

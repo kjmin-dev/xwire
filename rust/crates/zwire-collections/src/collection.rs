@@ -187,7 +187,7 @@ struct Entry<T, K> {
 struct TopKWatch<T> {
     generation: u32,
     k: usize,
-    filter: Option<Box<dyn Fn(&T) -> bool>>,
+    filter: Option<Box<dyn Fn(&T) -> bool + Send + Sync>>,
     /// Cached `(slot_idx, entry_rev)` pairs for exact membership + payload change detection.
     slots: Vec<(u32, NonZeroU64)>,
     dirty: bool,
@@ -986,7 +986,7 @@ where
     /// Registers an incremental Top-K view with an additional per-view filter predicate.
     pub fn watch_top_k_filtered<P>(&mut self, k: usize, predicate: P) -> TopKViewId
     where
-        P: Fn(&T) -> bool + 'static,
+        P: Fn(&T) -> bool + Send + Sync + 'static,
     {
         self.watch_top_k_inner(k, Some(Box::new(predicate)))
     }
@@ -994,7 +994,7 @@ where
     fn watch_top_k_inner(
         &mut self,
         k: usize,
-        filter: Option<Box<dyn Fn(&T) -> bool>>,
+        filter: Option<Box<dyn Fn(&T) -> bool + Send + Sync>>,
     ) -> TopKViewId {
         let slots = self.extract_slots(k, filter.as_deref());
         let (index, generation) = if let Some(idx) = self.free_views.pop() {
@@ -1349,7 +1349,7 @@ where
     fn extract_slots(
         &self,
         k: usize,
-        extra_filter: Option<&dyn Fn(&T) -> bool>,
+        extra_filter: Option<&(dyn Fn(&T) -> bool + Send + Sync)>,
     ) -> Vec<(u32, NonZeroU64)> {
         if k == 0 || self.indexed_len == 0 {
             return Vec::new();

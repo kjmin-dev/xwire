@@ -344,6 +344,35 @@ impl SyncScope {
         }
     }
 
+    /// Updates an external atom's cached value and version without triggering commit observers
+    /// or effect flushes. Intended for unwatched pull-on-read pollers and initial watch syncs.
+    pub fn update_external_silent<T: Send + Sync + 'static>(
+        &self,
+        atom: super::SyncAtom<T>,
+        value: T,
+    ) {
+        let next = SyncValSlot::from_value(value);
+        let prev = {
+            let mut inner = self.lock();
+            let Some(n) = inner.node_mut(atom.id()) else {
+                return;
+            };
+            let prev = match &mut n.kind {
+                SyncNodeKind::Atom(a) => {
+                    let old = core::mem::replace(&mut a.val, next);
+                    n.version += 1;
+                    Some(old)
+                }
+                _ => None,
+            };
+            if prev.is_some() {
+                inner.write_epoch += 1;
+            }
+            prev
+        };
+        drop(prev);
+    }
+
     /// Sends an error to attached thread-safe error observers.
     pub fn report_extension_error(&self, message: &str, source: super::ErrorSource) {
         self.notify_error(message, source);
@@ -589,11 +618,26 @@ impl SyncScope {
         observer: impl Fn(&SyncCommitEvent) + Send + Sync + 'static,
     ) -> SyncHookGuard {
         let token = self.extension_token();
-        self.lock().observers.insert(token, Arc::new(observer));
+        {
+            let mut inner = self.lock();
+            inner.observers.insert(token, Arc::new(observer));
+            self.shared
+                .commit_observer_count
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         let weak = self.downgrade();
         SyncHookGuard::from_cancel(Box::new(move || {
             if let Some(sc) = weak.upgrade() {
-                let retired = sc.lock().observers.remove(&token);
+                let retired = {
+                    let mut inner = sc.lock();
+                    let retired = inner.observers.remove(&token);
+                    if retired.is_some() {
+                        sc.shared
+                            .commit_observer_count
+                            .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    retired
+                };
                 drop(retired);
             }
         }))
