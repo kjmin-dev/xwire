@@ -6,7 +6,7 @@
     feature = "collections"
 ))]
 
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use zwire::prelude::*;
@@ -487,4 +487,846 @@ fn equal_and_panicking_base_writes_leave_active_intents_untouched() {
     assert_eq!(sync_dehydrate_json(&scope), r#"{"a":1}"#);
     drop(layer);
     assert_eq!(scope.get(a), 1);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BenchRow {
+    id: u32,
+    score: i32,
+    active: bool,
+}
+
+#[test]
+fn sync_reactive_collection_prunes_out_of_boundary_top_k_writes() {
+    let scope = SyncScope::new();
+    let col =
+        SyncReactiveCollection::new(&scope, |r: &BenchRow| r.id, |a, b| b.score.cmp(&a.score));
+    col.upsert_many((0..20u32).map(|id| BenchRow {
+        id,
+        score: i32::try_from(id * 10).unwrap_or(0),
+        active: true,
+    }));
+    let top3 = col.top_k_signal(3);
+    let fires = Arc::new(AtomicUsize::new(0));
+    let f = Arc::clone(&fires);
+    let _sub = scope.subscribe(top3, move |_| {
+        f.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(
+        scope
+            .get(top3)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![19, 18, 17]
+    );
+
+    // Updating low-ranked rows strictly outside Top-3 must not fire the subscriber.
+    for id in 0..10u32 {
+        col.upsert(BenchRow {
+            id,
+            score: 5,
+            active: true,
+        });
+    }
+    assert_eq!(fires.load(Ordering::Relaxed), 0);
+
+    // Promoting row 0 above the Top-3 boundary must fire exactly once.
+    col.upsert(BenchRow {
+        id: 0,
+        score: 999,
+        active: true,
+    });
+    assert_eq!(fires.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        scope
+            .get(top3)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![0, 19, 18]
+    );
+}
+
+#[test]
+fn sync_pure_reactive_collection_matches_sync_reactive_collection_over_1000_ops() {
+    use core::cmp::Reverse;
+
+    let scope = SyncScope::new();
+    let sync_col = SyncReactiveCollection::with_filter(
+        &scope,
+        |r: &BenchRow| r.id,
+        |a, b| b.score.cmp(&a.score),
+        |r: &BenchRow| r.active && r.score >= 700,
+    );
+    let pure_col = SyncPureReactiveCollection::with_filter(
+        &scope,
+        |r: &BenchRow| r.id,
+        |r: &BenchRow| Reverse(r.score),
+        |r| r.active && r.score >= 700,
+    );
+
+    let mut seed = 0xDEAD_BEEFu32;
+    let mut next_u32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+
+    let initial_rows: Vec<BenchRow> = (0..300u32)
+        .map(|id| {
+            let r = next_u32();
+            BenchRow {
+                id,
+                score: i32::try_from(r % 1_000).unwrap_or(0),
+                active: (r & 1) == 0,
+            }
+        })
+        .collect();
+    sync_col.upsert_many(initial_rows.clone());
+    pure_col.upsert_many(initial_rows);
+
+    let sync_top50 = sync_col.top_k_signal(50);
+    let pure_top50 = pure_col.top_k_signal(50);
+
+    let sync_notifs = Arc::new(AtomicUsize::new(0));
+    let pure_notifs = Arc::new(AtomicUsize::new(0));
+    let sn = Arc::clone(&sync_notifs);
+    let pn = Arc::clone(&pure_notifs);
+    let _sub_sync = scope.subscribe(sync_top50, move |_| {
+        sn.fetch_add(1, Ordering::Relaxed);
+    });
+    let _sub_pure = scope.subscribe(pure_top50, move |_| {
+        pn.fetch_add(1, Ordering::Relaxed);
+    });
+
+    assert_eq!(scope.get(sync_top50), scope.get(pure_top50));
+    assert_eq!(sync_col.len(), pure_col.len());
+    assert_eq!(sync_col.indexed_len(), pure_col.indexed_len());
+
+    for step in 0..1_000u32 {
+        let op = next_u32() % 5;
+        let id = next_u32() % 400;
+        if op == 0 {
+            let removed_sync = sync_col.delete(&id);
+            let removed_pure = pure_col.delete(&id);
+            assert_eq!(
+                removed_sync.as_deref(),
+                removed_pure.as_deref(),
+                "delete mismatch at step {step}"
+            );
+        } else {
+            let score = i32::try_from(next_u32() % 1_000).unwrap_or(0);
+            let active = (next_u32() & 1) == 0;
+            let row = BenchRow { id, score, active };
+            sync_col.upsert(row.clone());
+            pure_col.upsert(row);
+        }
+
+        assert_eq!(
+            sync_col.len(),
+            pure_col.len(),
+            "len mismatch at step {step}"
+        );
+        assert_eq!(
+            sync_col.indexed_len(),
+            pure_col.indexed_len(),
+            "indexed_len mismatch at step {step}"
+        );
+        assert_eq!(
+            sync_col.get(&id).as_deref(),
+            pure_col.get(&id).as_deref(),
+            "get mismatch for id {id} at step {step}"
+        );
+        assert_eq!(
+            scope.get(sync_top50),
+            scope.get(pure_top50),
+            "top_k(50) signal mismatch at step {step}"
+        );
+    }
+
+    assert_eq!(
+        sync_notifs.load(Ordering::Relaxed),
+        pure_notifs.load(Ordering::Relaxed)
+    );
+    assert!(pure_notifs.load(Ordering::Relaxed) > 0);
+    assert!(pure_notifs.load(Ordering::Relaxed) < 1_000);
+}
+
+#[test]
+fn sync_pure_reactive_collection_concurrent_writers_reentrant_update_and_disposal() {
+    use core::cmp::Reverse;
+
+    let scope = SyncScope::new();
+    let col = SyncPureReactiveCollection::new(
+        &scope,
+        |r: &(i32, i32)| r.0,
+        |r: &(i32, i32)| Reverse(r.1),
+    );
+    let top3 = col.top_k_signal(3);
+    let notifs = Arc::new(AtomicUsize::new(0));
+    let n = Arc::clone(&notifs);
+    let sub = scope.subscribe(top3, move |_| {
+        n.fetch_add(1, Ordering::Relaxed);
+    });
+
+    thread::scope(|s| {
+        for t in 0..4 {
+            let col = &col;
+            s.spawn(move || {
+                for i in 0..50 {
+                    col.upsert((t * 50 + i, i));
+                }
+            });
+        }
+    });
+
+    assert_eq!(col.len(), 200);
+    assert_eq!(col.get_top_k(3), [(49, 49), (99, 49), (149, 49)]);
+    assert_eq!(scope.get(top3), [(49, 49), (99, 49), (149, 49)]);
+    assert!(notifs.load(Ordering::Relaxed) > 0);
+
+    // Re-entrant update where closure mutates the same key must return false.
+    assert!(col.update(&49, |_| (49, 100)));
+    assert!(!col.update(&49, |old| {
+        col.upsert((49, 200));
+        (49, old.1 + 1)
+    }));
+    assert_eq!(col.get(&49).as_deref(), Some(&(49, 200)));
+
+    // Key migration through update().
+    assert!(col.update(&49, |_| (999, 300)));
+    assert!(!col.contains_key(&49));
+    assert_eq!(col.get(&999).as_deref(), Some(&(999, 300)));
+    assert_eq!(scope.get(top3)[0], (999, 300));
+
+    drop(sub);
+    assert!(col.dispose_top_k_signal(top3));
+    drop(col);
+    assert_eq!(scope.live_node_count(), 0);
+}
+
+#[test]
+fn sync_collections_reexecute_effect_when_upserted_during_initial_run() {
+    use core::cmp::Reverse;
+
+    // 1. SyncReactiveCollection::top_k_signal
+    {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 10));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 20));
+                writer_gate.wait();
+            });
+
+            let eff_gate = Arc::clone(&gate);
+            let eff_runs = Arc::clone(&runs);
+            let eff_last = Arc::clone(&last);
+            let _eff = scope.effect(move |cx| {
+                let v = cx.get(top);
+                *eff_last.lock().unwrap() = v;
+                if eff_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    eff_gate.wait();
+                    eff_gate.wait();
+                }
+                None
+            });
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            assert_eq!(*last.lock().unwrap(), vec![(1, 20)]);
+            assert_eq!(scope.get(top), vec![(1, 20)]);
+        });
+    }
+
+    // 2. SyncReactiveCollection::range_signal
+    {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 10));
+        let range = col.range_signal(0, 1);
+        let gate = Arc::new(Barrier::new(2));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 20));
+                writer_gate.wait();
+            });
+
+            let eff_gate = Arc::clone(&gate);
+            let eff_runs = Arc::clone(&runs);
+            let eff_last = Arc::clone(&last);
+            let _eff = scope.effect(move |cx| {
+                let v = cx.get(range);
+                *eff_last.lock().unwrap() = v;
+                if eff_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    eff_gate.wait();
+                    eff_gate.wait();
+                }
+                None
+            });
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            assert_eq!(*last.lock().unwrap(), vec![(1, 20)]);
+            assert_eq!(scope.get(range), vec![(1, 20)]);
+        });
+    }
+
+    // 3. SyncPureReactiveCollection::top_k_signal
+    {
+        let scope = SyncScope::new();
+        let col = SyncPureReactiveCollection::new(
+            &scope,
+            |r: &(i32, i32)| r.0,
+            |r: &(i32, i32)| Reverse(r.1),
+        );
+        col.upsert((1, 10));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 20));
+                writer_gate.wait();
+            });
+
+            let eff_gate = Arc::clone(&gate);
+            let eff_runs = Arc::clone(&runs);
+            let eff_last = Arc::clone(&last);
+            let _eff = scope.effect(move |cx| {
+                let v = cx.get(top);
+                *eff_last.lock().unwrap() = v;
+                if eff_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    eff_gate.wait();
+                    eff_gate.wait();
+                }
+                None
+            });
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            assert_eq!(*last.lock().unwrap(), vec![(1, 20)]);
+            assert_eq!(scope.get(top), vec![(1, 20)]);
+        });
+    }
+}
+
+#[test]
+fn sync_collections_never_lose_concurrent_upsert_on_subscribe_start() {
+    use core::cmp::Reverse;
+
+    const ROUNDS: usize = 2_000;
+
+    // 1. SyncReactiveCollection::top_k_signal
+    for round in 0..ROUNDS {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 1));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            let writer = s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 2));
+            });
+
+            let eff_last = Arc::clone(&last);
+            gate.wait();
+            let _eff = scope.effect(move |cx| {
+                *eff_last.lock().unwrap() = cx.get(top);
+                None
+            });
+            writer.join().unwrap();
+        });
+
+        assert_eq!(
+            *last.lock().unwrap(),
+            vec![(1, 2)],
+            "SyncReactiveCollection::top_k_signal stale on round {round}"
+        );
+        assert_eq!(scope.get(top), vec![(1, 2)]);
+    }
+
+    // 2. SyncReactiveCollection::range_signal
+    for round in 0..ROUNDS {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 1));
+        let range = col.range_signal(0, 1);
+        let gate = Arc::new(Barrier::new(2));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            let writer = s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 2));
+            });
+
+            let eff_last = Arc::clone(&last);
+            gate.wait();
+            let _eff = scope.effect(move |cx| {
+                *eff_last.lock().unwrap() = cx.get(range);
+                None
+            });
+            writer.join().unwrap();
+        });
+
+        assert_eq!(
+            *last.lock().unwrap(),
+            vec![(1, 2)],
+            "SyncReactiveCollection::range_signal stale on round {round}"
+        );
+        assert_eq!(scope.get(range), vec![(1, 2)]);
+    }
+
+    // 3. SyncPureReactiveCollection::top_k_signal
+    for round in 0..ROUNDS {
+        let scope = SyncScope::new();
+        let col = SyncPureReactiveCollection::new(
+            &scope,
+            |r: &(i32, i32)| r.0,
+            |r: &(i32, i32)| Reverse(r.1),
+        );
+        col.upsert((1, 1));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            let writer = s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 2));
+            });
+
+            let eff_last = Arc::clone(&last);
+            gate.wait();
+            let _eff = scope.effect(move |cx| {
+                *eff_last.lock().unwrap() = cx.get(top);
+                None
+            });
+            writer.join().unwrap();
+        });
+
+        assert_eq!(
+            *last.lock().unwrap(),
+            vec![(1, 2)],
+            "SyncPureReactiveCollection::top_k_signal stale on round {round}"
+        );
+        assert_eq!(scope.get(top), vec![(1, 2)]);
+    }
+}
+
+type Row = (i32, i32);
+type Upsert = Box<dyn Fn(Row) + Send + Sync>;
+
+/// One writer handle and Top-1-by-score signal per thread-safe collection flavor.
+fn top1_fixtures(scope: &SyncScope) -> [(&'static str, Upsert, SyncSignal<Vec<Row>>); 2] {
+    let sync = SyncReactiveCollection::new(scope, |r: &Row| r.0, |a: &Row, b: &Row| b.1.cmp(&a.1));
+    let sync_top = sync.top_k_signal(1).into();
+    let pure =
+        SyncPureReactiveCollection::new(scope, |r: &Row| r.0, |r: &Row| core::cmp::Reverse(r.1));
+    let pure_top = pure.top_k_signal(1);
+    [
+        (
+            "SyncReactiveCollection",
+            Box::new(move |row| sync.upsert(row)),
+            sync_top,
+        ),
+        (
+            "SyncPureReactiveCollection",
+            Box::new(move |row| pure.upsert(row)),
+            pure_top,
+        ),
+    ]
+}
+
+/// Runs `a` on a helper thread and `b` on the caller, released together by a spin gate so the
+/// two bodies overlap within a few instructions.
+fn race<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    let ready = AtomicBool::new(false);
+    let go = AtomicBool::new(false);
+    thread::scope(|s| {
+        let helper = s.spawn(|| {
+            ready.store(true, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                core::hint::spin_loop();
+            }
+            a()
+        });
+        while !ready.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+        go.store(true, Ordering::SeqCst);
+        let out = b();
+        (helper.join().unwrap(), out)
+    })
+}
+
+#[test]
+fn sync_collections_keep_views_live_when_resubscribe_races_last_unsubscribe() {
+    for round in 0..1_000 {
+        let scope = SyncScope::new();
+        for (name, upsert, top) in top1_fixtures(&scope) {
+            upsert((1, 1));
+            let leaving = scope.subscribe(top, |_| {});
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            let ((), _joined) = race(
+                move || drop(leaving),
+                || scope.subscribe(top, move |v: &Vec<Row>| sink.lock().unwrap().clone_from(v)),
+            );
+            upsert((1, 2));
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(1, 2)],
+                "{name}: live subscriber missed a write on round {round}"
+            );
+            assert_eq!(scope.get(top), [(1, 2)], "{name}: stale on round {round}");
+        }
+    }
+}
+
+#[test]
+fn sync_collections_concurrent_unwatched_reads_observe_a_completed_write() {
+    for round in 0..1_000 {
+        let scope = SyncScope::new();
+        for (name, upsert, top) in top1_fixtures(&scope) {
+            upsert((1, 1));
+            let reads = race(|| scope.get(top), || scope.get(top));
+            assert_eq!(
+                reads,
+                (vec![(1, 1)], vec![(1, 1)]),
+                "{name}: a read returned the pre-write rows on round {round}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_collections_never_strand_a_new_subscriber_behind_an_unwatched_refresh() {
+    for round in 0..2_000 {
+        let scope = SyncScope::new();
+
+        // An effect whose first run overlaps another thread's pull-on-read refresh.
+        for (name, upsert, top) in top1_fixtures(&scope) {
+            upsert((1, 1));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            let (_, _effect) = race(
+                || scope.get(top),
+                || {
+                    scope.effect(move |cx| {
+                        *sink.lock().unwrap() = cx.get(top);
+                        None
+                    })
+                },
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(1, 1)],
+                "{name}: effect left on stale rows on round {round}"
+            );
+        }
+
+        // A plain subscriber that renders once and then relies on change notifications.
+        for (name, upsert, top) in top1_fixtures(&scope) {
+            upsert((1, 1));
+            let notified = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&notified);
+            let (_, (_sub, rendered)) = race(
+                || scope.get(top),
+                || {
+                    let sub = scope.subscribe(top, move |_| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    });
+                    (sub, scope.get(top))
+                },
+            );
+            assert!(
+                rendered == [(1, 1)] || notified.load(Ordering::SeqCst) > 0,
+                "{name}: subscriber rendered {rendered:?} and was never notified on round {round}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_collections_survive_a_three_way_subscribe_write_read_race() {
+    for round in 0..2_000 {
+        let scope = SyncScope::new();
+        for (name, upsert, top) in top1_fixtures(&scope) {
+            upsert((1, 1));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            let ready = AtomicUsize::new(0);
+            let go = AtomicBool::new(false);
+            let wait = || {
+                ready.fetch_add(1, Ordering::SeqCst);
+                while !go.load(Ordering::SeqCst) {
+                    core::hint::spin_loop();
+                }
+            };
+            let _effect = thread::scope(|s| {
+                s.spawn(|| {
+                    wait();
+                    upsert((2, 9));
+                });
+                s.spawn(|| {
+                    wait();
+                    for _ in 0..4 {
+                        drop(scope.get(top));
+                    }
+                });
+                while ready.load(Ordering::SeqCst) < 2 {
+                    core::hint::spin_loop();
+                }
+                go.store(true, Ordering::SeqCst);
+                scope.effect(move |cx| {
+                    *sink.lock().unwrap() = cx.get(top);
+                    None
+                })
+            });
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(2, 9)],
+                "{name}: effect left on stale rows on round {round}"
+            );
+            assert_eq!(scope.get(top), [(2, 9)], "{name}: stale on round {round}");
+        }
+    }
+}
+
+#[test]
+fn sync_collections_never_show_subscribers_an_older_top_k_after_a_newer_one() {
+    for round in 0..50 {
+        let scope = SyncScope::new();
+        for (name, upsert, top) in top1_fixtures(&scope) {
+            // Rows are only ever inserted, so the best score can never legitimately decrease.
+            upsert((-1, -1));
+            let best = Arc::new(AtomicI32::new(i32::MIN));
+            let regressions = Arc::new(AtomicUsize::new(0));
+            let (max_seen, went_back) = (Arc::clone(&best), Arc::clone(&regressions));
+            let _sub = scope.subscribe(top, move |v: &Vec<Row>| {
+                let score = v[0].1;
+                if score < max_seen.fetch_max(score, Ordering::SeqCst) {
+                    went_back.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            thread::scope(|s| {
+                for t in 0..4 {
+                    let upsert = &upsert;
+                    s.spawn(move || {
+                        for i in 0..200 {
+                            upsert((t * 1_000 + i, i * 4 + t));
+                        }
+                    });
+                }
+            });
+            assert_eq!(
+                regressions.load(Ordering::SeqCst),
+                0,
+                "{name}: subscriber saw the best score go backwards on round {round}"
+            );
+            assert_eq!(scope.get(top), [(3_199, 799)]);
+        }
+    }
+}
+
+#[test]
+fn sync_reactive_collection_unwatched_range_reads_see_writes_after_contended_watched_writes() {
+    for round in 0..40 {
+        let scope = SyncScope::new();
+        let col =
+            SyncReactiveCollection::new(&scope, |r: &Row| r.0, |a: &Row, b: &Row| a.0.cmp(&b.0));
+        let range = col.range_signal(0, 1_000);
+        let sub = scope.subscribe(range, |_| {});
+        thread::scope(|s| {
+            for t in 0..4 {
+                let col = &col;
+                s.spawn(move || {
+                    for i in 0..100 {
+                        col.upsert((t * 1_000 + i, i));
+                    }
+                });
+            }
+        });
+        assert_eq!(scope.get(range).len(), 400);
+        drop(sub);
+
+        // With no watcher left, the next reads must still pull every later write.
+        for extra in 1..=3 {
+            col.upsert((10_000 + extra, 0));
+            assert_eq!(
+                scope.get(range).len(),
+                400 + usize::try_from(extra).unwrap_or(0),
+                "unwatched range read missed a write on round {round}"
+            );
+        }
+    }
+}
+
+#[test]
+fn verified_drafts_conflict_when_a_read_top_k_signal_was_refreshed() {
+    let scope = SyncScope::new();
+    for (name, upsert, top) in top1_fixtures(&scope) {
+        upsert((1, 1));
+        let best = scope.atom(0);
+        let mut draft = SyncDraft::new(&scope);
+        let rows = draft.get(top).unwrap();
+        draft.set(best, rows[0].1).unwrap();
+
+        // The Top-1 changes while unwatched, so only the pull-on-read refresh can reveal it.
+        upsert((2, 9));
+        assert!(
+            matches!(draft.commit_verified(), Err(DraftError::StmConflict { .. })),
+            "{name}: verified commit ignored a changed Top-K read"
+        );
+        assert_eq!(scope.get(best), 0);
+    }
+}
+
+#[test]
+fn sync_collections_converge_under_mixed_writers_readers_and_resubscribing_effects() {
+    for round in 0..300u32 {
+        let scope = SyncScope::new();
+        let sync =
+            SyncReactiveCollection::new(&scope, |r: &Row| r.0, |a: &Row, b: &Row| b.1.cmp(&a.1));
+        let pure = SyncPureReactiveCollection::new(
+            &scope,
+            |r: &Row| r.0,
+            |r: &Row| core::cmp::Reverse(r.1),
+        );
+        let signals: [SyncSignal<Vec<Row>>; 3] = [
+            sync.top_k_signal(5).into(),
+            sync.range_signal(0, 5).into(),
+            pure.top_k_signal(5),
+        ];
+        let done = AtomicBool::new(false);
+
+        let observers = thread::scope(|s| {
+            let writers: Vec<_> = (0..2u32)
+                .map(|writer| {
+                    let (sync, pure) = (&sync, &pure);
+                    let mut seed = (round * 2 + writer + 1).wrapping_mul(0x9E37_79B9) | 1;
+                    let mut next = move |bound: u32| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        i32::try_from(seed % bound).unwrap_or(0)
+                    };
+                    s.spawn(move || {
+                        for _ in 0..200 {
+                            let (id, score) = (next(48), next(1_000));
+                            match next(16) {
+                                0 => {
+                                    sync.delete(&id);
+                                    pure.delete(&id);
+                                }
+                                1 => {
+                                    sync.update(&id, |r| (r.0, r.1 + 1));
+                                    pure.update(&id, |r| (r.0, r.1 + 1));
+                                }
+                                2 => {
+                                    sync.update(&id, |r| (r.0 + 100, r.1));
+                                    pure.update(&id, |r| (r.0 + 100, r.1));
+                                }
+                                3 if next(8) == 0 => {
+                                    sync.clear();
+                                    pure.clear();
+                                }
+                                4 => {
+                                    sync.upsert_many([(id, score), (id + 1, score / 2)]);
+                                    pure.upsert_many([(id, score), (id + 1, score / 2)]);
+                                }
+                                _ => {
+                                    sync.upsert((id, score));
+                                    pure.upsert((id, score));
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let reader = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for signal in signals {
+                        drop(scope.get(signal));
+                    }
+                }
+            });
+            let churners: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut live = Vec::new();
+                        while !done.load(Ordering::Relaxed) {
+                            // Dropping first lets every signal toggle between watched and unwatched.
+                            live.clear();
+                            live.extend(signals.map(|signal| {
+                                let seen = Arc::new(Mutex::new(Vec::new()));
+                                let sink = Arc::clone(&seen);
+                                let effect = scope.effect(move |cx| {
+                                    *sink.lock().unwrap() = cx.get(signal);
+                                    None
+                                });
+                                (effect, seen)
+                            }));
+                        }
+                        live
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+            churners
+                .into_iter()
+                .map(|churner| churner.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let sync_rows = scope.get(sync.range_signal(0, 5));
+        let expected = [sync_rows.clone(), sync_rows, pure.get_top_k(5)];
+        for (signal, rows) in signals.iter().zip(&expected) {
+            assert_eq!(
+                &scope.get(*signal),
+                rows,
+                "signal diverged on round {round}"
+            );
+        }
+        for live in &observers {
+            for ((_effect, seen), rows) in live.iter().zip(&expected) {
+                assert_eq!(
+                    &*seen.lock().unwrap(),
+                    rows,
+                    "live effect left on stale rows on round {round}"
+                );
+            }
+        }
+    }
 }

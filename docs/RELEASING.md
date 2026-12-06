@@ -67,4 +67,4 @@ The publish jobs must log both lines below (for every `@zwire/*` package); a ref
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
-4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies Spec + TS + Rust + cross-language examples, publishes all 5 `@zwire/*` packages in topological order with provenance via OIDC, publishes the workspace crates followed by the optional `zwire-wasm` bridge via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.
+4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies Spec + TS + Rust + cross-language examples, publishes all 5 `@zwire/*` packages in topological order with provenance via OIDC, publishes the workspace crates followed by the optional bridge crates (`zwire-wasm` and `zwire-serde`) via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.

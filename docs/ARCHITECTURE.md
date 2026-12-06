@@ -24,9 +24,14 @@ This document specifies the **3-Layer Star-Topology Architecture** implemented i
 flowchart TB
     SPEC["spec/ (protocol.md · wire.schema.json · conformance.json)"]
 
+    subgraph BRG["Optional Bridges (Dependency-Bearing)"]
+        WASM["bridges/wasm (zwire-wasm: wasm-bindgen scope transport)"]
+        SERDE["bridges/serde (zwire-serde: no_std serde WireValue/StatePatch bridge)"]
+    end
+
     subgraph L2["Layer 2: Open Protocols & Specialized Engines"]
         PROTO["@zwire/core/protocol  <->  zwire-protocol (Hydration, ExternalSource, SyncBridge, Inspector)"]
-        COL["@zwire/core/collections  <->  zwire-collections + zwire::ReactiveCollection"]
+        COL["@zwire/core/collections  <->  zwire-collections + zwire::{ReactiveCollection, PureReactiveCollection, SyncReactiveCollection, SyncPureReactiveCollection} (Collection · KeyedCollection)"]
     end
 
     subgraph L1_UI["Layer 1b: TS Framework Adapter Packages (peerDep: @zwire/core)"]
@@ -38,15 +43,18 @@ flowchart TB
 
     subgraph L1["Layer 1a: Opt-In Tree-Shakeable Extensions (0B in Core)"]
         TX["@zwire/core/tx  <->  zwire-tx (OptimisticLayer, runOptimistic/OptimisticGuard, STM Draft)"]
-        STR["@zwire/core/store (TS: lazy CoW ObjectStore + PathTrie DeepStore)"]
-        OPT["@zwire/core/optics (TS: createAtomMap, subscribable DeepPath focus)"]
+        STR["@zwire/core/store  <->  zwire::store + #[derive(ReactiveStore)] (ObjectStore, DeepStore, createSelector, createProjection, reconcile · MapStore, projection)"]
+        OPT["@zwire/core/optics  <->  zwire::optics (TS: createAtomMap, focus/lens · Rust: Lens)"]
+        RES["@zwire/core/resource  <->  zwire::resource (TS: lazy resource, isPending, resolve · Rust: no_std Resource<T, E>)"]
+        DEV["@zwire/core/devtools (TS: WeakRef createInspectableScope + inspectGraph)"]
     end
 
     subgraph L0["Layer 0: Core Engine"]
-        CORE["@zwire/core  <->  zwire-core (Scoped Push-Pull · Effect · Disposal · 5 Lazy Slots · SyncScope)"]
+        CORE["@zwire/core  <->  zwire-core (Scoped Push-Pull · Split Effect · Optional Microtask Scheduler · Lexical Owner · NotReady · Disposal · 5 Lazy Slots · SyncScope)"]
     end
 
     SPEC -.-> PROTO & COL & TX
+    BRG --> PROTO
     L2 --> CORE
     L1 --> CORE
     L1_UI --> CORE
@@ -64,7 +72,7 @@ Both `ts/packages/core/src/core/scope.ts` and `rust/crates/zwire-core/src/intern
 | **`_draft`** | Scope | `undefined` / `None` | `tx` (`Draft` CoW overlay & STM read-set tracking) | 1 null/option check in `get()`/`set()` |
 | **`_flushHooks`** | Scope | `undefined` / empty | `collections` (1x/batch `topK` materialization), `protocol` (`SyncBridge` batch push) | 1 check in drain |
 | **`_keyed` / `_hydrated`** | Scope | `undefined` / empty | `protocol` (out-of-order hydration w/ delete-on-consume + `SyncBridge`) | Only touched when keyed |
-| **`_inst`** | Scope | `undefined` / empty | `protocol` (`attachInspector`), `tx` (`settle` / `try_settle` atomic rollback undo log) | 1 check; timing skipped when detached |
+| **`_inst`** | Scope | `undefined` / empty | `protocol` (`attachInspector`), `devtools` (`createInspectableScope`), `tx` (`settle` / `try_settle` atomic rollback undo log) | 1 check; timing skipped when detached |
 
 ---
 
@@ -74,7 +82,7 @@ Both `ts/packages/core/src/core/scope.ts` and `rust/crates/zwire-core/src/intern
 2. **Concurrent-Abort-Safe React 19 Selectors (`@zwire/react`):** `SelectorStabilizer` (`ts/packages/adapters/react/src/stabilizer.ts`) separates uncommitted render-phase memoization from committed subscription state (synced strictly inside `useInsertionEffect`). An aborted concurrent render can never corrupt `shouldNotify()`.
 3. **Zero-Flicker Atomic `settle()` / `try_settle()` (`tx`):** Snapshots committed values/versions of touched atoms, intercepts any writes inside the settle closure via `_inst`, strips the layer inside `batch()`, and restores every base atom atomically if the settle callback throws/returns `Err`/panics.
 4. **External Pull Bitflag (`F_EXTERNAL`):** Propagates bitwise during dependency linking so unwatched computeds reading `fromExternalSource()` or `col.topK(k)` always observe fresh external snapshots.
-5. **Deterministic Total-Order Collection Index (`collections`):** Wraps user `compare(a, b)` with deterministic key tie-breaking over a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`), paired with `O(1)` Top-K boundary checks.
+5. **Deterministic Total-Order Collection Index (`collections`):** Wraps user `compare(a, b)` with deterministic key tie-breaking over a 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`, split `> 256`, merge `< 32`), paired with `O(1)` Top-K boundary checks; Rust also provides `KeyedCollection` (`BTreeSet<(S, K, u32)>`), `PureReactiveCollection`, and thread-safe `SyncReactiveCollection` / `SyncPureReactiveCollection`. The thread-safe pair mutates its index under an `RwLock` and, after releasing it, publishes each Top-K view and range revision as an immutable versioned snapshot through `zwire_core::internal::sync_publish_external_versioned`: `SyncScope` compares the version, checks for subscribers, and writes in one critical section, so racing writers, unwatched pull-on-read refreshes, and new subscribers can never regress a signal or miss a committed write.
 6. **Read-Through UI Framework Adapters (`@zwire/{vue,solid,svelte}`):** Each adapter holds only a notification primitive in the host framework and reads values directly from `signal.get()`, never copying or deeply proxying snapshots, and releasing listeners with the host component's ownership scope.
 7. **Re-entrancy & Deadlock Freedom (Rust):** Every `RefCell` borrow and `MutexGuard` is dropped before invoking user callbacks; scope-owned closures store `WeakScope` / `WeakSyncScope` (never strong clones) to guarantee zero `Rc`/`Arc` cycles.
 

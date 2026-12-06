@@ -12,6 +12,7 @@ use core::{
     fmt,
     mem::DropGuard,
     panic::AssertUnwindSafe,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use std::panic::catch_unwind;
 
@@ -88,7 +89,55 @@ pub struct SyncCommitEvent {
     pub remote: bool,
 }
 
+impl SyncAtomChange {
+    /// Commit event for a staged base replacement, if the change carries one.
+    fn commit_event(&self, remote: bool) -> Option<SyncCommitEvent> {
+        self.committed.as_ref().map(|next| SyncCommitEvent {
+            target: self.original.id,
+            previous: Arc::clone(self.original.committed()),
+            next: Arc::clone(next),
+            version: self.original.base_version() + 1,
+            remote,
+        })
+    }
+}
+
+impl super::SyncScopeInner {
+    /// Installs a change whose snapshot was validated under the same lock and propagates it.
+    fn apply_atom_change(&mut self, c: &SyncAtomChange) {
+        let id = c.original.id;
+        let n = self.node_mut(id).expect("validated atom");
+        let SyncNodeKind::Atom(a) = &mut n.kind else {
+            unreachable!("validated atom")
+        };
+        a.overlay.clone_from(&c.overlay);
+        if c.committed.is_some() {
+            a.base_ver += 1;
+        }
+        if c.changed {
+            a.val = SyncValSlot::from_sync_val(Arc::clone(&c.effective));
+            n.version += 1;
+            let head = n.subs_head;
+            self.write_epoch += 1;
+            if let Some(head) = head {
+                self.propagate(id, head, None);
+            }
+        }
+    }
+}
+
 impl SyncAtomSnapshot {
+    /// Whether the live atom is still exactly the state this snapshot captured.
+    fn matches(&self, version: u64, atom: &super::SyncAtomData) -> bool {
+        version == self.version
+            && atom.base_ver == self.base_ver
+            && match (&atom.overlay, &self.overlay) {
+                (None, None) => true,
+                (Some(l), Some(r)) => Arc::ptr_eq(l, r),
+                _ => false,
+            }
+    }
+
     /// Committed value before optimistically transforming the atom.
     pub fn committed(&self) -> &SyncVal {
         self.overlay.as_ref().map_or(&self.effective, |o| &o.base)
@@ -344,6 +393,72 @@ impl SyncScope {
         }
     }
 
+    /// Publishes `value` as `version` of an externally sourced atom unless `gate` already
+    /// records that version or a newer one. Exposed strictly via
+    /// [`crate::internal::sync_publish_external_versioned`].
+    ///
+    /// The gate comparison, the subscriber check, and the write share one arena critical
+    /// section, so racing publishers can never regress the atom to an older snapshot, a
+    /// subscriber that links before the write is always notified, and `gate >= version` implies
+    /// the atom already holds that version. Equality runs unlocked against an immutable
+    /// snapshot and retries if a competing write lands first.
+    ///
+    /// With `quiet`, a write that finds no subscriber skips commit observers and the effect
+    /// flush (a pull-on-read refresh is not a user-visible commit); a write that does find one
+    /// behaves like [`Self::set`]. Returns `true` if this call advanced the gate.
+    pub(crate) fn publish_external_versioned_impl<T: Send + Sync + 'static>(
+        &self,
+        atom: super::SyncAtom<T>,
+        gate: &AtomicU64,
+        version: u64,
+        value: T,
+        quiet: bool,
+    ) -> bool {
+        let next: SyncVal = Arc::new(value);
+        loop {
+            if gate.load(Ordering::Acquire) >= version {
+                return false;
+            }
+            let Ok(snapshot) = self.atom_snapshot(atom.id()) else {
+                return false;
+            };
+            let Ok(change) = snapshot.with_base(Arc::clone(&next)) else {
+                return false;
+            };
+            let (event, observers, claimed) = {
+                let mut inner = self.lock();
+                if gate.load(Ordering::Acquire) >= version {
+                    return false;
+                }
+                let Some(n) = inner.node(atom.id()) else {
+                    return false;
+                };
+                let SyncNodeKind::Atom(a) = &n.kind else {
+                    return false;
+                };
+                if !change.original.matches(n.version, a) {
+                    continue;
+                }
+                let silent = quiet && n.subs_head.is_none();
+                gate.store(version, Ordering::Release);
+                inner.apply_atom_change(&change);
+                let event = if silent || inner.observers.is_empty() {
+                    None
+                } else {
+                    change.commit_event(false)
+                };
+                let observers: Vec<_> = if event.is_some() {
+                    inner.observers.values().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                (event, observers, !silent && inner.claim_flush_for(None))
+            };
+            self.deliver_commits(event.as_slice(), &observers, claimed);
+            return true;
+        }
+    }
+
     /// Sends an error to attached thread-safe error observers.
     pub fn report_extension_error(&self, message: &str, source: super::ErrorSource) {
         self.notify_error(message, source);
@@ -470,46 +585,16 @@ impl SyncScope {
                 if changes.len() > 1 && !distinct.insert(snapshot.id) {
                     return Err(CoreError::TypeMismatch);
                 }
-                if n.version != snapshot.version
-                    || a.base_ver != snapshot.base_ver
-                    || !match (&a.overlay, &snapshot.overlay) {
-                        (None, None) => true,
-                        (Some(l), Some(r)) => Arc::ptr_eq(l, r),
-                        _ => false,
-                    }
-                {
+                if !snapshot.matches(n.version, a) {
                     return Ok(Some(snapshot.id));
                 }
             }
             let mut events = Vec::new();
             let interested = !inner.observers.is_empty();
             for c in changes {
-                let id = c.original.id;
-                let n = inner.node_mut(id).expect("validated atom");
-                let SyncNodeKind::Atom(a) = &mut n.kind else {
-                    unreachable!("validated atom")
-                };
-                a.overlay.clone_from(&c.overlay);
-                if c.committed.is_some() {
-                    a.base_ver += 1;
-                }
-                if c.changed {
-                    a.val = SyncValSlot::from_sync_val(Arc::clone(&c.effective));
-                    n.version += 1;
-                    let head = n.subs_head;
-                    inner.write_epoch += 1;
-                    if let Some(head) = head {
-                        inner.propagate(id, head, None);
-                    }
-                }
-                if interested && let Some(next) = &c.committed {
-                    events.push(SyncCommitEvent {
-                        target: id,
-                        previous: Arc::clone(c.original.committed()),
-                        next: Arc::clone(next),
-                        version: c.original.base_version() + 1,
-                        remote,
-                    });
+                inner.apply_atom_change(c);
+                if interested && let Some(event) = c.commit_event(remote) {
+                    events.push(event);
                 }
             }
             let observers: Vec<_> = if events.is_empty() {
@@ -520,12 +605,24 @@ impl SyncScope {
             let claimed = inner.claim_flush_for(None);
             (events, observers, claimed)
         };
+        self.deliver_commits(&events, &observers, claimed);
+
+        Ok(None)
+    }
+
+    /// Notifies commit observers and runs a claimed effect flush outside the arena lock.
+    fn deliver_commits(
+        &self,
+        events: &[SyncCommitEvent],
+        observers: &[BaseObserver],
+        claimed: bool,
+    ) {
         let mut panics = super::CallbackPanics::default();
         if !events.is_empty() {
             let notify = || {
                 let mut listeners = super::CallbackPanics::default();
-                for event in &events {
-                    for observe in &observers {
+                for event in events {
+                    for observe in observers {
                         listeners.run(|| observe(event));
                     }
                 }
@@ -543,8 +640,6 @@ impl SyncScope {
             panics.run(|| self.flush_scope_claimed());
         }
         panics.finish();
-
-        Ok(None)
     }
 
     /// Observes successfully published computed evaluations outside the lock.
@@ -589,11 +684,26 @@ impl SyncScope {
         observer: impl Fn(&SyncCommitEvent) + Send + Sync + 'static,
     ) -> SyncHookGuard {
         let token = self.extension_token();
-        self.lock().observers.insert(token, Arc::new(observer));
+        {
+            let mut inner = self.lock();
+            inner.observers.insert(token, Arc::new(observer));
+            self.shared
+                .commit_observer_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let weak = self.downgrade();
         SyncHookGuard::from_cancel(Box::new(move || {
             if let Some(sc) = weak.upgrade() {
-                let retired = sc.lock().observers.remove(&token);
+                let retired = {
+                    let mut inner = sc.lock();
+                    let retired = inner.observers.remove(&token);
+                    if retired.is_some() {
+                        sc.shared
+                            .commit_observer_count
+                            .fetch_sub(1, Ordering::Relaxed);
+                    }
+                    retired
+                };
                 drop(retired);
             }
         }))

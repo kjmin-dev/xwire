@@ -308,6 +308,29 @@ pub fn update_external_silent<T: 'static>(scope: &Scope, id: NodeId, next: T) ->
     scope.update_external_silent_impl(id, Rc::new(next))
 }
 
+/// Publishes `value` as `version` of an externally sourced [`crate::SyncAtom`] unless `gate`
+/// already records that version or a newer one, and returns whether it advanced the gate.
+///
+/// `gate` must be dedicated to `atom` and start at the version of the atom's initial value. The
+/// comparison, the subscriber check, and the write share one arena critical section: racing
+/// publishers never regress the atom, a subscriber that links before the write is always
+/// notified, and `gate >= version` implies the atom already holds that version.
+///
+/// With `quiet`, a write that finds no subscriber skips commit observers and the effect flush
+/// (unwatched pull-on-read pollers and drop syncs); otherwise it behaves like
+/// [`crate::SyncScope::set`].
+#[cfg(feature = "sync")]
+pub fn sync_publish_external_versioned<T: Send + Sync + 'static>(
+    scope: &crate::SyncScope,
+    atom: crate::SyncAtom<T>,
+    gate: &core::sync::atomic::AtomicU64,
+    version: u64,
+    value: T,
+    quiet: bool,
+) -> bool {
+    scope.publish_external_versioned_impl(atom, gate, version, value, quiet)
+}
+
 /// Updates an external signal's value, increments its version, propagates to subscribers, and
 /// flushes if outside a batch.
 pub fn emit_external<T: 'static>(scope: &Scope, id: NodeId, next: T) -> bool {

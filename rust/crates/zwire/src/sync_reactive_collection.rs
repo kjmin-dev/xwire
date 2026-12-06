@@ -1,41 +1,135 @@
-//! Immutable index snapshots let concurrent collection writers prepare comparisons and
-//! filter decisions outside the scope lock and publish the entire index with a single CAS.
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::{cmp::Ordering, fmt};
-use zwire_collections::{AcceptAll, ItemFilter};
+//! Thread-safe incremental reactive collection backed by [`zwire_collections::Collection`]
+//! (2-level Chunked Sorted Block Index with `O(1)` Top-K boundary pruning).
+//!
+//! User `update` callbacks and all [`SyncScope`] calls execute strictly outside the collection's
+//! `RwLock` guards; pure index predicates (`id`, `cmp`, `filter`) run under the index lock
+//! without ever acquiring [`SyncScope`]'s lock.
+//!
+//! Signals are refreshed with versioned publications (see `sync_top_k`): each Top-K view and
+//! the range revision is published as an immutable `(version, value)` pair that the arena
+//! accepts only if it is newer than what the signal already holds, so racing writers, unwatched
+//! readers, and new subscribers can never regress a signal or miss a committed write.
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+use zwire_collections::{AcceptAll, Collection, ItemFilter};
+use zwire_core::internal::sync_publish_external_versioned;
 use zwire_core::{SyncAtom, SyncAtomOptions, SyncComputed, SyncScope, WeakSyncScope};
 
-#[derive(Clone, Debug)]
-struct Rows<T, K> {
-    items: BTreeMap<K, Arc<T>>,
-    sorted: Vec<K>,
+use crate::sync_top_k::{DirtyView, TopKView};
+
+type ArcIdFn<T, K> = Box<dyn Fn(&Arc<T>) -> K + Send + Sync>;
+type ArcCmpFn<T> = Box<dyn Fn(&Arc<T>, &Arc<T>) -> Ordering + Send + Sync>;
+type ArcFltFn<T> = Box<dyn Fn(&Arc<T>) -> bool + Send + Sync>;
+type SyncIndex<T, K> = Collection<Arc<T>, K, ArcIdFn<T, K>, ArcCmpFn<T>, ArcFltFn<T>>;
+
+struct SyncColState<T: Send + Sync + 'static, K: Send + Sync + 'static> {
+    index: SyncIndex<T, K>,
+    views: Vec<Arc<TopKView<T>>>,
 }
 
-struct RowLifetime<T: Send + Sync + 'static, K: Send + Sync + 'static> {
-    scope: WeakSyncScope,
-    rows: SyncAtom<Rows<T, K>>,
+/// Revision signal that invalidates [`SyncReactiveCollection::range_signal`] windows.
+struct RevClock {
+    atom: OnceLock<SyncAtom<u64>>,
+    /// Number of committed index mutations, advanced under the index write lock.
+    counter: AtomicU64,
+    /// Highest revision stored in `atom`, advanced only together with the write.
+    published: AtomicU64,
+    /// `on_watched` minus `on_unwatched` deliveries for `atom`.
+    watchers: AtomicUsize,
 }
-impl<T: Send + Sync + 'static, K: Send + Sync + 'static> Drop for RowLifetime<T, K> {
+
+impl RevClock {
+    /// Publishes `rev` unless the atom already stores it or a newer revision, and returns
+    /// whether this call advanced the atom.
+    fn publish(&self, scope: &SyncScope, rev: u64, quiet: bool) -> bool {
+        self.atom.get().is_some_and(|&atom| {
+            sync_publish_external_versioned(scope, atom, &self.published, rev, rev, quiet)
+        })
+    }
+}
+
+struct SyncColInner<T: Send + Sync + 'static, K: Send + Sync + 'static> {
+    scope: WeakSyncScope,
+    state: RwLock<SyncColState<T, K>>,
+    rev: SyncAtom<u64>,
+    clock: Arc<RevClock>,
+}
+
+impl<T: Send + Sync + 'static, K: Send + Sync + 'static> Drop for SyncColInner<T, K> {
     fn drop(&mut self) {
         if let Some(scope) = self.scope.upgrade() {
-            scope.dispose(self.rows);
+            scope.dispose(self.rev);
         }
     }
 }
 
-/// Thread-safe collection over a single versioned atom. Snapshots retain row payloads
-/// by reference and copy the key index on edits. Queries refresh lazily in the scope.
+impl<T, K> SyncColInner<T, K>
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+    K: Ord + Clone + Send + Sync + 'static,
+{
+    /// Returns the view's current `(version, rows)` unless its atom already holds them.
+    fn pending_view(&self, view: &TopKView<T>) -> Option<(u64, Vec<T>)> {
+        let id = view.view_id();
+        {
+            let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let version = state.index.view_version(id)?;
+            if !state.index.is_view_dirty(id) && view.holds(version) {
+                return None;
+            }
+        }
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.index.sync_view(id);
+        let version = state.index.view_version(id)?;
+        (!view.holds(version)).then(|| (version, state.index.view_mapped(id, |r| (**r).clone())))
+    }
+}
+
+struct ViewAtomGuard<
+    T: Clone + PartialEq + Send + Sync + 'static,
+    K: Ord + Clone + Send + Sync + 'static,
+> {
+    inner: Arc<SyncColInner<T, K>>,
+    view: Arc<TopKView<T>>,
+}
+
+impl<T: Clone + PartialEq + Send + Sync + 'static, K: Ord + Clone + Send + Sync + 'static> Drop
+    for ViewAtomGuard<T, K>
+{
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.views.retain(|v| !Arc::ptr_eq(v, &self.view));
+            state.index.unwatch_top_k(self.view.view_id());
+        }
+        if let Some(scope) = self.inner.scope.upgrade() {
+            scope.dispose(self.view.atom());
+        }
+    }
+}
+
+/// Thread-safe incremental reactive collection backed by a 2-level Chunked Sorted Block Index
+/// with `O(log N)` mutations and `O(1)` Top-K boundary pruning.
 pub struct SyncReactiveCollection<T, K, Id, Cmp, Flt = AcceptAll>
 where
     T: Send + Sync + 'static,
     K: Send + Sync + 'static,
 {
     scope: SyncScope,
-    rows: SyncAtom<Rows<T, K>>,
-    lifetime: Arc<RowLifetime<T, K>>,
-    id: Id,
-    cmp: Cmp,
-    filter: Flt,
+    inner: Arc<SyncColInner<T, K>>,
+    _marker: PhantomData<(Id, Cmp, Flt)>,
 }
 
 impl<T, K, Id, Cmp, Flt> fmt::Debug for SyncReactiveCollection<T, K, Id, Cmp, Flt>
@@ -45,7 +139,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SyncReactiveCollection")
-            .field("atom", &self.rows.id())
+            .field("rev", &self.inner.rev.id())
             .finish_non_exhaustive()
     }
 }
@@ -54,8 +148,8 @@ impl<T, K, Id, Cmp> SyncReactiveCollection<T, K, Id, Cmp>
 where
     T: Clone + PartialEq + Send + Sync + 'static,
     K: Ord + Clone + Send + Sync + 'static,
-    Id: Fn(&T) -> K + Send + Sync,
-    Cmp: Fn(&T, &T) -> Ordering + Send + Sync,
+    Id: Fn(&T) -> K + Send + Sync + 'static,
+    Cmp: Fn(&T, &T) -> Ordering + Send + Sync + 'static,
 {
     /// Creates a collection with every row indexed.
     pub fn new(scope: &SyncScope, id: Id, cmp: Cmp) -> Self {
@@ -67,169 +161,268 @@ impl<T, K, Id, Cmp, Flt> SyncReactiveCollection<T, K, Id, Cmp, Flt>
 where
     T: Clone + PartialEq + Send + Sync + 'static,
     K: Ord + Clone + Send + Sync + 'static,
-    Id: Fn(&T) -> K + Send + Sync,
-    Cmp: Fn(&T, &T) -> Ordering + Send + Sync,
-    Flt: ItemFilter<T> + Send + Sync,
+    Id: Fn(&T) -> K + Send + Sync + 'static,
+    Cmp: Fn(&T, &T) -> Ordering + Send + Sync + 'static,
+    Flt: ItemFilter<T> + Send + Sync + 'static,
 {
     /// Creates a filtered collection. Ties are broken by the extracted key.
     pub fn with_filter(scope: &SyncScope, id: Id, cmp: Cmp, filter: Flt) -> Self {
-        let rows = scope.atom_with(
-            Rows {
-                items: BTreeMap::new(),
-                sorted: Vec::new(),
-            },
-            SyncAtomOptions::new(),
+        let id_fn: ArcIdFn<T, K> = Box::new(move |item: &Arc<T>| id(item));
+        let cmp_fn: ArcCmpFn<T> = Box::new(move |a: &Arc<T>, b: &Arc<T>| cmp(a, b));
+        let flt_fn: ArcFltFn<T> = Box::new(move |item: &Arc<T>| filter.matches(item));
+        let index = Collection::from_parts(id_fn, cmp_fn, flt_fn);
+
+        let clock = Arc::new(RevClock {
+            atom: OnceLock::new(),
+            counter: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            watchers: AtomicUsize::new(0),
+        });
+
+        let watch_clock = Arc::clone(&clock);
+        let watch_scope = scope.downgrade();
+        let unwatch_clock = Arc::clone(&clock);
+        let rev = scope.atom_with(
+            0u64,
+            SyncAtomOptions::new()
+                .on_watched(move || {
+                    watch_clock.watchers.fetch_add(1, AtomicOrdering::SeqCst);
+                    let rev = watch_clock.counter.load(AtomicOrdering::SeqCst);
+                    if let Some(sc) = watch_scope.upgrade() {
+                        let _ = watch_clock.publish(&sc, rev, false);
+                    }
+                    None
+                })
+                .on_unwatched(move || {
+                    unwatch_clock.watchers.fetch_sub(1, AtomicOrdering::SeqCst);
+                }),
         );
+        let _ = clock.atom.set(rev);
+
+        let poll_clock = Arc::clone(&clock);
+        let poll_scope = scope.downgrade();
+        scope.set_external_poller(rev, move || {
+            let rev = poll_clock.counter.load(AtomicOrdering::SeqCst);
+            if poll_clock.published.load(AtomicOrdering::Acquire) < rev
+                && let Some(sc) = poll_scope.upgrade()
+            {
+                let _ = poll_clock.publish(&sc, rev, true);
+            }
+        });
+
+        let inner = Arc::new(SyncColInner {
+            scope: scope.downgrade(),
+            state: RwLock::new(SyncColState {
+                index,
+                views: Vec::new(),
+            }),
+            rev,
+            clock,
+        });
+
         Self {
             scope: scope.clone(),
-            lifetime: Arc::new(RowLifetime {
-                scope: scope.downgrade(),
-                rows,
-            }),
-            rows,
-            id,
-            cmp,
-            filter,
+            inner,
+            _marker: PhantomData,
         }
     }
+
     /// Returns a zero-copy snapshot of an individual row.
     pub fn get(&self, key: &K) -> Option<Arc<T>> {
-        self.scope.with(self.rows, |r| r.items.get(key).cloned())
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.index.get(key).cloned()
     }
+
     /// Returns the total number of rows.
     pub fn len(&self) -> usize {
-        self.scope.with(self.rows, |r| r.items.len())
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .len()
     }
+
     /// Whether the collection has any rows.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .is_empty()
     }
+
     /// Returns the number of rows matching the index filter.
     pub fn indexed_len(&self) -> usize {
-        self.scope.with(self.rows, |r| r.sorted.len())
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .indexed_len()
     }
-    /// Inserts or replaces a row. Concurrent edits rebase on the latest index snapshot.
+
+    /// Inserts or replaces a row.
     pub fn upsert(&self, item: T) {
-        self.upsert_many(core::iter::once(item));
-    }
-    /// Atomically inserts or replaces a batch of rows.
-    pub fn upsert_many(&self, items: impl IntoIterator<Item = T>) {
-        let updates: Vec<_> = items
-            .into_iter()
-            .map(|item| ((self.id)(&item), Arc::new(item)))
-            .collect();
-        if updates.is_empty() {
-            return;
-        }
-        self.scope.update(self.rows, |current| {
-            let mut next = current.clone();
-            for (key, item) in &updates {
-                self.insert(&mut next, key, item);
-            }
-            next
+        self.mutate(|index| {
+            index.upsert(Arc::new(item));
+            Some(())
         });
     }
-    fn insert(&self, rows: &mut Rows<T, K>, key: &K, item: &Arc<T>) {
-        if rows.items.contains_key(key) {
-            rows.sorted.retain(|k| k != key);
+
+    /// Atomically inserts or replaces a batch of rows.
+    pub fn upsert_many(&self, items: impl IntoIterator<Item = T>) {
+        let batch: Vec<Arc<T>> = items.into_iter().map(Arc::new).collect();
+        if batch.is_empty() {
+            return;
         }
-        if self.filter.matches(item) {
-            let i = rows.sorted.partition_point(|k| {
-                (self.cmp)(&rows.items[k], item).then_with(|| k.cmp(key)) == Ordering::Less
-            });
-            rows.sorted.insert(i, key.clone());
-        }
-        rows.items.insert(key.clone(), Arc::clone(item));
+        self.mutate(|index| {
+            index.upsert_many(batch);
+            Some(())
+        });
     }
-    /// Updates a detached snapshot and migrates changed keys. Returns false if the
+
+    /// Updates a detached snapshot and migrates changed keys. Returns `false` if the
     /// original row was removed or replaced before publication.
     pub fn update(&self, key: &K, f: impl FnOnce(&T) -> T) -> bool {
         let Some(original) = self.get(key) else {
             return false;
         };
-        let item = Arc::new(f(&original));
-        let next_key = (self.id)(&item);
-        loop {
-            let Ok(snapshot) = self.scope.atom_snapshot(self.rows.id()) else {
-                return false;
-            };
-            let current = snapshot
-                .committed()
-                .downcast_ref::<Rows<T, K>>()
-                .expect("collection rows");
-            if !current
-                .items
+        let next = Arc::new(f(&original));
+        self.mutate(|index| {
+            let unchanged = index
                 .get(key)
-                .is_some_and(|row| Arc::ptr_eq(row, &original))
-            {
-                return false;
-            }
-            let mut next = current.clone();
-            if &next_key != key {
-                next.items.remove(key);
-                next.sorted.retain(|k| k != key);
-            }
-            self.insert(&mut next, &next_key, &item);
-            let change = snapshot.with_base(Arc::new(next)).expect("collection rows");
-            match self
-                .scope
-                .publish_atoms(core::slice::from_ref(&change), &[], false)
-            {
-                Ok(None) => return true,
-                Err(_) => return false,
-                Ok(Some(_)) => {}
-            }
-        }
+                .is_some_and(|cur| Arc::ptr_eq(cur, &original));
+            (unchanged && index.update(key, |_| next)).then_some(())
+        })
+        .is_some()
     }
+
     /// Deletes a row, returning the removed payload.
     pub fn delete(&self, key: &K) -> Option<Arc<T>> {
-        loop {
-            let snapshot = self.scope.atom_snapshot(self.rows.id()).ok()?;
-            let current = snapshot
-                .committed()
-                .downcast_ref::<Rows<T, K>>()
-                .expect("collection rows");
-            let removed = Arc::clone(current.items.get(key)?);
-            let mut next = current.clone();
-            next.items.remove(key);
-            next.sorted.retain(|id| id != key);
-            let change = snapshot.with_base(Arc::new(next)).expect("collection rows");
-            if self
-                .scope
-                .publish_atoms(core::slice::from_ref(&change), &[], false)
-                .ok()?
-                .is_none()
-            {
-                return Some(removed);
-            }
-        }
+        self.mutate(|index| index.delete(key))
     }
+
     /// Clears all rows and the sorted index.
     pub fn clear(&self) {
-        self.scope.set(
-            self.rows,
-            Rows {
-                items: BTreeMap::new(),
-                sorted: Vec::new(),
-            },
-        );
+        self.mutate(|index| {
+            if index.is_empty() {
+                return None;
+            }
+            index.clear();
+            Some(())
+        });
     }
-    /// An exact, deterministically sorted Top-K signal with equality cutoff.
+
+    /// An exact, deterministically sorted Top-K signal with `O(1)` boundary pruning and
+    /// equality cutoff.
     pub fn top_k_signal(&self, k: usize) -> SyncComputed<Vec<T>> {
-        self.range_signal(0, k)
-    }
-    /// A sorted offset/limit window signal.
-    pub fn range_signal(&self, offset: usize, limit: usize) -> SyncComputed<Vec<T>> {
-        let lifetime = Arc::clone(&self.lifetime);
+        let (view_id, rows, version) = {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let view_id = state.index.watch_top_k(k);
+            let rows = state.index.view_mapped(view_id, |r| (**r).clone());
+            let version = state.index.view_version(view_id).unwrap_or(0);
+            (view_id, rows, version)
+        };
+
+        let weak = Arc::downgrade(&self.inner);
+        let view = TopKView::create(&self.scope, view_id, version, rows, move |view| {
+            let inner = weak.upgrade()?;
+            let scope = inner.scope.upgrade()?;
+            let (version, rows) = inner.pending_view(view)?;
+            Some((scope, version, rows))
+        });
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .views
+            .push(Arc::clone(&view));
+
+        let guard = ViewAtomGuard {
+            inner: Arc::clone(&self.inner),
+            view,
+        };
         self.scope.computed(move |cx| {
-            cx.with(lifetime.rows, |r| {
-                r.sorted
-                    .iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|k| (*r.items[k]).clone())
-                    .collect()
-            })
+            let guard = &guard;
+            cx.get(guard.view.atom())
         })
     }
+
+    /// A sorted offset/limit window signal.
+    pub fn range_signal(&self, offset: usize, limit: usize) -> SyncComputed<Vec<T>> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+            state
+                .index
+                .range(offset, limit)
+                .into_iter()
+                .map(|r| (**r).clone())
+                .collect()
+        })
+    }
+
+    /// Applies `mutate` under the index write lock. When it reports a change (`Some`), stamps
+    /// the next revision under the same lock and publishes every affected signal after the
+    /// lock is released.
+    fn mutate<R>(&self, mutate: impl FnOnce(&mut SyncIndex<T, K>) -> Option<R>) -> Option<R> {
+        let (out, rev, dirty) = {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let out = mutate(&mut state.index)?;
+            let rev = self
+                .inner
+                .clock
+                .counter
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1;
+            (out, rev, collect_dirty_watched(&mut state))
+        };
+        for (view, version, rows) in dirty {
+            view.publish(&self.scope, version, rows, false);
+        }
+        let clock = &self.inner.clock;
+        let observed = self.scope.has_commit_observers();
+        if observed || clock.watchers.load(AtomicOrdering::SeqCst) > 0 {
+            let advanced = clock.publish(&self.scope, rev, false);
+            if observed && !advanced {
+                // A racing writer already published a newer revision, which also invalidates
+                // every window for this write. Re-commit that revision unchanged so commit
+                // observers still receive exactly one revision event per write.
+                self.scope.update(self.inner.rev, |current| *current);
+            }
+        }
+        Some(out)
+    }
+}
+
+fn collect_dirty_watched<T, K>(state: &mut SyncColState<T, K>) -> Vec<DirtyView<T>>
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+    K: Ord + Clone + Send + Sync + 'static,
+{
+    let mut dirty = Vec::new();
+    for view in &state.views {
+        let id = view.view_id();
+        if view.is_watched() && state.index.sync_view(id) {
+            let version = state.index.view_version(id).unwrap_or(0);
+            let rows = state.index.view_mapped(id, |r| (**r).clone());
+            dirty.push((Arc::clone(view), version, rows));
+        }
+    }
+    dirty
 }

@@ -8,26 +8,43 @@
 
 ## Core Capabilities
 
-- **Zero-Global Scoped Push-Pull Graph (`core`):** Per-request isolated scopes (`ReactiveScope` / `Scope` / `SyncScope`), forward-only GC-safe unwatched computeds (`WeakRef`-verified in JS; generational `Copy` arena handles in Rust), auto-tracking `effect()`, diamond glitch-freedom, early cutoff, and exception/panic-safe batching.
+- **Zero-Global Scoped Push-Pull Graph (`core`):** Per-request isolated scopes (`ReactiveScope` / `Scope` / `SyncScope`), forward-only GC-safe unwatched computeds (`WeakRef`-verified in JS; generational `Copy` arena handles in Rust), 2-phase split `effect()`, `watch()`, optional microtask `scheduler` + `flush()`, lexical `Owner` tree (`createRoot`/`onCleanup`/`catchError` in TS; `Owner`/`SyncOwner` in Rust), `NotReady` sentinel, diamond glitch-freedom, early cutoff, and exception/panic-safe batching.
 - **Rebaseable Optimistic Layers + STM Drafts (`tx`):** Overlapping optimistic intents automatically rebase on concurrent authoritative writes (zero lost updates), support surgical single-layer `revert()`, zero-flicker atomic `settle()` / `try_settle()`, and read-set verified STM `Draft`s.
-- **Exact Incremental Top-K Collections (`collections`):** 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deterministic key tie-breaking and `O(1)` Top-K boundary pruning (`0.21–0.45 µs/update` on 50k rows in JS; zero-`Clone` single-copy slot arena in Rust).
-- **Open Wire Protocol & Hydration (`protocol`):** Zero-dep deterministic RFC-8259 JSON hydration (`hydratable`/`dehydrate`/`hydrate` with out-of-order delete-on-consume buffering and lossless 64-bit integer transfer), `ExternalSource`, coalesced echo-safe `SyncBridge`, and zero-cost-when-detached `Inspector` hooks.
+- **Exact Incremental Top-K Collections (`collections`):** 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deterministic key tie-breaking and `O(1)` Top-K boundary pruning (`0.51 ms` / `406 KB` build and `0.038 µs/update` on 50k rows in V8; Rust zero-`Clone` `Collection`, `KeyedCollection`, `PureReactiveCollection` at `171.9 ns/op`, and thread-safe `SyncReactiveCollection` / `SyncPureReactiveCollection`).
+- **Stores, Optics, Async Resources & DevTools (`store`, `optics`, `resource`, `devtools`):** TS fine-grained `ObjectStore`/`DeepStore`, `createSelector`, `createProjection`, `reconcile`, `AtomMap`/`focus`/`lens`, `NotReady`-aware lazy `resource` + `resolve`, and `WeakRef` `createInspectableScope`; Rust `#[derive(ReactiveStore)]`, `MapStore`/`projection`, `Lens`, and executor-agnostic `#![no_std]` `Resource<T, E>`.
+- **Open Wire Protocol & Hydration (`protocol`):** Zero-dep deterministic RFC-8259 JSON hydration (`hydratable`/`dehydrate`/`hydrate` with out-of-order delete-on-consume buffering and lossless 64-bit integer transfer), `ExternalSource`, coalesced echo-safe `SyncBridge`, zero-cost-when-detached `Inspector` hooks, plus optional `zwire-wasm` and `zwire-serde` bridges.
+
+---
+
+## Headline Benchmarks (Apple M1)
+
+15-run isolated medians in TypeScript ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)) and Rust 1.100 release benches ([`docs/BENCHMARKS.md#rust-1100-release-benchmarks-engine_bench--collection_churn`](docs/BENCHMARKS.md#rust-1100-release-benchmarks-engine_bench--collection_churn)):
+
+| Runtime / Suite | Scenario | Median |
+| :--- | :--- | ---: |
+| **TS — V8 (`Node 26`) / JSC (`Bun 1.3`)** | **B1** Single atom R/W | **`42.7 ns/op`** / **`33.1 ns/op`** |
+| **TS — V8 (`Node 26`)** | **B9a** 50k Collection Initial Build | **`0.51 ms`** / **`406 KB`** |
+| **TS — V8 (`Node 26`)** | **B9b** 50k Random Row Update + Top-50 | **`0.038 µs/upd`** |
+| **Rust 1.100 (`engine_bench`)** | **B1** `Scope` atom set + watched computed | **`80.6 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B3** `SyncScope` 4-thread concurrent R/W | **`624 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B5b** `PureReactiveCollection` 50k upsert + Top-50 | **`171.9 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B5c** `SyncPureReactiveCollection` 50k 4T + Top-50 | **`535.7 ns/op`** |
 
 ---
 
 ## Language & Module Matrix
 
-Both ecosystems share an identical **4-pillar core (`core`, `tx`, `collections`, `protocol`)**, plus focused ecosystem-native extensions:
+Both ecosystems share an identical **4-pillar core (`core`, `tx`, `collections`, `protocol`)**, plus focused ecosystem-native extensions and optional bridges:
 
-| Domain | TypeScript (`ts/`) | Rust (`rust/`) |
+| Domain | TypeScript (`ts/`) | Rust (`rust/` & `bridges/`) |
 | :--- | :--- | :--- |
 | **Core Engine** | [`@zwire/core`](ts/packages/core/README.md) | [`zwire-core`](rust/crates/zwire-core/README.md) (`zwire::core`) |
 | **Optimistic TX & STM** | `@zwire/core/tx` | [`zwire-tx`](rust/crates/zwire-tx/README.md) (`zwire::tx`) |
-| **Incremental Top-K** | `@zwire/core/collections` | [`zwire-collections`](rust/crates/zwire-collections/README.md) + `zwire::ReactiveCollection` |
+| **Incremental Top-K** | `@zwire/core/collections` | [`zwire-collections`](rust/crates/zwire-collections/README.md) (`Collection`, `KeyedCollection`) + `zwire::{ReactiveCollection, PureReactiveCollection, SyncReactiveCollection, SyncPureReactiveCollection}` |
 | **Wire Protocol & Hydration** | `@zwire/core/protocol` | [`zwire-protocol`](rust/crates/zwire-protocol/README.md) (`zwire::protocol`) |
+| **Stores, Optics & Resources** | `@zwire/core/store` (`ObjectStore`, `DeepStore`, `createSelector`, `createProjection`, `reconcile`), `@zwire/core/optics` (`AtomMap`, `focus`, `lens`), `@zwire/core/resource` (`resource`, `isPending`, `resolve`), `@zwire/core/devtools` | `#[derive(ReactiveStore)]`, `zwire::store` (`MapStore`, `projection`), `zwire::optics` (`Lens`), `zwire::resource` (`#![no_std]` `Resource<T, E>`) |
 | **Umbrella Facade** | `@zwire/core` (tree-shakeable ESM subpaths) | [`zwire`](rust/crates/zwire/README.md) (feature-gated facade) |
-| **TS-Only Extensions** | `@zwire/core/store` (`ObjectStore`, `DeepStore`), `@zwire/core/optics` (`AtomMap`, `focus`), UI adapters [`@zwire/react`](ts/packages/adapters/react/README.md), [`@zwire/vue`](ts/packages/adapters/vue/README.md), [`@zwire/solid`](ts/packages/adapters/solid/README.md), [`@zwire/svelte`](ts/packages/adapters/svelte/README.md) | — |
-| **Rust-Only Extensions** | — | Multi-threaded deadlock-free `SyncScope` (`Send + Sync`), `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc` + `wasm32`), standalone zero-`Clone` `zwire-collections` |
+| **UI Adapters / Optional Bridges** | [`@zwire/react`](ts/packages/adapters/react/README.md), [`@zwire/vue`](ts/packages/adapters/vue/README.md), [`@zwire/solid`](ts/packages/adapters/solid/README.md), [`@zwire/svelte`](ts/packages/adapters/svelte/README.md) | Multi-threaded `SyncScope` (`Send + Sync`), `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc` + `wasm32`), optional [`zwire-wasm`](bridges/wasm/) & [`zwire-serde`](bridges/serde/) bridges |
 
 ---
 

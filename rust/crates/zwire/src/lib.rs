@@ -44,7 +44,14 @@ mod reactive_collection;
 pub use reactive_collection::ReactiveCollection;
 
 #[cfg(all(feature = "sync", feature = "collections"))]
+mod sync_pure_reactive_collection;
+#[cfg(all(feature = "sync", feature = "collections"))]
+pub use sync_pure_reactive_collection::SyncPureReactiveCollection;
+
+#[cfg(all(feature = "sync", feature = "collections"))]
 mod sync_reactive_collection;
+#[cfg(all(feature = "sync", feature = "collections"))]
+mod sync_top_k;
 #[cfg(all(feature = "sync", feature = "collections"))]
 pub use sync_reactive_collection::SyncReactiveCollection;
 
@@ -57,8 +64,6 @@ pub use transactional_collection::{RowEdit, TransactionalCollection};
 pub mod prelude {
     #[cfg(feature = "derive")]
     pub use crate::ReactiveStore;
-    #[cfg(all(feature = "sync", feature = "collections"))]
-    pub use crate::SyncReactiveCollection;
     #[cfg(all(feature = "tx", feature = "collections"))]
     pub use crate::TransactionalCollection;
     #[cfg(feature = "collections")]
@@ -104,6 +109,8 @@ pub mod prelude {
     };
     #[cfg(all(feature = "core", feature = "collections"))]
     pub use crate::{PureReactiveCollection, ReactiveCollection};
+    #[cfg(all(feature = "sync", feature = "collections"))]
+    pub use crate::{SyncPureReactiveCollection, SyncReactiveCollection};
 }
 
 #[cfg(all(

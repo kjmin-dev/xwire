@@ -249,6 +249,77 @@ fn bench_pure_collection_top_k(quick: bool) {
     });
 }
 
+fn bench_sync_pure_collection_top_k(quick: bool) {
+    let scope = SyncScope::new();
+    let rows_n = if quick { 5_000u32 } else { 50_000u32 };
+    let col = Arc::new(SyncPureReactiveCollection::with_filter(
+        &scope,
+        |r: &Row| r.id,
+        |r: &Row| Reverse(r.score),
+        |r| r.active && r.score >= 700,
+    ));
+    let mut seed = 0x1234_5678u32;
+    let mut next_u32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    col.upsert_many((0..rows_n).map(|id| {
+        let r = next_u32();
+        Row {
+            id,
+            score: i32::try_from(r % 1_000).unwrap_or(0),
+            active: (r & 1) == 0,
+        }
+    }));
+    let top50 = col.top_k_signal(50);
+    let _sub = scope.subscribe(top50, |rows| {
+        black_box(rows.len());
+    });
+    black_box(scope.with(top50, Vec::len));
+
+    let threads = 4u32;
+    let per_thread = if quick { 250u32 } else { 12_500u32 };
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(threads as usize);
+    for t in 0..threads {
+        let sc = scope.clone();
+        let col = Arc::clone(&col);
+        handles.push(thread::spawn(move || {
+            let mut s = 0x1234_5678u32 ^ ((t + 1).wrapping_mul(0x9E37_79B9));
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                s
+            };
+            for _ in 0..per_thread {
+                let id = next() % rows_n;
+                let score = i32::try_from(next() % 1_000).unwrap_or(0);
+                col.upsert(Row {
+                    id,
+                    score,
+                    active: true,
+                });
+                black_box(sc.with(top50, Vec::len));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("bench worker panicked");
+    }
+    let elapsed = start.elapsed();
+    let total_ops = threads * per_thread;
+    let ns_per_op = (elapsed.as_secs_f64() * 1e9) / f64::from(total_ops);
+    let label = if quick {
+        "B5c SyncPureReactiveCollection 5k 4T + Top-50"
+    } else {
+        "B5c SyncPureReactiveCollection 50k 4T + Top-50"
+    };
+    println!("{label:<46} | {total_ops:>8} iters | {ns_per_op:>10.1} ns/op");
+}
+
 fn bench_wire_json_roundtrip(quick: bool) {
     let payload = r#"{"count":42,"enabled":true,"tags":["fast","zero-dep","no-std"],"user":"Ada"}"#;
     let iters = if quick { 1_000 } else { 50_000 };
@@ -272,5 +343,6 @@ fn main() {
     bench_optimistic_rebase(quick);
     bench_collection_top_k(quick);
     bench_pure_collection_top_k(quick);
+    bench_sync_pure_collection_top_k(quick);
     bench_wire_json_roundtrip(quick);
 }
