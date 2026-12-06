@@ -21,6 +21,7 @@ import { dirname, join, posix } from "node:path";
 import { replaceNpmInstallBlocks } from "./pkg-tabs.ts";
 import { demoFrame } from "./plain-markdown.ts";
 import { previewLink } from "./preview.ts";
+import { latestReleasedVersion, syncCargoVersions } from "./rust-versions.ts";
 
 const root = join(import.meta.dirname, "../../..");
 const docsDir = join(import.meta.dirname, "..");
@@ -139,7 +140,7 @@ async function docPage(
   frontmatter: { title: string; description: string; order?: number; badge?: string },
   extraLinks: LinkRule[] = [],
   prepend = "",
-  options?: { pkgTabs?: boolean },
+  options?: { pkgTabs?: boolean; syncRustVersion?: string },
 ) {
   const raw = (await readFile(join(root, source), "utf8")).replaceAll("\r\n", "\n");
   let body = raw.replace(/^# .*\n+/, "").trim();
@@ -148,6 +149,9 @@ async function docPage(
   body = applyLinks(body, [...extraLinks, ...siteLinks, repoRelativeLinks(sourceDir)]);
   // Normalize rustdoc fence attributes (e.g. ```rust,ignore) for Expressive Code highlighting.
   body = body.replace(/^```rust,[a-z_]+$/gm, "```rust");
+  if (options?.syncRustVersion) {
+    body = syncCargoVersions(body, options.syncRustVersion);
+  }
   assertNoBrokenLinks(source, body);
 
   let finalDest = destination;
@@ -415,6 +419,7 @@ for (const [index, entry] of [
 }
 
 // Rust crates & optional bridges
+const releasedVersion = await latestReleasedVersion(root);
 for (const [index, entry] of [
   {
     source: "rust/crates/zwire/README.md",
@@ -473,11 +478,18 @@ for (const [index, entry] of [
       "Optional #![no_std] serde serialization bridge for WireValue and StatePatch.",
   },
 ].entries()) {
-  await docPage(entry.source, `rust/${entry.path}.md`, {
-    title: entry.title,
-    description: entry.description,
-    order: index + 1,
-  });
+  await docPage(
+    entry.source,
+    `rust/${entry.path}.md`,
+    {
+      title: entry.title,
+      description: entry.description,
+      order: index + 1,
+    },
+    [],
+    "",
+    { syncRustVersion: releasedVersion },
+  );
 }
 
 // Examples (with optional live preview banners when PREVIEW_SITE is configured)
