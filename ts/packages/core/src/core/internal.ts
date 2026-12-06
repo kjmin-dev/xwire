@@ -1,4 +1,5 @@
 import { F_IS_EFFECT } from './flags.ts';
+import { NotReady, isNotReady } from './not_ready.ts';
 import {
   AtomNode,
   ComputedNode,
@@ -28,11 +29,13 @@ import type { EqualityFn, ReactiveScope, WritableSignal } from './types.ts';
 export {
   AtomNode,
   ComputedNode,
+  NotReady,
   ScopeImpl,
   defaultScope,
   emitAtom,
   flushScope,
   isDepNode,
+  isNotReady,
   linkDep,
   linkSub,
   propagate,

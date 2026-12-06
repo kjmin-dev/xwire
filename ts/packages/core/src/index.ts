@@ -1,3 +1,12 @@
+export { NotReady, isNotReady } from './core/not_ready.ts';
+export {
+  catchError,
+  createRoot,
+  getOwner,
+  onCleanup,
+  runWithOwner,
+  type Owner,
+} from './core/owner.ts';
 export { shallowEqual } from './core/shallow.ts';
 export {
   atom,
@@ -11,6 +20,7 @@ export {
   onWatched,
   subscribe,
   untracked,
+  watch,
 } from './core/scope.ts';
 
 export type {
@@ -23,14 +33,18 @@ export type {
   EffectOptions,
   EqualityFn,
   FieldSubscribable,
+  FlushScheduler,
   ReactiveScope,
   ReadableSignal,
   ReadonlyAtom,
   ScopeMode,
   ScopeOptions,
+  SplitEffectOptions,
   Subscriber,
   Unsubscribe,
   UnwatchedHook,
+  WatchCallback,
+  WatchOptions,
   WatchedHook,
   WritableSignal,
 } from './core/types.ts';

@@ -2646,9 +2646,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_minimal',
     label: '@zwire/core { atom, computed, subscribe, batch }',
     standalone: zwireMin,
-    budgetGzipBytes: 5000,
+    budgetGzipBytes: 5600,
     budgetKind: 'standalone',
-    budgetPass: zwireMin.gzippedBytes <= 5000,
+    budgetPass: zwireMin.gzippedBytes <= 5600,
   });
 
   const zwireFull = await bundleVirtual(`export * from './packages/core/src/index.ts';`);
@@ -2656,9 +2656,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_full',
     label: '@zwire/core (export *)',
     standalone: zwireFull,
-    budgetGzipBytes: 5500,
+    budgetGzipBytes: 6400,
     budgetKind: 'standalone',
-    budgetPass: zwireFull.gzippedBytes <= 5500,
+    budgetPass: zwireFull.gzippedBytes <= 6400,
   });
 
   // Every @zwire/core subpath (including tree-shaken slices) + @zwire/* framework adapter:

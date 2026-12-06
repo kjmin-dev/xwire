@@ -16,6 +16,16 @@ import {
   F_USER_EFFECT,
   F_WATCHING,
 } from './flags.ts';
+import { isNotReady } from './not_ready.ts';
+import {
+  cleanOwner,
+  dispatchOwnerError,
+  disposeOwner,
+  mkOwner,
+  registerOwnerCleanup,
+  runWithOwner,
+  type OwnerNode,
+} from './owner.ts';
 import type {
   Atom,
   AtomOptions,
@@ -29,9 +39,12 @@ import type {
   ReadableSignal,
   ScopeMode,
   ScopeOptions,
+  SplitEffectOptions,
   Subscriber,
   Unsubscribe,
   UnwatchedHook,
+  WatchCallback,
+  WatchOptions,
   WatchedHook,
   WritableSignal,
 } from './types.ts';
@@ -115,6 +128,10 @@ const NO_ERR = {};
 let _syncEvalScope: ScopeImpl | undefined;
 let _lastHookErr: unknown = NO_ERR;
 let _lastComputeErr: unknown = NO_ERR;
+
+export function getSyncEvalScope(): ScopeImpl | undefined {
+  return _syncEvalScope;
+}
 
 function mkLink(d: DepNode, s: SubNode, v: number, p?: Link, n?: Link): Link {
   return { d, s, v, p, n, a: undefined, b: undefined };
@@ -424,7 +441,9 @@ function updateComputedWatched<T>(node: ComputedNode<T>, scope: ScopeImpl): void
   try {
     next = node._f(node._val);
   } catch (err) {
-    safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
+    if (!isNotReady(err)) {
+      safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
+    }
     throw err;
   } finally {
     scope._sub = prevSub;
@@ -493,7 +512,9 @@ function updateComputedUnwatched<T>(node: ComputedNode<T>, scope: ScopeImpl): vo
     next = node._f(node._val);
   } catch (err) {
     node._r = undefined;
-    safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
+    if (!isNotReady(err)) {
+      safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
+    }
     throw err;
   } finally {
     scope._sub = prevSub;
@@ -755,7 +776,7 @@ function reportDrainErr(scope: ScopeImpl, err: unknown): void {
   if (isHook) _lastHookErr = NO_ERR;
   const wasComp = _lastComputeErr === err;
   if (wasComp) _lastComputeErr = NO_ERR;
-  if (!wasComp) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
+  if (!wasComp && !isNotReady(err)) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
 }
 
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
@@ -771,7 +792,7 @@ function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
   return count;
 }
 
-export function flushScope(scope: ScopeImpl): void {
+function flushScopeNow(scope: ScopeImpl): void {
   scope._batchDepth++;
   const prevSub = scope._sub;
   scope._sub = undefined;
@@ -788,6 +809,34 @@ export function flushScope(scope: ScopeImpl): void {
     const inst = scope._inst;
     if (inst !== undefined && inst.onFlush !== undefined) inst.onFlush(count);
   }
+}
+
+function scheduleFlush(scope: ScopeImpl): void {
+  if (scope._schedPending) return;
+  scope._schedPending = true;
+  try {
+    scope._sched!(() => {
+      scope._schedPending = false;
+      if (
+        !scope._disposed &&
+        scope._batchDepth === 0 &&
+        (scope._qh !== undefined || (scope._flushHooks !== undefined && scope._flushHooks.size > 0))
+      ) {
+        flushScopeNow(scope);
+      }
+    });
+  } catch (err) {
+    scope._schedPending = false;
+    throw err;
+  }
+}
+
+export function flushScope(scope: ScopeImpl): void {
+  if (scope._sched !== undefined) {
+    scheduleFlush(scope);
+    return;
+  }
+  flushScopeNow(scope);
 }
 
 export function emitAtom<T>(node: AtomNode<T>, val: T): void {
@@ -873,7 +922,31 @@ export function registerScopeCleanup(sc: ScopeImpl, fn: CleanupFn): Unsubscribe 
   };
 }
 
-function subscribeDep<T>(sc: ScopeImpl, target: DepNode, listener: Subscriber<T>): Unsubscribe {
+function finishSub(
+  sc: ScopeImpl,
+  eff: EffectNode,
+  link: Link,
+  registerOwner: boolean,
+): Unsubscribe {
+  linkEffect(sc, eff);
+  const unsub = (): void => {
+    if ((eff.flags & F_DISPOSED) === 0) {
+      eff.flags |= F_DISPOSED;
+      eff._f = noop;
+      unlinkEffect(sc, eff);
+      unlinkSub(link);
+    }
+  };
+  if (registerOwner && sc._owner !== undefined) registerOwnerCleanup(sc._owner, unsub);
+  return unsub;
+}
+
+function subscribeDep<T>(
+  sc: ScopeImpl,
+  target: DepNode,
+  listener: Subscriber<T>,
+  registerOwner = true,
+): Unsubscribe {
   if (sc._batchDepth < 0) return noop;
 
   const tf = target.flags;
@@ -900,15 +973,7 @@ function subscribeDep<T>(sc: ScopeImpl, target: DepNode, listener: Subscriber<T>
         return noop;
       }
     }
-    linkEffect(sc, eff);
-    return () => {
-      if ((eff.flags & F_DISPOSED) === 0) {
-        eff.flags |= F_DISPOSED;
-        eff._f = noop;
-        unlinkEffect(sc, eff);
-        unlinkSub(link);
-      }
-    };
+    return finishSub(sc, eff, link, registerOwner);
   }
 
   if ((tf & F_CHECK_MASK) !== 0) {
@@ -945,15 +1010,7 @@ function subscribeDep<T>(sc: ScopeImpl, target: DepNode, listener: Subscriber<T>
     unlinkSub(link);
     return noop;
   }
-  linkEffect(sc, eff);
-  return () => {
-    if ((eff.flags & F_DISPOSED) === 0) {
-      eff.flags |= F_DISPOSED;
-      eff._f = noop;
-      unlinkEffect(sc, eff);
-      unlinkSub(link);
-    }
-  };
+  return finishSub(sc, eff, link, registerOwner);
 }
 
 function subscribeSignal<T>(
@@ -971,71 +1028,139 @@ function subscribeSignal<T>(
   return subscribeDep(sigScope, new ComputedNode<T>(sigScope, () => sig.get()), listener);
 }
 
-function createEffect(scope: ScopeImpl, fn: EffectFn): Unsubscribe {
-  if (scope._batchDepth < 0) return noop;
-  let cleanups: CleanupFn[] | undefined;
-  let active = true;
-  let runVer = 0;
-  const runCleanups = (): void => {
-    const list = cleanups;
-    if (!list) return;
-    cleanups = undefined;
-    let firstErr: unknown = NO_ERR;
-    runUntracked(scope, () => {
-      for (let i = list.length - 1; i >= 0; i--) {
-        try {
-          list[i]!();
-        } catch (err) {
-          if (firstErr === NO_ERR) firstErr = err;
-        }
-      }
-    });
-    if (firstErr !== NO_ERR) throw firstErr;
-  };
-  const onCleanup = (cb: CleanupFn): void => {
-    if (!active) {
-      runUntracked(scope, cb);
-      return;
-    }
-    (cleanups ??= []).push(cb);
-  };
-  const runner = new ComputedNode<number>(scope, () => {
-    runCleanups();
-    if (!active) return runVer;
-    const ret = fn(onCleanup);
-    if (typeof ret === 'function') onCleanup(ret);
-    return ++runVer;
-  });
-  runner.flags |= F_USER_EFFECT;
-
-  let stop!: Unsubscribe;
-  try {
-    stop = subscribeDep(scope, runner, noop);
-  } catch (err) {
-    active = false;
+function execOwned(owner: OwnerNode, fn: () => CleanupFn | void): void {
+  runWithOwner(owner, () => {
     try {
-      runCleanups();
-    } catch {
-      // Preserve the original effect error.
+      const ret = fn();
+      if (typeof ret === 'function') registerOwnerCleanup(owner, ret);
+    } catch (err) {
+      if (!dispatchOwnerError(owner, err)) throw err;
     }
-    throw err;
-  }
+  });
+}
 
+function bindOwnedStop(scope: ScopeImpl, owner: OwnerNode, stop: Unsubscribe): Unsubscribe {
   const dispose = (): void => {
-    if (!active) return;
-    active = false;
-    stop();
-    runCleanups();
+    disposeOwner(owner);
   };
   if (scope._disposed) {
+    stop();
     dispose();
     return noop;
   }
   const unreg = registerScopeCleanup(scope, dispose);
-  return () => {
+  owner._od = () => {
     unreg();
-    dispose();
+    stop();
   };
+  return dispose;
+}
+
+function disposeSafe(fn: CleanupFn): void {
+  try {
+    fn();
+  } catch {
+    // Preserve original error.
+  }
+}
+
+function createEffect(scope: ScopeImpl, fn: EffectFn): Unsubscribe {
+  if (scope._batchDepth < 0) return noop;
+  const owner = mkOwner(scope, scope._owner);
+  let runVer = 0;
+  const onClean = (cb: CleanupFn): void => registerOwnerCleanup(owner, cb);
+  const runner = new ComputedNode<number>(scope, () => {
+    cleanOwner(owner);
+    if (!owner.disposed) execOwned(owner, () => fn(onClean));
+    return ++runVer;
+  });
+  runner.flags |= F_USER_EFFECT;
+  let stop!: Unsubscribe;
+  try {
+    stop = subscribeDep(scope, runner, noop, false);
+  } catch (err) {
+    disposeSafe(() => disposeOwner(owner));
+    throw err;
+  }
+  return bindOwnedStop(scope, owner, stop);
+}
+
+function createSplitEffect<T>(
+  scope: ScopeImpl,
+  compute: (prev: T | undefined) => T,
+  apply: (value: T, prev: T | undefined) => CleanupFn | void,
+  options?: SplitEffectOptions<T>,
+): Unsubscribe {
+  if (scope._batchDepth < 0) return noop;
+  const owner = mkOwner(scope, scope._owner);
+  let prevVal: T | undefined;
+  const runApply = (val: T): void => {
+    cleanOwner(owner);
+    if (owner.disposed) return;
+    const prev = prevVal;
+    prevVal = val;
+    runUntracked(scope, () => execOwned(owner, () => apply(val, prev)));
+  };
+  const comp = new ComputedNode<T>(scope, compute, options);
+  let stop!: Unsubscribe;
+  try {
+    stop = subscribeDep(scope, comp, runApply, false);
+  } catch (err) {
+    disposeSafe(() => disposeOwner(owner));
+    throw err;
+  }
+  const dispose = bindOwnedStop(scope, owner, stop);
+  try {
+    runApply(comp._val);
+  } catch (err) {
+    disposeSafe(dispose);
+    throw err;
+  }
+  return dispose;
+}
+
+function createWatch<T>(
+  scope: ScopeImpl,
+  source: ReadableSignal<T>,
+  callback: WatchCallback<T>,
+  options?: WatchOptions<T>,
+): Unsubscribe {
+  if (scope._batchDepth < 0) return noop;
+  const owner = mkOwner(scope, scope._owner);
+  const eq = options?.equals;
+  const onClean = (cb: CleanupFn): void => registerOwnerCleanup(owner, cb);
+  let prevVal!: T;
+  const invoke = (next: T, prev: T | undefined): void => {
+    cleanOwner(owner);
+    if (!owner.disposed) {
+      runUntracked(scope, () => execOwned(owner, () => callback(next, prev, onClean)));
+    }
+  };
+  let stop!: Unsubscribe;
+  try {
+    stop = runWithOwner(undefined, () =>
+      scope.subscribe(source, (next) => {
+        if (owner.disposed || (eq !== undefined && eq(prevVal, next))) return;
+        const prev = prevVal;
+        prevVal = next;
+        invoke(next, prev);
+      }),
+    );
+    prevVal = runUntracked(scope, () => source.get());
+  } catch (err) {
+    disposeSafe(() => disposeOwner(owner));
+    throw err;
+  }
+  const dispose = bindOwnedStop(scope, owner, stop);
+  if (options?.immediate) {
+    try {
+      invoke(prevVal, undefined);
+    } catch (err) {
+      disposeSafe(dispose);
+      throw err;
+    }
+  }
+  return dispose;
 }
 
 abstract class BaseNode<T = any> {
@@ -1223,6 +1348,9 @@ export class ScopeImpl implements ReactiveScope {
   declare _hydrating: boolean | undefined;
   declare _hasExt: boolean;
   declare _inst: ScopeInstrumentation | undefined;
+  declare _sched: ((flush: () => void) => void) | undefined;
+  declare _schedPending: boolean;
+  declare _owner: OwnerNode | undefined;
 
   constructor(options?: ScopeOptions) {
     const isSsr = options?.mode === 'ssr';
@@ -1244,6 +1372,17 @@ export class ScopeImpl implements ReactiveScope {
     this._hydrating = undefined;
     this._hasExt = false;
     this._inst = undefined;
+    const sched = options?.scheduler;
+    this._sched =
+      sched === 'microtask'
+        ? (fn) => {
+            queueMicrotask(fn);
+          }
+        : typeof sched === 'function'
+          ? sched
+          : undefined;
+    this._schedPending = false;
+    this._owner = undefined;
   }
 
   get disposed(): boolean {
@@ -1306,8 +1445,29 @@ export class ScopeImpl implements ReactiveScope {
     return detach;
   }
 
-  effect(fn: EffectFn): Unsubscribe {
-    return createEffect(this, fn);
+  effect(fn: EffectFn): Unsubscribe;
+  effect<T>(
+    compute: (prev: T | undefined) => T,
+    apply: (value: T, prev: T | undefined) => CleanupFn | void,
+    options?: SplitEffectOptions<T>,
+  ): Unsubscribe;
+  effect<T>(
+    fnOrCompute: EffectFn | ((prev: T | undefined) => T),
+    apply?: (value: T, prev: T | undefined) => CleanupFn | void,
+    options?: SplitEffectOptions<T>,
+  ): Unsubscribe {
+    if (typeof apply === 'function') {
+      return createSplitEffect(this, fnOrCompute as (prev: T | undefined) => T, apply, options);
+    }
+    return createEffect(this, fnOrCompute as EffectFn);
+  }
+
+  watch<T>(
+    source: ReadableSignal<T>,
+    callback: WatchCallback<T>,
+    options?: WatchOptions<T>,
+  ): Unsubscribe {
+    return createWatch(this, source, callback, options);
   }
 
   batch<R>(fn: () => R): R {
@@ -1318,11 +1478,21 @@ export class ScopeImpl implements ReactiveScope {
     return runUntracked(this, fn);
   }
 
+  flush(): void {
+    if (this._disposed || this._batchDepth !== 0) return;
+    this._schedPending = false;
+    if (this._qh !== undefined || (this._flushHooks !== undefined && this._flushHooks.size > 0)) {
+      flushScopeNow(this);
+    }
+  }
+
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
     this._batchDepth = -(1 << 29);
     this._qh = this._qt = undefined;
+    this._schedPending = false;
+    this._owner = undefined;
     this._flushHooks?.clear();
     this._flushHooks = undefined;
 
@@ -1369,7 +1539,13 @@ export function createScope(options?: ScopeOptions): ReactiveScope {
 /** Create an isolated scope whose lifetime is bounded by its parent. */
 export function createChildScope(parent: ReactiveScope, options?: ScopeOptions): ReactiveScope {
   if (parent.disposed) throw new Error('Parent scope disposed');
-  const child = new ScopeImpl({ mode: options?.mode ?? parent.mode });
+  const child = new ScopeImpl({
+    mode: options?.mode ?? parent.mode,
+    scheduler: options?.scheduler,
+  });
+  if (options?.scheduler === undefined) {
+    child._sched = (parent as ScopeImpl)._sched;
+  }
   const detach = registerScopeCleanup(parent as ScopeImpl, () => child.dispose());
   registerScopeCleanup(child, detach);
   return child;
@@ -1399,8 +1575,42 @@ export function subscribe<T>(
   return scope ? scope.subscribe(sig, listener) : subscribeSignal(_defaultScope, sig, listener);
 }
 
-export function effect(fn: EffectFn, options?: EffectOptions): Unsubscribe {
-  return createEffect((options?.scope as ScopeImpl | undefined) ?? _defaultScope, fn);
+export function effect(fn: EffectFn, options?: EffectOptions): Unsubscribe;
+export function effect<T>(
+  compute: (prev: T | undefined) => T,
+  apply: (value: T, prev: T | undefined) => CleanupFn | void,
+  options?: SplitEffectOptions<T> & EffectOptions,
+): Unsubscribe;
+export function effect<T>(
+  fnOrCompute: EffectFn | ((prev: T | undefined) => T),
+  applyOrOptions?: ((value: T, prev: T | undefined) => CleanupFn | void) | EffectOptions,
+  options?: SplitEffectOptions<T> & EffectOptions,
+): Unsubscribe {
+  if (typeof applyOrOptions === 'function') {
+    return createSplitEffect(
+      (options?.scope as ScopeImpl | undefined) ?? _defaultScope,
+      fnOrCompute as (prev: T | undefined) => T,
+      applyOrOptions,
+      options,
+    );
+  }
+  return createEffect(
+    (applyOrOptions?.scope as ScopeImpl | undefined) ?? _defaultScope,
+    fnOrCompute as EffectFn,
+  );
+}
+
+export function watch<T>(
+  source: ReadableSignal<T>,
+  callback: WatchCallback<T>,
+  options?: WatchOptions<T> & EffectOptions,
+): Unsubscribe {
+  return createWatch(
+    (options?.scope as ScopeImpl | undefined) ?? _defaultScope,
+    source,
+    callback,
+    options,
+  );
 }
 
 export function batch<R>(fn: () => R, scope?: ReactiveScope): R {

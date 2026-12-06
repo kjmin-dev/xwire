@@ -16,6 +16,13 @@ extern crate alloc;
 
 #[cfg(feature = "core")]
 pub mod optics;
+#[cfg(feature = "core")]
+pub mod resource;
+#[cfg(feature = "core")]
+pub mod store;
+
+#[cfg(feature = "derive")]
+pub use zwire_derive::ReactiveStore;
 
 #[cfg(feature = "collections")]
 pub use zwire_collections as collections;
@@ -48,6 +55,8 @@ pub use transactional_collection::{RowEdit, TransactionalCollection};
 
 /// Convenient re-exports of the most commonly used `zwire` primitives.
 pub mod prelude {
+    #[cfg(feature = "derive")]
+    pub use crate::ReactiveStore;
     #[cfg(all(feature = "sync", feature = "collections"))]
     pub use crate::SyncReactiveCollection;
     #[cfg(all(feature = "tx", feature = "collections"))]
@@ -56,14 +65,15 @@ pub mod prelude {
     pub use crate::collections::{AcceptAll, Collection, KeyedCollection, TopKViewId};
     #[cfg(feature = "core")]
     pub use crate::core::{
-        Atom, AtomOptions, Computed, ComputedOptions, CoreError, EvalContext, HookGuard, NodeId,
-        Owner, Scope, ScopeMode, Signal, Subscription, WeakScope,
+        Atom, AtomOptions, BatchGuard, Computed, ComputedOptions, CoreError, EvalContext,
+        HookGuard, NodeId, Owner, OwnerId, Scope, ScopeMode, Signal, Subscription, WatchOptions,
+        WeakScope,
     };
     #[cfg(feature = "sync")]
     pub use crate::core::{
-        SyncAtom, SyncAtomOptions, SyncCleanupFn, SyncComputed, SyncComputedOptions,
-        SyncEvalContext, SyncHookGuard, SyncOwner, SyncScope, SyncSignal, SyncSubscription,
-        WeakSyncScope,
+        SyncAtom, SyncAtomOptions, SyncBatchGuard, SyncCleanupFn, SyncComputed,
+        SyncComputedOptions, SyncEvalContext, SyncHookGuard, SyncOwner, SyncScope, SyncSignal,
+        SyncSubscription, WeakSyncScope,
     };
     #[cfg(feature = "core")]
     pub use crate::optics::Lens;
@@ -80,6 +90,10 @@ pub mod prelude {
         from_sync_external_source, register_sync_hydratable, sync_dehydrate, sync_dehydrate_json,
         sync_hydratable, sync_hydrate, sync_hydrate_json,
     };
+    #[cfg(feature = "core")]
+    pub use crate::resource::{Resource, ResourceState};
+    #[cfg(feature = "core")]
+    pub use crate::store::{MapStore, projection};
     #[cfg(feature = "tx")]
     pub use crate::tx::{
         Draft, DraftBase, DraftError, OptimisticGuard, OptimisticLayer, run_optimistic,

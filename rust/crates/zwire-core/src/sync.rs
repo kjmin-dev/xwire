@@ -21,7 +21,7 @@ use crate::flags::{
     F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
     F_WATCHING,
 };
-use crate::types::{CoreError, ErrorSource, NodeId, ScopeMode};
+use crate::types::{CoreError, ErrorSource, NodeId, OwnerId, ScopeMode, WatchOptions};
 
 /// Thread-safe type-erased value held by a sync atom.
 pub type SyncVal = Arc<dyn Any + Send + Sync>;
@@ -671,9 +671,24 @@ struct ThreadBatch {
     after_batch: BTreeMap<u64, Arc<dyn Fn() + Send + Sync>>,
 }
 
+struct SyncOwnerNode {
+    parent: Option<OwnerId>,
+    children: Vec<OwnerId>,
+    nodes: Vec<NodeId>,
+    subs: Vec<SyncSubscription>,
+    cleanups: Vec<SyncCleanupFn>,
+    disposed: bool,
+}
+
+struct SyncOwnerSlot {
+    generation: u32,
+    owner: Option<SyncOwnerNode>,
+}
+
 struct SyncScopeInner {
     scope_id: usize,
     mode: ScopeMode,
+    disposed: bool,
     flushing: bool,
     cycle: u64,
     write_epoch: u64,
@@ -682,6 +697,8 @@ struct SyncScopeInner {
     free_nodes: Vec<u32>,
     links: Vec<Option<SyncLink>>,
     free_links: Vec<u32>,
+    owners: Vec<SyncOwnerSlot>,
+    free_owners: Vec<u32>,
     stk: Vec<u32>,
     qh: Option<NodeId>,
     qt: Option<NodeId>,
@@ -701,6 +718,7 @@ impl SyncScopeInner {
         Self {
             scope_id: crate::types::next_scope_id(),
             mode,
+            disposed: false,
             flushing: false,
             cycle: 0,
             write_epoch: 0,
@@ -709,6 +727,8 @@ impl SyncScopeInner {
             free_nodes: Vec::new(),
             links: Vec::new(),
             free_links: Vec::new(),
+            owners: Vec::new(),
+            free_owners: Vec::new(),
             stk: Vec::new(),
             qh: None,
             qt: None,
@@ -721,6 +741,49 @@ impl SyncScopeInner {
             flush_observers: BTreeMap::new(),
             keys: BTreeMap::new(),
             pollers: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn owner(&self, id: OwnerId) -> Option<&SyncOwnerNode> {
+        let slot = self.owners.get(id.index as usize)?;
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
+            slot.owner.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn owner_mut(&mut self, id: OwnerId) -> Option<&mut SyncOwnerNode> {
+        let slot = self.owners.get_mut(id.index as usize)?;
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
+            slot.owner.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn alloc_owner_node(&mut self, owner: SyncOwnerNode) -> OwnerId {
+        if let Some(index) = self.free_owners.pop() {
+            let slot = &mut self.owners[index as usize];
+            slot.owner = Some(owner);
+            OwnerId {
+                scope_id: self.scope_id,
+                index,
+                generation: slot.generation,
+            }
+        } else {
+            let index = self.owners.len() as u32;
+            self.owners.push(SyncOwnerSlot {
+                generation: 1,
+                owner: Some(owner),
+            });
+            OwnerId {
+                scope_id: self.scope_id,
+                index,
+                generation: 1,
+            }
         }
     }
 
@@ -1222,6 +1285,28 @@ impl SyncScopeInner {
     }
 }
 
+impl Drop for SyncScopeInner {
+    fn drop(&mut self) {
+        let mut owners = core::mem::take(&mut self.owners);
+        while let Some(slot) = owners.pop() {
+            if let Some(mut owner) = slot.owner {
+                while let Some(mut sub) = owner.subs.pop() {
+                    run_sync_unwatch_callback(|| sub.unsubscribe());
+                }
+                while let Some(cleanup) = owner.cleanups.pop() {
+                    run_sync_unwatch_callback(cleanup);
+                }
+            }
+        }
+        let hooks = core::mem::take(&mut self.hooks);
+        for (_, entry) in hooks {
+            for cleanup in entry.cleanups {
+                run_sync_unwatch_callback(cleanup);
+            }
+        }
+    }
+}
+
 enum EvalSnapshotStore {
     Small(Vec<(NodeId, SyncValSlot, u64)>),
     Map(HashMap<NodeId, (SyncValSlot, u64)>),
@@ -1402,6 +1487,22 @@ impl SyncEvalContext<'_> {
         Ok(f(typed))
     }
 
+    /// Reads and clones the current value of `sig` without recording it as a dependency.
+    #[inline]
+    pub fn peek<T: Clone + Send + Sync + 'static>(&self, sig: impl Into<SyncSignal<T>>) -> T {
+        self.try_peek(sig)
+            .expect("zwire: sync signal peek failed inside computed")
+    }
+
+    /// Fallible untracked read returning [`CoreError`] on cycles or disposed handles.
+    #[inline]
+    pub fn try_peek<T: Clone + Send + Sync + 'static>(
+        &self,
+        sig: impl Into<SyncSignal<T>>,
+    ) -> Result<T, CoreError> {
+        self.untracked(|ucx| ucx.try_get(sig))
+    }
+
     /// Runs `f` without recording any dependencies for the enclosing computed.
     #[inline]
     pub fn untracked<R>(&self, f: impl FnOnce(&SyncEvalContext<'_>) -> R) -> R {
@@ -1424,6 +1525,62 @@ impl SyncEvalContext<'_> {
 struct SyncScopeShared {
     inner: RwLock<SyncScopeInner>,
     active_batches: AtomicUsize,
+}
+
+/// RAII batch guard returned by [`SyncScope::batch_guard`] that flushes the current thread's
+/// queued effects on `Drop`.
+#[derive(Debug)]
+#[must_use = "dropping a SyncBatchGuard immediately flushes the batch"]
+pub struct SyncBatchGuard<'a> {
+    scope: &'a SyncScope,
+    tid: ThreadId,
+}
+
+impl Drop for SyncBatchGuard<'_> {
+    fn drop(&mut self) {
+        let scope = self.scope;
+        let tid = self.tid;
+        let (after_batch, claimed_direct) = {
+            let mut inner = scope.lock();
+            let finished = if let Some(tb) = inner.thread_batches.get_mut(&tid) {
+                tb.depth -= 1;
+                tb.depth == 0
+            } else {
+                false
+            };
+            if finished {
+                if let Some(tb) = inner.thread_batches.remove(&tid) {
+                    scope.shared.active_batches.fetch_sub(1, Ordering::Release);
+                    for eff_id in tb.effects {
+                        inner.enqueue_global_effect(eff_id);
+                    }
+                    if tb.after_batch.is_empty() {
+                        let claimed = inner.claim_flush_for(Some(tid));
+                        (BTreeMap::new(), Some(claimed))
+                    } else {
+                        (tb.after_batch, None)
+                    }
+                } else {
+                    (BTreeMap::new(), Some(false))
+                }
+            } else {
+                (BTreeMap::new(), Some(false))
+            }
+        };
+        let mut panics = CallbackPanics::default();
+        let claimed = if let Some(c) = claimed_direct {
+            c
+        } else {
+            for callback in after_batch.into_values() {
+                panics.run(|| callback());
+            }
+            scope.lock().claim_flush_for(Some(tid))
+        };
+        if claimed {
+            panics.run(|| scope.flush_scope_claimed());
+        }
+        panics.finish();
+    }
 }
 
 /// Thread-safe (`Clone + Send + Sync`) zero-global reactive scope.
@@ -1779,6 +1936,21 @@ impl SyncScope {
             .ok_or(CoreError::TypeMismatch)
     }
 
+    /// Reads and clones the current value of `sig` without recording a dependency.
+    #[inline]
+    pub fn peek<T: Clone + Send + Sync + 'static>(&self, sig: impl Into<SyncSignal<T>>) -> T {
+        self.try_peek(sig).expect("zwire: sync signal peek failed")
+    }
+
+    /// Fallible untracked read returning [`CoreError::Cycle`] or [`CoreError::Disposed`].
+    #[inline]
+    pub fn try_peek<T: Clone + Send + Sync + 'static>(
+        &self,
+        sig: impl Into<SyncSignal<T>>,
+    ) -> Result<T, CoreError> {
+        self.try_get(sig)
+    }
+
     /// Zero-copy shared `Arc<T>` read without requiring `T: Clone`.
     #[inline]
     pub fn get_arc<T: Send + Sync + 'static>(&self, sig: impl Into<SyncSignal<T>>) -> Arc<T> {
@@ -1985,9 +2157,9 @@ impl SyncScope {
             .map(|conflict| conflict.is_none())
     }
 
-    /// Coalesces writes performed on the **current thread** into a single glitch-free flush upon
-    /// return (even on panic), without blocking unrelated threads from flushing their own writes.
-    pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
+    /// Begins an RAII thread-local batch that coalesces writes on the current thread until the
+    /// returned [`SyncBatchGuard`] is dropped.
+    pub fn batch_guard(&self) -> SyncBatchGuard<'_> {
         let tid = thread::current().id();
         {
             let mut inner = self.lock();
@@ -2002,48 +2174,13 @@ impl SyncScope {
             });
             entry.depth += 1;
         }
-        let _guard = DropGuard::new((self, tid), |(scope, tid)| {
-            let (after_batch, claimed_direct) = {
-                let mut inner = scope.lock();
-                let finished = if let Some(tb) = inner.thread_batches.get_mut(&tid) {
-                    tb.depth -= 1;
-                    tb.depth == 0
-                } else {
-                    false
-                };
-                if finished {
-                    if let Some(tb) = inner.thread_batches.remove(&tid) {
-                        scope.shared.active_batches.fetch_sub(1, Ordering::Release);
-                        for eff_id in tb.effects {
-                            inner.enqueue_global_effect(eff_id);
-                        }
-                        if tb.after_batch.is_empty() {
-                            let claimed = inner.claim_flush_for(Some(tid));
-                            (BTreeMap::new(), Some(claimed))
-                        } else {
-                            (tb.after_batch, None)
-                        }
-                    } else {
-                        (BTreeMap::new(), Some(false))
-                    }
-                } else {
-                    (BTreeMap::new(), Some(false))
-                }
-            };
-            let mut panics = CallbackPanics::default();
-            let claimed = if let Some(c) = claimed_direct {
-                c
-            } else {
-                for callback in after_batch.into_values() {
-                    panics.run(|| callback());
-                }
-                scope.lock().claim_flush_for(Some(tid))
-            };
-            if claimed {
-                panics.run(|| scope.flush_scope_claimed());
-            }
-            panics.finish();
-        });
+        SyncBatchGuard { scope: self, tid }
+    }
+
+    /// Coalesces writes performed on the **current thread** into a single glitch-free flush upon
+    /// return (even on panic), without blocking unrelated threads from flushing their own writes.
+    pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.batch_guard();
         f()
     }
 
@@ -2291,6 +2428,303 @@ impl SyncScope {
         }))
     }
 
+    /// Subscribes to a derived slice of `sig` produced by `selector`, invoking `listener` only
+    /// when the selected `R` value changes (by `PartialEq`).
+    ///
+    /// Automatically disposes the internal derived [`SyncComputed<R>`] when the returned
+    /// [`SyncSubscription`] is dropped.
+    pub fn subscribe_selected<T: Send + Sync + 'static, R: PartialEq + Send + Sync + 'static>(
+        &self,
+        sig: impl Into<SyncSignal<T>>,
+        selector: impl Fn(&T) -> R + Send + Sync + 'static,
+        listener: impl Fn(&R) + Send + Sync + 'static,
+    ) -> SyncSubscription {
+        let sig = sig.into();
+        {
+            let inner = self.read_lock();
+            if inner.mode == ScopeMode::Ssr || inner.disposed || inner.node(sig.id).is_none() {
+                return SyncSubscription::noop();
+            }
+        }
+        let derived = self.computed(move |cx| cx.with(sig, &selector));
+        let sub = {
+            let weak_fail = self.downgrade();
+            let fail_guard = DropGuard::new(derived, |comp| {
+                if let Some(sc) = weak_fail.upgrade() {
+                    let _ = sc.dispose(comp);
+                }
+            });
+            let sub = self.subscribe(derived, listener);
+            let _ = DropGuard::dismiss(fail_guard);
+            sub
+        };
+        if !sub.is_active() {
+            let _ = self.dispose(derived);
+            return SyncSubscription::noop();
+        }
+        let weak_sc = self.downgrade();
+        let sub_slot = Mutex::new(Some(sub));
+        SyncSubscription::new(Box::new(move || {
+            let inner_sub = sub_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut s) = inner_sub {
+                s.unsubscribe();
+            }
+            if let Some(sc) = weak_sc.upgrade() {
+                let _ = sc.dispose(derived);
+            }
+        }))
+    }
+
+    /// Separates a pure tracked computation (`track`) with `PartialEq` early-cutoff from an
+    /// untracked thread-safe side effect (`run`).
+    ///
+    /// `run` executes eagerly once with `(&initial, None)`, and on every subsequent change of
+    /// `track` with `(&next, Some(&prev))` outside internal locks. Dropping the returned
+    /// [`SyncSubscription`] automatically disposes the internal [`SyncComputed<V>`].
+    pub fn split_effect<V: PartialEq + Send + Sync + 'static>(
+        &self,
+        track: impl Fn(&SyncEvalContext<'_>) -> V + Send + Sync + 'static,
+        run: impl Fn(&V, Option<&V>) -> Option<SyncCleanupFn> + Send + Sync + 'static,
+    ) -> SyncSubscription {
+        {
+            let inner = self.read_lock();
+            if inner.mode == ScopeMode::Ssr || inner.disposed {
+                return SyncSubscription::noop();
+            }
+        }
+        let tracked = self.computed(track);
+        let init_arc = {
+            let weak_fail = self.downgrade();
+            let fail_guard = DropGuard::new(tracked, |comp| {
+                if let Some(sc) = weak_fail.upgrade() {
+                    let _ = sc.dispose(comp);
+                }
+            });
+            let res = self.try_get_arc(tracked);
+            let _ = DropGuard::dismiss(fail_guard);
+            let Ok(arc) = res else {
+                let _ = self.dispose(tracked);
+                return SyncSubscription::noop();
+            };
+            arc
+        };
+
+        let run = Arc::new(run);
+        let prev_val: Arc<Mutex<Option<Arc<V>>>> =
+            Arc::new(Mutex::new(Some(Arc::clone(&init_arc))));
+        let cleanup_slot: Arc<Mutex<Option<SyncCleanupFn>>> = Arc::new(Mutex::new(None));
+        let active = Arc::new(AtomicBool::new(true));
+
+        let weak_cb = self.downgrade();
+        let run_cb = Arc::clone(&run);
+        let prev_cb = Arc::clone(&prev_val);
+        let cl_cb = Arc::clone(&cleanup_slot);
+        let act_cb = Arc::clone(&active);
+
+        let sub = self.subscribe(tracked, move |_| {
+            if !act_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(sc) = weak_cb.upgrade() else {
+                return;
+            };
+            let prev_cleanup = cl_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(c) = prev_cleanup {
+                c();
+            }
+            if !act_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(next_arc) = sc.try_get_arc(tracked) else {
+                return;
+            };
+            let prev = prev_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(Arc::clone(&next_arc));
+            if let Some(next_cleanup) = run_cb(&next_arc, prev.as_deref()) {
+                if act_cb.load(Ordering::Acquire) {
+                    let displaced = cl_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace(next_cleanup);
+                    if let Some(old) = displaced {
+                        old();
+                    }
+                } else {
+                    next_cleanup();
+                }
+            }
+        });
+
+        let weak_sc = self.downgrade();
+        let sub_slot = Mutex::new(Some(sub));
+        let guard_sub = {
+            let active = Arc::clone(&active);
+            let cleanup_slot = Arc::clone(&cleanup_slot);
+            SyncSubscription::new(Box::new(move || {
+                active.store(false, Ordering::Release);
+                let inner_sub = sub_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(mut s) = inner_sub {
+                    s.unsubscribe();
+                }
+                if let Some(sc) = weak_sc.upgrade() {
+                    let _ = sc.dispose(tracked);
+                }
+                let pending = cleanup_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(c) = pending {
+                    run_sync_unwatch_callback(c);
+                }
+            }))
+        };
+
+        self.batch(|| {
+            if let Some(init_cleanup) = run(&init_arc, None) {
+                if active.load(Ordering::Acquire) {
+                    let displaced = cleanup_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace(init_cleanup);
+                    if let Some(old) = displaced {
+                        old();
+                    }
+                } else {
+                    init_cleanup();
+                }
+            }
+        });
+
+        guard_sub
+    }
+
+    /// Watches `sig` for changes, invoking `cb(prev, next)` outside internal locks with optional
+    /// cleanup support.
+    ///
+    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration.
+    pub fn watch<T: Send + Sync + 'static>(
+        &self,
+        sig: impl Into<SyncSignal<T>>,
+        cb: impl Fn(Option<&T>, &T) -> Option<SyncCleanupFn> + Send + Sync + 'static,
+        options: WatchOptions,
+    ) -> SyncSubscription {
+        let sig = sig.into();
+        {
+            let inner = self.read_lock();
+            if inner.mode == ScopeMode::Ssr || inner.disposed {
+                return SyncSubscription::noop();
+            }
+        }
+        let Ok(init_arc) = self.try_get_arc(sig) else {
+            return SyncSubscription::noop();
+        };
+
+        let cb = Arc::new(cb);
+        let prev_val: Arc<Mutex<Option<Arc<T>>>> =
+            Arc::new(Mutex::new(Some(Arc::clone(&init_arc))));
+        let cleanup_slot: Arc<Mutex<Option<SyncCleanupFn>>> = Arc::new(Mutex::new(None));
+        let active = Arc::new(AtomicBool::new(true));
+
+        let weak_cb = self.downgrade();
+        let cb_sub = Arc::clone(&cb);
+        let prev_cb = Arc::clone(&prev_val);
+        let cl_cb = Arc::clone(&cleanup_slot);
+        let act_cb = Arc::clone(&active);
+
+        let sub = self.subscribe(sig, move |_| {
+            if !act_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(sc) = weak_cb.upgrade() else {
+                return;
+            };
+            let prev_cleanup = cl_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(c) = prev_cleanup {
+                c();
+            }
+            if !act_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(next_arc) = sc.try_get_arc(sig) else {
+                return;
+            };
+            let prev = prev_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(Arc::clone(&next_arc));
+            if let Some(next_cleanup) = cb_sub(prev.as_deref(), &next_arc) {
+                if act_cb.load(Ordering::Acquire) {
+                    let displaced = cl_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace(next_cleanup);
+                    if let Some(old) = displaced {
+                        old();
+                    }
+                } else {
+                    next_cleanup();
+                }
+            }
+        });
+
+        let sub_slot = Mutex::new(Some(sub));
+        let guard_sub = {
+            let active = Arc::clone(&active);
+            let cleanup_slot = Arc::clone(&cleanup_slot);
+            SyncSubscription::new(Box::new(move || {
+                active.store(false, Ordering::Release);
+                let inner_sub = sub_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(mut s) = inner_sub {
+                    s.unsubscribe();
+                }
+                let pending = cleanup_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(c) = pending {
+                    run_sync_unwatch_callback(c);
+                }
+            }))
+        };
+
+        if options.immediate {
+            self.batch(|| {
+                if let Some(init_cleanup) = cb(None, &init_arc) {
+                    if active.load(Ordering::Acquire) {
+                        let displaced = cleanup_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .replace(init_cleanup);
+                        if let Some(old) = displaced {
+                            old();
+                        }
+                    } else {
+                        init_cleanup();
+                    }
+                }
+            });
+        }
+
+        guard_sub
+    }
+
     /// Registers an `on_watched` hook on `sig` invoked outside internal mutexes when it
     /// transitions `0 -> 1` active subscribers, returning an RAII [`SyncHookGuard`].
     pub fn on_watched<T: Send + Sync + 'static>(
@@ -2385,7 +2819,11 @@ impl SyncScope {
     /// Explicitly disposes a dynamic [`SyncAtom`] or [`SyncComputed`], releasing its arena slot,
     /// unlinking dependencies, and firing any `on_unwatched` hooks outside the mutex.
     pub fn dispose<T: Send + Sync + 'static>(&self, sig: impl Into<SyncSignal<T>>) -> bool {
-        let id = sig.into().id;
+        self.dispose_id(sig.into().id)
+    }
+
+    /// Explicitly disposes a dynamic node by its type-erased [`NodeId`].
+    pub fn dispose_id(&self, id: NodeId) -> bool {
         let mut pending_hooks = Vec::new();
         let disposed = {
             let mut inner = self.lock();
@@ -2439,6 +2877,222 @@ impl SyncScope {
             self.flush_scope_claimed();
         }
         true
+    }
+
+    /// Returns `true` if [`Self::dispose_scope`] has been called on this scope.
+    pub fn is_disposed(&self) -> bool {
+        self.read_lock().disposed
+    }
+
+    /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
+    /// cleanups and unwatch hooks outside internal locks, and releasing all live arena nodes.
+    /// Safe to call repeatedly.
+    pub fn dispose_scope(&self) {
+        let root_owners: Vec<OwnerId> = {
+            let mut inner = self.lock();
+            if inner.disposed {
+                return;
+            }
+            inner.disposed = true;
+            let sid = inner.scope_id;
+            inner
+                .owners
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    slot.owner.as_ref().and_then(|o| {
+                        (o.parent.is_none() && !o.disposed).then_some(OwnerId {
+                            scope_id: sid,
+                            index: idx as u32,
+                            generation: slot.generation,
+                        })
+                    })
+                })
+                .collect()
+        };
+
+        self.batch(|| {
+            for oid in root_owners.into_iter().rev() {
+                self.dispose_owner(oid);
+            }
+
+            let live_ids: Vec<NodeId> = {
+                let inner = self.read_lock();
+                let sid = inner.scope_id;
+                inner
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        slot.node.as_ref().map(|_| NodeId {
+                            scope_id: sid,
+                            index: idx as u32,
+                            generation: slot.generation,
+                        })
+                    })
+                    .collect()
+            };
+            for id in live_ids.into_iter().rev() {
+                let _ = self.dispose_id(id);
+            }
+        });
+
+        let remaining_hooks = {
+            let mut inner = self.lock();
+            inner.error_hooks.clear();
+            inner.observers.clear();
+            inner.compute_observers.clear();
+            inner.flush_observers.clear();
+            inner.keys.clear();
+            inner.pollers.clear();
+            core::mem::take(&mut inner.hooks)
+        };
+        for (_, entry) in remaining_hooks {
+            for cleanup in entry.cleanups {
+                run_sync_unwatch_callback(cleanup);
+            }
+        }
+    }
+
+    pub(crate) fn alloc_owner(&self, parent: Option<OwnerId>) -> OwnerId {
+        let mut inner = self.lock();
+        let parent_disposed =
+            inner.disposed || parent.is_some_and(|pid| inner.owner(pid).is_none_or(|p| p.disposed));
+        let oid = inner.alloc_owner_node(SyncOwnerNode {
+            parent: if parent_disposed { None } else { parent },
+            children: Vec::new(),
+            nodes: Vec::new(),
+            subs: Vec::new(),
+            cleanups: Vec::new(),
+            disposed: parent_disposed,
+        });
+        if !parent_disposed
+            && let Some(pid) = parent
+            && let Some(p) = inner.owner_mut(pid)
+        {
+            p.children.push(oid);
+        }
+        oid
+    }
+
+    pub(crate) fn owner_is_disposed(&self, id: OwnerId) -> bool {
+        self.read_lock().owner(id).is_none_or(|o| o.disposed)
+    }
+
+    pub(crate) fn owner_track_node(&self, owner: OwnerId, node: NodeId) {
+        let dispose_now = {
+            let mut inner = self.lock();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.nodes.push(node);
+                    false
+                }
+                _ => true,
+            }
+        };
+        if dispose_now {
+            let _ = self.dispose_id(node);
+        }
+    }
+
+    pub(crate) fn owner_track_sub(&self, owner: OwnerId, mut sub: SyncSubscription) {
+        let dispose_now = {
+            let mut inner = self.lock();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.subs.push(sub);
+                    return;
+                }
+                _ => true,
+            }
+        };
+        if dispose_now {
+            sub.unsubscribe();
+        }
+    }
+
+    pub(crate) fn owner_on_cleanup(&self, owner: OwnerId, cleanup: SyncCleanupFn) {
+        let run_now = {
+            let mut inner = self.lock();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.cleanups.push(cleanup);
+                    return;
+                }
+                _ => true,
+            }
+        };
+        if run_now {
+            run_sync_unwatch_callback(cleanup);
+        }
+    }
+
+    pub(crate) fn dispose_owner(&self, owner: OwnerId) {
+        let children = {
+            let mut inner = self.lock();
+            let parent = {
+                let Some(o) = inner.owner_mut(owner) else {
+                    return;
+                };
+                if o.disposed {
+                    return;
+                }
+                o.disposed = true;
+                o.parent.take()
+            };
+            if let Some(pid) = parent
+                && let Some(p) = inner.owner_mut(pid)
+            {
+                p.children.retain(|&c| c != owner);
+            }
+            match inner.owner_mut(owner) {
+                Some(o) => core::mem::take(&mut o.children),
+                None => return,
+            }
+        };
+
+        self.batch(|| {
+            let mut children = children;
+            while let Some(child) = children.pop() {
+                self.dispose_owner(child);
+            }
+
+            let (subs, cleanups, nodes) = {
+                let mut inner = self.lock();
+                let sid = inner.scope_id;
+                let Some(slot) = inner.owners.get_mut(owner.index as usize) else {
+                    return;
+                };
+                if owner.scope_id != sid || slot.generation != owner.generation {
+                    return;
+                }
+                let retired = slot.owner.take();
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+                inner.free_owners.push(owner.index);
+                match retired {
+                    Some(o) => (o.subs, o.cleanups, o.nodes),
+                    None => return,
+                }
+            };
+
+            let drain_all =
+                |(s, c, n): &mut (Vec<SyncSubscription>, Vec<SyncCleanupFn>, Vec<NodeId>)| {
+                    while let Some(mut sub) = s.pop() {
+                        run_sync_unwatch_callback(|| sub.unsubscribe());
+                    }
+                    while let Some(cleanup) = c.pop() {
+                        run_sync_unwatch_callback(cleanup);
+                    }
+                    while let Some(nid) = n.pop() {
+                        let _ = self.dispose_id(nid);
+                    }
+                };
+            let mut guard = DropGuard::new((subs, cleanups, nodes), |mut items| {
+                drain_all(&mut items);
+            });
+            drain_all(&mut guard);
+            drop(DropGuard::dismiss(guard));
+        });
     }
 
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the

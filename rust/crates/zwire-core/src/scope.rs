@@ -17,7 +17,8 @@ use crate::internal::{
 };
 use crate::types::{
     Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
-    NodeId, ScopeMode, Signal, Subscription, TypedEqFn, UnwatchedCallback, WatchedCallback,
+    NodeId, OwnerId, ScopeMode, Signal, Subscription, TypedEqFn, UnwatchedCallback, WatchOptions,
+    WatchedCallback,
 };
 
 const NONE: u32 = u32::MAX;
@@ -368,9 +369,24 @@ struct InstEntry {
     hooks: ScopeInstrumentation,
 }
 
+struct OwnerNode {
+    parent: Option<OwnerId>,
+    children: Vec<OwnerId>,
+    nodes: Vec<NodeId>,
+    subs: Vec<Subscription>,
+    cleanups: Vec<CleanupFn>,
+    disposed: bool,
+}
+
+struct OwnerSlot {
+    generation: u32,
+    owner: Option<OwnerNode>,
+}
+
 pub(crate) struct ScopeInner {
     scope_id: usize,
     mode: ScopeMode,
+    disposed: bool,
     batch_depth: i32,
     cycle: u64,
     next_token: u64,
@@ -382,6 +398,8 @@ pub(crate) struct ScopeInner {
     free_nodes: Vec<u32>,
     links: Vec<Option<Link>>,
     free_links: Vec<u32>,
+    owners: Vec<OwnerSlot>,
+    free_owners: Vec<u32>,
     stk: Vec<u32>,
     check_stk: Vec<u32>,
     qh: Option<NodeId>,
@@ -402,6 +420,7 @@ impl ScopeInner {
         Self {
             scope_id: crate::types::next_scope_id(),
             mode,
+            disposed: false,
             batch_depth: if mode == ScopeMode::Ssr {
                 -(1 << 29)
             } else {
@@ -417,6 +436,8 @@ impl ScopeInner {
             free_nodes: Vec::new(),
             links: Vec::new(),
             free_links: Vec::new(),
+            owners: Vec::new(),
+            free_owners: Vec::new(),
             stk: Vec::new(),
             check_stk: Vec::new(),
             qh: None,
@@ -430,6 +451,49 @@ impl ScopeInner {
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
             extensions: None,
+        }
+    }
+
+    #[inline]
+    fn owner(&self, id: OwnerId) -> Option<&OwnerNode> {
+        let slot = self.owners.get(id.index as usize)?;
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
+            slot.owner.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn owner_mut(&mut self, id: OwnerId) -> Option<&mut OwnerNode> {
+        let slot = self.owners.get_mut(id.index as usize)?;
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
+            slot.owner.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn alloc_owner_node(&mut self, owner: OwnerNode) -> OwnerId {
+        if let Some(index) = self.free_owners.pop() {
+            let slot = &mut self.owners[index as usize];
+            slot.owner = Some(owner);
+            OwnerId {
+                scope_id: self.scope_id,
+                index,
+                generation: slot.generation,
+            }
+        } else {
+            let index = self.owners.len() as u32;
+            self.owners.push(OwnerSlot {
+                generation: 1,
+                owner: Some(owner),
+            });
+            OwnerId {
+                scope_id: self.scope_id,
+                index,
+                generation: 1,
+            }
         }
     }
 
@@ -959,6 +1023,17 @@ impl ScopeInner {
 
 impl Drop for ScopeInner {
     fn drop(&mut self) {
+        let mut owners = core::mem::take(&mut self.owners);
+        while let Some(slot) = owners.pop() {
+            if let Some(mut owner) = slot.owner {
+                while let Some(mut sub) = owner.subs.pop() {
+                    run_unwatch_callback(|| sub.unsubscribe());
+                }
+                while let Some(cleanup) = owner.cleanups.pop() {
+                    run_unwatch_callback(cleanup);
+                }
+            }
+        }
         let hooks = core::mem::take(&mut self.hooks);
         for (_, entry) in hooks {
             for cleanup in entry.cleanups {
@@ -1039,6 +1114,18 @@ impl EvalContext<'_> {
         }
     }
 
+    /// Reads and clones the current value of `sig` without recording it as a dependency.
+    #[inline]
+    pub fn peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> T {
+        self.scope.peek(sig)
+    }
+
+    /// Fallible untracked read returning [`CoreError`] on cycles or disposed handles.
+    #[inline]
+    pub fn try_peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, CoreError> {
+        self.scope.try_peek(sig)
+    }
+
     /// Runs `f` without recording any reactive dependencies.
     #[inline]
     pub fn untracked<R>(&self, f: impl FnOnce(&EvalContext<'_>) -> R) -> R {
@@ -1055,6 +1142,26 @@ impl EvalContext<'_> {
     #[inline]
     pub const fn scope(&self) -> &Scope {
         self.scope
+    }
+}
+
+/// RAII batch guard returned by [`Scope::batch_guard`] that flushes queued effects on `Drop`.
+#[derive(Debug)]
+#[must_use = "dropping a BatchGuard immediately flushes the batch"]
+pub struct BatchGuard<'a> {
+    scope: &'a Scope,
+}
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        let should_flush = {
+            let mut inner = self.scope.inner.borrow_mut();
+            inner.batch_depth -= 1;
+            inner.batch_depth == 0 && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
+        };
+        if should_flush {
+            self.scope.flush_scope();
+        }
     }
 }
 
@@ -1372,6 +1479,30 @@ impl Scope {
         Computed::from_id(id)
     }
 
+    /// Creates an incremental derived [`Computed<T>`] backed by a mutable draft `&mut T`.
+    ///
+    /// `f` mutates the draft in place and returns `true` if downstream subscribers should be
+    /// notified, or `false` to short-circuit propagation (early cutoff) without requiring
+    /// `T: PartialEq`.
+    pub fn projection<T: Clone + 'static>(
+        &self,
+        initial: T,
+        f: impl Fn(&EvalContext<'_>, &mut T) -> bool + 'static,
+    ) -> Computed<T> {
+        let draft = RefCell::new(initial);
+        let last_changed = Rc::new(core::cell::Cell::new(false));
+        let eq_changed = Rc::clone(&last_changed);
+        self.computed_with(
+            move |cx, _| {
+                let mut state = draft.borrow_mut();
+                let changed = f(cx, &mut state);
+                last_changed.set(changed);
+                state.clone()
+            },
+            ComputedOptions::new().equals(move |_prev, _next| !eq_changed.get()),
+        )
+    }
+
     /// Reads and clones the current value of an [`Atom<T>`], [`Computed<T>`], or [`Signal<T>`].
     #[inline]
     pub fn get<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> T {
@@ -1382,6 +1513,22 @@ impl Scope {
     #[inline]
     pub fn try_get<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, CoreError> {
         let slot = self.read_raw(sig.into().id)?;
+        slot.downcast_ref::<T>()
+            .cloned()
+            .ok_or(CoreError::TypeMismatch)
+    }
+
+    /// Reads and clones the current value of `sig` without recording a dependency even when
+    /// called inside a [`Self::computed`] or [`Self::effect`].
+    #[inline]
+    pub fn peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> T {
+        self.try_peek(sig).expect("zwire: signal peek failed")
+    }
+
+    /// Fallible untracked read returning [`CoreError`] on cycles or disposed handles.
+    #[inline]
+    pub fn try_peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, CoreError> {
+        let slot = self.read_raw_inner(sig.into().id, false)?;
         slot.downcast_ref::<T>()
             .cloned()
             .ok_or(CoreError::TypeMismatch)
@@ -1420,6 +1567,10 @@ impl Scope {
     }
 
     fn read_raw(&self, id: NodeId) -> Result<ValSlot, CoreError> {
+        self.read_raw_inner(id, true)
+    }
+
+    fn read_raw_inner(&self, id: NodeId, track: bool) -> Result<ValSlot, CoreError> {
         // Single-borrow fast path for plain atoms, clean watched computeds, and valid
         // single-root unwatched computeds.
         let mut pending_hooks = Vec::new();
@@ -1451,7 +1602,7 @@ impl Scope {
                             Err((None, true, flags, Some(poll)))
                         } else {
                             let val = a.val.clone();
-                            if let Some(sub) = inner.active_sub {
+                            if track && let Some(sub) = inner.active_sub {
                                 inner.link_dep_collect(id, sub, &mut pending_hooks);
                             }
                             Ok(val)
@@ -1473,7 +1624,7 @@ impl Scope {
                         };
                         if clean {
                             let val = c.val.clone().ok_or(CoreError::Disposed)?;
-                            if let Some(sub) = inner.active_sub {
+                            if track && let Some(sub) = inner.active_sub {
                                 inner.link_dep_collect(id, sub, &mut pending_hooks);
                             }
                             Ok(val)
@@ -1511,7 +1662,7 @@ impl Scope {
             }
             let val = {
                 let mut inner = self.inner.borrow_mut();
-                if let Some(sub) = inner.active_sub {
+                if track && let Some(sub) = inner.active_sub {
                     inner.link_dep_collect(id, sub, &mut pending_hooks);
                 }
                 match inner.node(id).map(|n| &n.kind) {
@@ -1525,11 +1676,15 @@ impl Scope {
             return Ok(val);
         }
 
-        self.pull(id, flags)?;
+        if track {
+            self.pull(id, flags)?;
+        } else {
+            self.untracked(|| self.pull(id, flags))?;
+        }
 
         let val = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(sub) = inner.active_sub {
+            if track && let Some(sub) = inner.active_sub {
                 inner.link_dep_collect(id, sub, &mut pending_hooks);
             }
             match inner.node(id).map(|n| &n.kind) {
@@ -2056,6 +2211,246 @@ impl Scope {
         }))
     }
 
+    /// Subscribes to a derived slice of `sig` produced by `selector`, invoking `listener` only
+    /// when the selected `R` value changes (by `PartialEq`).
+    ///
+    /// Automatically disposes the internal derived [`Computed<R>`] when the returned
+    /// [`Subscription`] is dropped.
+    pub fn subscribe_selected<T: 'static, R: PartialEq + 'static>(
+        &self,
+        sig: impl Into<Signal<T>>,
+        selector: impl Fn(&T) -> R + 'static,
+        listener: impl Fn(&R) + 'static,
+    ) -> Subscription {
+        let sig = sig.into();
+        {
+            let inner = self.inner.borrow();
+            if inner.batch_depth < 0 || inner.disposed || inner.node(sig.id).is_none() {
+                return Subscription::noop();
+            }
+        }
+        let derived = self.computed(move |cx| cx.with(sig, &selector));
+        let sub = {
+            let weak_fail = self.downgrade();
+            let fail_guard = DropGuard::new(derived, |comp| {
+                if let Some(sc) = weak_fail.upgrade() {
+                    let _ = sc.dispose(comp);
+                }
+            });
+            let sub = self.subscribe(derived, listener);
+            let _ = DropGuard::dismiss(fail_guard);
+            sub
+        };
+        if !sub.is_active() {
+            let _ = self.dispose(derived);
+            return Subscription::noop();
+        }
+        let weak_sc = self.downgrade();
+        let sub_cell = RefCell::new(Some(sub));
+        Subscription::new(Box::new(move || {
+            if let Some(mut s) = sub_cell.borrow_mut().take() {
+                s.unsubscribe();
+            }
+            if let Some(sc) = weak_sc.upgrade() {
+                let _ = sc.dispose(derived);
+            }
+        }))
+    }
+
+    /// Separates a pure tracked computation (`track`) with `PartialEq` early-cutoff from an
+    /// untracked side effect (`run`).
+    ///
+    /// `run` executes eagerly once with `(&initial, None)`, and on every subsequent change of
+    /// `track` with `(&next, Some(&prev))`. Any returned [`CleanupFn`] runs before the next
+    /// invocation and upon disposal. Dropping the returned [`Subscription`] automatically
+    /// disposes the internal [`Computed<V>`].
+    pub fn split_effect<V: PartialEq + 'static>(
+        &self,
+        track: impl Fn(&EvalContext<'_>) -> V + 'static,
+        run: impl Fn(&V, Option<&V>) -> Option<CleanupFn> + 'static,
+    ) -> Subscription {
+        {
+            let inner = self.inner.borrow();
+            if inner.batch_depth < 0 || inner.disposed {
+                return Subscription::noop();
+            }
+        }
+        let tracked = self.computed(track);
+        let init_rc = {
+            let weak_fail = self.downgrade();
+            let fail_guard = DropGuard::new(tracked, |comp| {
+                if let Some(sc) = weak_fail.upgrade() {
+                    let _ = sc.dispose(comp);
+                }
+            });
+            let res = self.untracked(|| self.try_get_rc(tracked));
+            let _ = DropGuard::dismiss(fail_guard);
+            let Ok(rc) = res else {
+                let _ = self.dispose(tracked);
+                return Subscription::noop();
+            };
+            rc
+        };
+
+        let run = Rc::new(run);
+        let prev_val: Rc<RefCell<Option<Rc<V>>>> = Rc::new(RefCell::new(Some(Rc::clone(&init_rc))));
+        let cleanup_slot: Rc<RefCell<Option<CleanupFn>>> = Rc::new(RefCell::new(None));
+        let active = Rc::new(core::cell::Cell::new(true));
+
+        let weak_cb = self.downgrade();
+        let run_cb = Rc::clone(&run);
+        let prev_cb = Rc::clone(&prev_val);
+        let cl_cb = Rc::clone(&cleanup_slot);
+        let act_cb = Rc::clone(&active);
+
+        let sub = self.subscribe(tracked, move |_| {
+            if !act_cb.get() {
+                return;
+            }
+            let Some(sc) = weak_cb.upgrade() else {
+                return;
+            };
+            if let Some(prev_cleanup) = cl_cb.borrow_mut().take() {
+                sc.untracked(prev_cleanup);
+            }
+            if !act_cb.get() {
+                return;
+            }
+            let Ok(next_rc) = sc.untracked(|| sc.try_get_rc(tracked)) else {
+                return;
+            };
+            let prev = prev_cb.borrow_mut().replace(Rc::clone(&next_rc));
+            if let Some(next_cleanup) = sc.untracked(|| run_cb(&next_rc, prev.as_deref())) {
+                if act_cb.get() {
+                    *cl_cb.borrow_mut() = Some(next_cleanup);
+                } else {
+                    sc.untracked(next_cleanup);
+                }
+            }
+        });
+
+        let weak_sc = self.downgrade();
+        let sub_cell = RefCell::new(Some(sub));
+        let guard_sub = {
+            let active = Rc::clone(&active);
+            let cleanup_slot = Rc::clone(&cleanup_slot);
+            Subscription::new(Box::new(move || {
+                active.set(false);
+                if let Some(mut s) = sub_cell.borrow_mut().take() {
+                    s.unsubscribe();
+                }
+                if let Some(sc) = weak_sc.upgrade() {
+                    let _ = sc.dispose(tracked);
+                }
+                if let Some(c) = cleanup_slot.borrow_mut().take() {
+                    run_unwatch_callback(c);
+                }
+            }))
+        };
+
+        // Run initial side effect inside a batch so `cleanup_slot` is installed before any
+        // synchronous write triggered by `run` flushes downstream updates.
+        self.batch(|| {
+            if let Some(init_cleanup) = self.untracked(|| run(&init_rc, None)) {
+                if active.get() {
+                    *cleanup_slot.borrow_mut() = Some(init_cleanup);
+                } else {
+                    self.untracked(init_cleanup);
+                }
+            }
+        });
+
+        guard_sub
+    }
+
+    /// Watches `sig` for changes, invoking `cb(prev, next)` with optional cleanup support.
+    ///
+    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration.
+    /// Subsequent changes invoke `cb(Some(&prev), &next)` outside any dependency tracking.
+    pub fn watch<T: 'static>(
+        &self,
+        sig: impl Into<Signal<T>>,
+        cb: impl Fn(Option<&T>, &T) -> Option<CleanupFn> + 'static,
+        options: WatchOptions,
+    ) -> Subscription {
+        let sig = sig.into();
+        {
+            let inner = self.inner.borrow();
+            if inner.batch_depth < 0 || inner.disposed {
+                return Subscription::noop();
+            }
+        }
+        let Ok(init_rc) = self.untracked(|| self.try_get_rc(sig)) else {
+            return Subscription::noop();
+        };
+
+        let cb = Rc::new(cb);
+        let prev_val: Rc<RefCell<Option<Rc<T>>>> = Rc::new(RefCell::new(Some(Rc::clone(&init_rc))));
+        let cleanup_slot: Rc<RefCell<Option<CleanupFn>>> = Rc::new(RefCell::new(None));
+        let active = Rc::new(core::cell::Cell::new(true));
+
+        let weak_cb = self.downgrade();
+        let cb_sub = Rc::clone(&cb);
+        let prev_cb = Rc::clone(&prev_val);
+        let cl_cb = Rc::clone(&cleanup_slot);
+        let act_cb = Rc::clone(&active);
+
+        let sub = self.subscribe(sig, move |_| {
+            if !act_cb.get() {
+                return;
+            }
+            let Some(sc) = weak_cb.upgrade() else {
+                return;
+            };
+            if let Some(prev_cleanup) = cl_cb.borrow_mut().take() {
+                sc.untracked(prev_cleanup);
+            }
+            if !act_cb.get() {
+                return;
+            }
+            let Ok(next_rc) = sc.untracked(|| sc.try_get_rc(sig)) else {
+                return;
+            };
+            let prev = prev_cb.borrow_mut().replace(Rc::clone(&next_rc));
+            if let Some(next_cleanup) = sc.untracked(|| cb_sub(prev.as_deref(), &next_rc)) {
+                if act_cb.get() {
+                    *cl_cb.borrow_mut() = Some(next_cleanup);
+                } else {
+                    sc.untracked(next_cleanup);
+                }
+            }
+        });
+
+        let sub_cell = RefCell::new(Some(sub));
+        let guard_sub = {
+            let active = Rc::clone(&active);
+            let cleanup_slot = Rc::clone(&cleanup_slot);
+            Subscription::new(Box::new(move || {
+                active.set(false);
+                if let Some(mut s) = sub_cell.borrow_mut().take() {
+                    s.unsubscribe();
+                }
+                if let Some(c) = cleanup_slot.borrow_mut().take() {
+                    run_unwatch_callback(c);
+                }
+            }))
+        };
+
+        if options.immediate {
+            self.batch(|| {
+                if let Some(init_cleanup) = self.untracked(|| cb(None, &init_rc)) {
+                    if active.get() {
+                        *cleanup_slot.borrow_mut() = Some(init_cleanup);
+                    } else {
+                        self.untracked(init_cleanup);
+                    }
+                }
+            });
+        }
+
+        guard_sub
+    }
+
     /// Registers an `on_watched` hook on `sig` invoked when it transitions `0 -> 1` active
     /// subscribers, returning an RAII [`HookGuard`].
     pub fn on_watched<T: 'static>(
@@ -2126,19 +2521,16 @@ impl Scope {
         }))
     }
 
+    /// Begins an RAII batch that coalesces all writes until the returned [`BatchGuard`] is
+    /// dropped.
+    pub fn batch_guard(&self) -> BatchGuard<'_> {
+        self.inner.borrow_mut().batch_depth += 1;
+        BatchGuard { scope: self }
+    }
+
     /// Coalesces multiple writes into a single glitch-free flush upon return (even on panic).
     pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.inner.borrow_mut().batch_depth += 1;
-        let _guard = DropGuard::new(self, |scope| {
-            let should_flush = {
-                let mut inner = scope.inner.borrow_mut();
-                inner.batch_depth -= 1;
-                inner.batch_depth == 0 && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
-            };
-            if should_flush {
-                scope.flush_scope();
-            }
-        });
+        let _guard = self.batch_guard();
         f()
     }
 
@@ -2154,7 +2546,11 @@ impl Scope {
     /// Explicitly disposes a dynamic atom or computed node, releasing its arena slot and
     /// unlinking any dependencies.
     pub fn dispose<T: 'static>(&self, sig: impl Into<Signal<T>>) -> bool {
-        let id = sig.into().id;
+        self.dispose_id(sig.into().id)
+    }
+
+    /// Explicitly disposes a dynamic node by its type-erased [`NodeId`].
+    pub fn dispose_id(&self, id: NodeId) -> bool {
         let mut pending_hooks = Vec::new();
         let disposed = {
             let mut inner = self.inner.borrow_mut();
@@ -2219,6 +2615,220 @@ impl Scope {
             self.flush_scope();
         }
         true
+    }
+
+    /// Returns `true` if [`Self::dispose_scope`] has been called on this scope.
+    pub fn is_disposed(&self) -> bool {
+        self.inner.borrow().disposed
+    }
+
+    /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
+    /// cleanups and unwatch hooks, and releasing all live arena nodes. Safe to call repeatedly.
+    pub fn dispose_scope(&self) {
+        let root_owners: Vec<OwnerId> = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed {
+                return;
+            }
+            inner.disposed = true;
+            let sid = inner.scope_id;
+            inner
+                .owners
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    slot.owner.as_ref().and_then(|o| {
+                        (o.parent.is_none() && !o.disposed).then_some(OwnerId {
+                            scope_id: sid,
+                            index: idx as u32,
+                            generation: slot.generation,
+                        })
+                    })
+                })
+                .collect()
+        };
+
+        self.batch(|| {
+            for oid in root_owners.into_iter().rev() {
+                self.dispose_owner(oid);
+            }
+
+            let live_ids: Vec<NodeId> = {
+                let inner = self.inner.borrow();
+                let sid = inner.scope_id;
+                inner
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        slot.node.as_ref().map(|_| NodeId {
+                            scope_id: sid,
+                            index: idx as u32,
+                            generation: slot.generation,
+                        })
+                    })
+                    .collect()
+            };
+            for id in live_ids.into_iter().rev() {
+                let _ = self.dispose_id(id);
+            }
+        });
+
+        let remaining_hooks = {
+            let mut inner = self.inner.borrow_mut();
+            inner.flush_hooks.clear();
+            inner.write_captures.clear();
+            inner.inst_entries.clear();
+            inner.keyed.clear();
+            inner.keyed_rev.clear();
+            inner.hydrated.clear();
+            core::mem::take(&mut inner.hooks)
+        };
+        for (_, entry) in remaining_hooks {
+            for cleanup in entry.cleanups {
+                self.untracked(|| run_unwatch_callback(cleanup));
+            }
+        }
+    }
+
+    pub(crate) fn alloc_owner(&self, parent: Option<OwnerId>) -> OwnerId {
+        let mut inner = self.inner.borrow_mut();
+        let parent_disposed =
+            inner.disposed || parent.is_some_and(|pid| inner.owner(pid).is_none_or(|p| p.disposed));
+        let oid = inner.alloc_owner_node(OwnerNode {
+            parent: if parent_disposed { None } else { parent },
+            children: Vec::new(),
+            nodes: Vec::new(),
+            subs: Vec::new(),
+            cleanups: Vec::new(),
+            disposed: parent_disposed,
+        });
+        if !parent_disposed
+            && let Some(pid) = parent
+            && let Some(p) = inner.owner_mut(pid)
+        {
+            p.children.push(oid);
+        }
+        oid
+    }
+
+    pub(crate) fn owner_is_disposed(&self, id: OwnerId) -> bool {
+        self.inner.borrow().owner(id).is_none_or(|o| o.disposed)
+    }
+
+    pub(crate) fn owner_track_node(&self, owner: OwnerId, node: NodeId) {
+        let dispose_now = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.nodes.push(node);
+                    false
+                }
+                _ => true,
+            }
+        };
+        if dispose_now {
+            let _ = self.dispose_id(node);
+        }
+    }
+
+    pub(crate) fn owner_track_sub(&self, owner: OwnerId, mut sub: Subscription) {
+        let dispose_now = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.subs.push(sub);
+                    return;
+                }
+                _ => true,
+            }
+        };
+        if dispose_now {
+            sub.unsubscribe();
+        }
+    }
+
+    pub(crate) fn owner_on_cleanup(&self, owner: OwnerId, cleanup: CleanupFn) {
+        let run_now = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.cleanups.push(cleanup);
+                    return;
+                }
+                _ => true,
+            }
+        };
+        if run_now {
+            self.untracked(|| run_unwatch_callback(cleanup));
+        }
+    }
+
+    pub(crate) fn dispose_owner(&self, owner: OwnerId) {
+        let children = {
+            let mut inner = self.inner.borrow_mut();
+            let parent = {
+                let Some(o) = inner.owner_mut(owner) else {
+                    return;
+                };
+                if o.disposed {
+                    return;
+                }
+                o.disposed = true;
+                o.parent.take()
+            };
+            if let Some(pid) = parent
+                && let Some(p) = inner.owner_mut(pid)
+            {
+                p.children.retain(|&c| c != owner);
+            }
+            match inner.owner_mut(owner) {
+                Some(o) => core::mem::take(&mut o.children),
+                None => return,
+            }
+        };
+
+        self.batch(|| {
+            let mut children = children;
+            while let Some(child) = children.pop() {
+                self.dispose_owner(child);
+            }
+
+            let (subs, cleanups, nodes) = {
+                let mut inner = self.inner.borrow_mut();
+                let sid = inner.scope_id;
+                let Some(slot) = inner.owners.get_mut(owner.index as usize) else {
+                    return;
+                };
+                if owner.scope_id != sid || slot.generation != owner.generation {
+                    return;
+                }
+                let retired = slot.owner.take();
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+                inner.free_owners.push(owner.index);
+                match retired {
+                    Some(o) => (o.subs, o.cleanups, o.nodes),
+                    None => return,
+                }
+            };
+
+            let drain_all = |(s, c, n): &mut (Vec<Subscription>, Vec<CleanupFn>, Vec<NodeId>)| {
+                while let Some(mut sub) = s.pop() {
+                    run_unwatch_callback(|| sub.unsubscribe());
+                }
+                while let Some(cleanup) = c.pop() {
+                    self.untracked(|| run_unwatch_callback(cleanup));
+                }
+                while let Some(nid) = n.pop() {
+                    let _ = self.dispose_id(nid);
+                }
+            };
+            let mut guard = DropGuard::new((subs, cleanups, nodes), |mut items| {
+                drain_all(&mut items);
+            });
+            drain_all(&mut guard);
+            drop(DropGuard::dismiss(guard));
+        });
     }
 
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the
