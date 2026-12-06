@@ -22,6 +22,30 @@ const RUST_CRATE_MANIFESTS = [
   'bridges/serde/Cargo.toml',
 ] as const;
 
+const RUST_CRATE_READMES = [
+  'rust/crates/zwire/README.md',
+  'rust/crates/zwire-core/README.md',
+  'rust/crates/zwire-derive/README.md',
+  'rust/crates/zwire-collections/README.md',
+  'rust/crates/zwire-tx/README.md',
+  'rust/crates/zwire-protocol/README.md',
+  'bridges/wasm/README.md',
+  'bridges/serde/README.md',
+] as const;
+
+const TOML_FENCE_RE = /(```toml\n)([\s\S]*?)(\n```)/g;
+
+function syncReadmeCargoVersions(raw: string, nextVersion: string): string {
+  return raw.replace(TOML_FENCE_RE, (_full, open: string, block: string, close: string) => {
+    const updated = block
+      .replace(/^(\s*zwire(?:-[a-z]+)?\s*=\s*")[^"]+(")/gm, `$1${nextVersion}$2`)
+      .replace(
+        /^(\s*zwire(?:-[a-z]+)?\s*=\s*\{[^}]*\bversion\s*=\s*")[^"]+(")/gm,
+        `$1${nextVersion}$2`,
+      );
+    return `${open}${updated}${close}`;
+  });
+}
 function main(): void {
   const nextVersion = process.argv[2];
   if (nextVersion === undefined || !SEMVER_RE.test(nextVersion)) {
@@ -66,6 +90,15 @@ function main(): void {
         : updated,
       'utf8',
     );
+  }
+
+  for (const rel of RUST_CRATE_READMES) {
+    const abs = path.join(ROOT_DIR, rel);
+    const raw = fs.readFileSync(abs, 'utf8');
+    const updated = syncReadmeCargoVersions(raw, nextVersion);
+    if (updated !== raw) {
+      fs.writeFileSync(abs, updated, 'utf8');
+    }
   }
 
   const wasmLock = path.join(ROOT_DIR, 'examples/wasm-orderbook/engine/Cargo.lock');
