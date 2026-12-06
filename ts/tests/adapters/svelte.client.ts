@@ -1,6 +1,6 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
-import { transactionFixture } from './transactions.ts';
+import { describeState, transactionFixture } from './transactions.ts';
 import {
   flushSync,
   hydrate as hydrateComponent,
@@ -65,12 +65,20 @@ const second = (): string => 'second';
 const diagnostics = captureDiagnostics();
 try {
   const fixture = transactionFixture(createScope());
-  const managed = provided(fixture.scope, components.Managed, fixture);
-  fixture.exercise();
-  flushSync();
-  assert.strictEqual(managed.el.textContent, '10:7');
-  await managed.destroy();
-  fixture.verifyUnmount();
+  const managed = provided(fixture.scope, components.Managed, {
+    ...fixture,
+    describe: describeState,
+  });
+  await fixture.exercise({
+    text: () => managed.el.textContent,
+    async apply(change): Promise<void> {
+      change?.();
+      flushSync();
+      await tick();
+      flushSync();
+    },
+    unmount: () => managed.destroy(),
+  });
 
   // 1) Scope resolution: default, provideScope(), override, and outside component init
   const sc1 = createScope();

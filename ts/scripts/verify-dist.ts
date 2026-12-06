@@ -485,9 +485,18 @@ export {
 
   const adaptersSource = `
 import { atom, computed, createScope, scoped, type Atom, type Computed } from '@zwire/core';
-import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
 import { createCollection } from '@zwire/core/collections';
-import { useDraft, useOptimistic } from '@zwire/react/hooks';
+import {
+  useDraft,
+  useOptimisticAction,
+  useOptimisticLayer,
+  type DraftHandle,
+  type OptimisticAction,
+  type OptimisticLayerHandle,
+} from '@zwire/react/tx';
+import { useOptimisticLayer as useVueLayer } from '@zwire/vue/tx';
+import { useOptimisticAction as useSolidAction } from '@zwire/solid/tx';
+import { useDraft as useSvelteDraft } from '@zwire/svelte/tx';
 import { useCollectionTopK } from '@zwire/vue/hooks';
 import SvelteScopeProvider from '@zwire/svelte/ScopeProvider.svelte';
 import {
@@ -537,10 +546,23 @@ const nested = atom({ user: { name: 'Ada' } }, { scope });
 
 const col = createCollection({ scope, getId: (n: number) => n, compare: (a, b) => b - a });
 const leaders: Readonly<Ref<readonly number[]>> = useCollectionTopK(col, 5, scope);
-const openDraft = useDraft(createDraft, scope);
-const openLayer = useOptimistic(createOptimisticLayer, scope);
-openLayer().update(count, (n) => n + 1);
-openDraft().set(count, 3);
+const reactDraft: DraftHandle = useDraft({ scope, base: 'committed' });
+const reactLayer: OptimisticLayerHandle = useOptimisticLayer({ scope });
+reactLayer.update(count, (n) => n + 1);
+reactDraft.set(count, 3);
+const reactAction: OptimisticAction<[number], string> = useOptimisticAction(
+  async (tx, add: number) => {
+    tx.update(count, (n) => n + add);
+    return String(add);
+  },
+  { settle: (label) => count.set(label.length), concurrency: 'latest', abortOnUnmount: true, scope },
+);
+reactAction.run(1);
+const reactActionResult: Promise<string> = reactAction.runAsync(2);
+const reactPending: boolean = reactAction.pending && reactLayer.active && reactDraft.open;
+const vueLayerActive: Readonly<Ref<boolean>> = useVueLayer().active;
+const solidPending: Accessor<boolean> = useSolidAction(() => 1).pending;
+const svelteDraftOpen: boolean = useSvelteDraft().open;
 const [reactValue, setReact] = useReactAtom(count, { scope });
 const [solidValue, setSolid] = useSolidAtom(() => count, { scope });
 const model = scoped((sc) => ({ total: sc.atom(0) }));
@@ -567,6 +589,11 @@ export {
   ScopeKey,
   SvelteScopeProvider,
   leaders,
+  reactActionResult,
+  reactPending,
+  solidPending,
+  svelteDraftOpen,
+  vueLayerActive,
   ScopeProvider,
   SelectorStabilizer,
   SolidScopeProvider,

@@ -2588,6 +2588,11 @@ async function bundleVirtual(contents: string): Promise<BundleMeasure> {
           if (id === '@zwire/core') {
             return path.join(ROOT_DIR, 'packages', 'core', 'src', 'index.ts');
           }
+          // Adapter subpaths import their mirror core subpath; measure it from source too.
+          const sub = /^@zwire\/core\/([a-z]+)$/.exec(id);
+          if (sub !== null) {
+            return path.join(ROOT_DIR, 'packages', 'core', 'src', sub[1]!, 'index.ts');
+          }
           return null;
         },
         load(id) {
@@ -2669,6 +2674,8 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     exportExpr: string;
     budgetGzipBytes: number;
     budgetKind: 'standalone' | 'delta';
+    /** Extra entry already paid for by the baseline (an adapter subpath's mirror core subpath). */
+    deltaBaseExpr?: string;
   }> = [
     {
       id: 'zwire_tx',
@@ -2761,15 +2768,27 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       budgetGzipBytes,
       budgetKind: 'delta' as const,
     })),
+    // Adapter subpaths are measured over core plus the core subpath they mirror.
+    ...['react', 'vue', 'solid', 'svelte'].map((name) => ({
+      id: `zwire_${name}_tx`,
+      label: `@zwire/${name}/tx`,
+      exportExpr: `export * from './packages/adapters/${name}/src/tx.ts';`,
+      budgetGzipBytes: 1300,
+      budgetKind: 'delta' as const,
+      deltaBaseExpr: `export * from './packages/core/src/tx/index.ts';`,
+    })),
   ];
 
   for (const sp of subpaths) {
     const standalone = await bundleVirtual(sp.exportExpr);
-    const combinedWithCore = await bundleVirtual(
-      `export * from './packages/core/src/index.ts';\n${sp.exportExpr}`,
-    );
-    const incrementalDeltaGzipBytes = combinedWithCore.gzippedBytes - zwireFull.gzippedBytes;
-    const incrementalDeltaMinBytes = combinedWithCore.minifiedBytes - zwireFull.minifiedBytes;
+    const baseExpr =
+      sp.deltaBaseExpr === undefined
+        ? `export * from './packages/core/src/index.ts';`
+        : `export * from './packages/core/src/index.ts';\n${sp.deltaBaseExpr}`;
+    const baseline = sp.deltaBaseExpr === undefined ? zwireFull : await bundleVirtual(baseExpr);
+    const combinedWithCore = await bundleVirtual(`${baseExpr}\n${sp.exportExpr}`);
+    const incrementalDeltaGzipBytes = combinedWithCore.gzippedBytes - baseline.gzippedBytes;
+    const incrementalDeltaMinBytes = combinedWithCore.minifiedBytes - baseline.minifiedBytes;
     const measuredForBudget =
       sp.budgetKind === 'standalone' ? standalone.gzippedBytes : incrementalDeltaGzipBytes;
     entries.push({
