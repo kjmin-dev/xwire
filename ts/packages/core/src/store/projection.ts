@@ -1,4 +1,11 @@
-import { ComputedNode, resolveScope, runBatch, runUntracked } from '../core/internal.ts';
+import {
+  ComputedNode,
+  resolveScope,
+  runBatch,
+  runDetached,
+  runUntracked,
+  type DepNode,
+} from '../core/internal.ts';
 import { onCleanup } from '../core/owner.ts';
 import type {
   FieldSubscribable,
@@ -75,24 +82,33 @@ export function createProjection<T extends Record<string, any>>(
 
     fn(draft);
 
+    let changed = false;
     if (writes.size > 0 || deletes.size > 0) {
-      runUntracked(sc, () => {
-        runBatch(sc, () => {
-          for (const [k, v] of writes) {
-            if (!hasOwn(base, k) || !Object.is((base as any)[k], v)) {
-              store.setKey(k as keyof T, v as T[keyof T]);
+      const prevDraft = sc._draft;
+      sc._draft = undefined;
+      try {
+        runUntracked(sc, () => {
+          runBatch(sc, () => {
+            for (const [k, v] of writes) {
+              if (!hasOwn(base, k) || !Object.is((base as any)[k], v)) {
+                changed = true;
+                store.setKey(k as keyof T, v as T[keyof T]);
+              }
             }
-          }
-          for (const k of deletes) {
-            if (hasOwn(base, k)) {
-              store.deleteKey(k as keyof T);
+            for (const k of deletes) {
+              if (hasOwn(base, k)) {
+                changed = true;
+                store.deleteKey(k as keyof T);
+              }
             }
-          }
+          });
         });
-      });
+      } finally {
+        sc._draft = prevDraft;
+      }
     }
 
-    return ++runVer;
+    return changed ? ++runVer : runVer;
   });
 
   let activeSubs = 0;
@@ -100,12 +116,11 @@ export function createProjection<T extends Record<string, any>>(
 
   const retain = (): void => {
     if (++activeSubs === 1) {
-      const prevOwner = sc._owner;
-      sc._owner = undefined;
       try {
-        stopRunner = runner.subscribe(noop);
-      } finally {
-        sc._owner = prevOwner;
+        stopRunner = runDetached(sc, () => runner.subscribe(noop));
+      } catch (err) {
+        activeSubs--;
+        throw err;
       }
     }
   };
@@ -118,7 +133,10 @@ export function createProjection<T extends Record<string, any>>(
     }
   };
 
-  return {
+  const projection: ReadableSignal<T> & FieldSubscribable<T> & { readonly _dep: DepNode } = {
+    get _dep(): DepNode {
+      return runner;
+    },
     get(): T {
       runner.get();
       return store.get();
@@ -157,4 +175,5 @@ export function createProjection<T extends Record<string, any>>(
       return stop;
     },
   };
+  return projection;
 }

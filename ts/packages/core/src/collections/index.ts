@@ -77,17 +77,29 @@ const FRONTIER_MAX = 512;
 const MAX_TOPK_CACHE = 64;
 const EMPTY: readonly never[] = /* @__PURE__ */ Object.freeze([]);
 
+function keyTypeRank(k: unknown): number {
+  const t = typeof k;
+  if (t === 'number') return 0;
+  if (t === 'bigint') return 1;
+  if (t === 'string') return 2;
+  return 3;
+}
+
 function cmpKeys<K>(col: CollectionImpl<any, K>, a: K, b: K): number {
   if (a === b) return 0;
-  if (typeof a === 'number' && typeof b === 'number') {
-    if (a < b) return -1;
-    if (a > b) return 1;
-    const aNan = a !== a;
-    const bNan = b !== b;
+  const ra = keyTypeRank(a);
+  const rb = keyTypeRank(b);
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  if (ra === 0) {
+    const na = a as number;
+    const nb = b as number;
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    const aNan = na !== na;
+    const bNan = nb !== nb;
     return aNan === bNan ? 0 : aNan ? 1 : -1;
   }
-  if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : 1;
-  if (typeof a === 'bigint' && typeof b === 'bigint') return a < b ? -1 : 1;
+  if (ra === 1 || ra === 2) return a < b ? -1 : 1;
   let m = col._ko;
   if (!m) col._ko = m = new Map<K, number>();
   let ia = m.get(a);
@@ -1237,9 +1249,11 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
     runBatch(this._sc, () => {
       if (revision) emitAtom(revision, this._ver + 1);
       if (hasKeys) {
-        if (all) this._bumpAllKeys();
-        else if (key !== undefined) this._bumpKey(key);
-        else {
+        if (all || (key === undefined && old === undefined && next === undefined)) {
+          this._bumpAllKeys();
+        } else if (key !== undefined) {
+          this._bumpKey(key);
+        } else {
           if (old !== undefined) this._bumpKey(this._gid(old));
           if (next !== undefined) this._bumpKey(this._gid(next));
         }
@@ -1395,15 +1409,18 @@ export function createTransactionalCollection<T, K = number>(
   const EMPTY_DELTA: ReadonlyMap<K, OverlayEntry<T>> = new Map();
   const overlay = createAtom<OverlayState<T, K>>(scope, { rev: base._ver, delta: EMPTY_DELTA });
   let activeUndo: Map<K, OverlayEntry<T>> | undefined;
+  let activeOnSW: unknown;
 
   function captureUndo(keys: readonly K[]): void {
     const onStoreWrite = scope._inst?.onStoreWrite;
     if (onStoreWrite === undefined) return;
-    const first = activeUndo === undefined;
+    const first = activeUndo === undefined || activeOnSW !== onStoreWrite;
     if (first) {
       activeUndo = new Map<K, OverlayEntry<T>>();
+      activeOnSW = onStoreWrite;
       scheduleFlushHook(scope, () => {
         activeUndo = undefined;
+        activeOnSW = undefined;
       });
     }
     for (let i = 0; i < keys.length; i++) {
@@ -1413,21 +1430,42 @@ export function createTransactionalCollection<T, K = number>(
       }
     }
     if (first) {
-      onStoreWrite(draftTarget, activeUndo, activeUndo);
+      onStoreWrite(draftTarget, activeUndo, new Map(activeUndo));
     }
   }
 
-  const draftTarget: DraftStoreTarget<ReadonlyMap<K, OverlayEntry<T>>> = {
+  type DraftOverlayState = readonly [
+    base: ReadonlyMap<K, OverlayEntry<T>>,
+    writes: Map<K, OverlayEntry<T>>,
+  ];
+
+  function mergedDraftDelta(state: DraftOverlayState): ReadonlyMap<K, OverlayEntry<T>> {
+    const [b, w] = state;
+    if (w.size === 0) return b;
+    if (b.size === 0) return w;
+    const merged = new Map(b);
+    for (const [k, v] of w) merged.set(k, v);
+    return merged;
+  }
+
+  const draftTarget: DraftStoreTarget<DraftOverlayState | ReadonlyMap<K, OverlayEntry<T>>> = {
     _dep: overlay as unknown as AtomNode<number>,
     _draftRead(mode) {
-      return mode === 'effective' ? overlay._val.delta : EMPTY_DELTA;
+      return [
+        mode === 'effective' ? overlay._val.delta : EMPTY_DELTA,
+        new Map<K, OverlayEntry<T>>(),
+      ] as const;
     },
     _draftVersion(mode) {
       return mode === 'effective' ? overlay._version : getCommittedVersion(overlay);
     },
-    _draftCommit(delta) {
+    _draftCommit(payload) {
+      const delta = Array.isArray(payload)
+        ? (payload[1] as ReadonlyMap<K, OverlayEntry<T>>)
+        : (payload as ReadonlyMap<K, OverlayEntry<T>>);
       if (delta === activeUndo) {
         activeUndo = undefined;
+        activeOnSW = undefined;
       } else if (delta.size > 0 && scope._inst?.onStoreWrite !== undefined) {
         captureUndo(Array.from(delta.keys()));
       }
@@ -1448,10 +1486,17 @@ export function createTransactionalCollection<T, K = number>(
     },
   };
 
+  function readDraftState(draft: NonNullable<ScopeImpl['_draft']>): DraftOverlayState {
+    const raw = draft.readStore(draftTarget);
+    return Array.isArray(raw)
+      ? (raw as DraftOverlayState)
+      : [EMPTY_DELTA, new Map(raw as ReadonlyMap<K, OverlayEntry<T>>)];
+  }
+
   function currentDelta(): ReadonlyMap<K, OverlayEntry<T>> {
     const draft = scope._draft;
     if (draft !== undefined) {
-      return draft.readStore(draftTarget);
+      return mergedDraftDelta(readDraftState(draft));
     }
     return overlay.get().delta;
   }
@@ -1525,7 +1570,7 @@ export function createTransactionalCollection<T, K = number>(
         () => {
           const draft = scope._draft;
           if (draft !== undefined) {
-            return getRangeWithDelta(no, nl, draft.readStore(draftTarget));
+            return getRangeWithDelta(no, nl, mergedDraftDelta(readDraftState(draft)));
           }
           const ov = overlay.get();
           if (ov.delta.size === 0) {
@@ -1550,12 +1595,12 @@ export function createTransactionalCollection<T, K = number>(
       }
       const draft = scope._draft;
       if (draft !== undefined) {
-        const prev = draft.readStore(draftTarget);
-        const cur = lookupInDelta(prev, id);
+        const state = readDraftState(draft);
+        const cur = lookupInDelta(mergedDraftDelta(state), id);
         if (cur !== TOMBSTONE && Object.is(cur, item)) return;
-        const nextDelta = new Map(prev);
-        nextDelta.set(id, item);
-        draft.writeStore(draftTarget, nextDelta, true);
+        const nextWrites = new Map(state[1]);
+        nextWrites.set(id, item);
+        draft.writeStore(draftTarget, [state[0], nextWrites], true);
         return;
       }
       if (base.has(id) && Object.is(base.get(id), item)) return;
@@ -1582,21 +1627,23 @@ export function createTransactionalCollection<T, K = number>(
       }
       const draft = scope._draft;
       if (draft !== undefined) {
-        const prev = draft.readStore(draftTarget);
-        const cur = lookupInDelta(prev, id);
+        const state = readDraftState(draft);
+        const cur = lookupInDelta(mergedDraftDelta(state), id);
         if (cur === TOMBSTONE) return;
         const row = change(cur);
         const nextId = getId(row);
         if (Object.is(id, nextId) && Object.is(cur, row)) return;
-        const nextDelta = new Map(prev);
-        if (!Object.is(id, nextId)) nextDelta.set(id, TOMBSTONE);
-        nextDelta.set(nextId, row);
-        draft.writeStore(draftTarget, nextDelta, true);
+        const nextWrites = new Map(state[1]);
+        if (!Object.is(id, nextId)) nextWrites.set(id, TOMBSTONE);
+        nextWrites.set(nextId, row);
+        draft.writeStore(draftTarget, [state[0], nextWrites], true);
         return;
       }
       if (!base.has(id)) return;
+      const revBefore = base._ver;
       const prev = base.get(id) as T;
       const row = change(prev);
+      if (base._ver !== revBefore) return;
       const nextId = getId(row);
       if (Object.is(id, nextId) && Object.is(prev, row)) return;
       captureUndo(Object.is(id, nextId) ? [id] : [id, nextId]);
@@ -1618,12 +1665,12 @@ export function createTransactionalCollection<T, K = number>(
       }
       const draft = scope._draft;
       if (draft !== undefined) {
-        const prev = draft.readStore(draftTarget);
-        const cur = lookupInDelta(prev, id);
+        const state = readDraftState(draft);
+        const cur = lookupInDelta(mergedDraftDelta(state), id);
         if (cur === TOMBSTONE) return;
-        const nextDelta = new Map(prev);
-        nextDelta.set(id, TOMBSTONE);
-        draft.writeStore(draftTarget, nextDelta, true);
+        const nextWrites = new Map(state[1]);
+        nextWrites.set(id, TOMBSTONE);
+        draft.writeStore(draftTarget, [state[0], nextWrites], true);
         return;
       }
       if (!base.has(id)) return;

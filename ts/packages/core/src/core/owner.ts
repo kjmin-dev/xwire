@@ -26,12 +26,17 @@ export interface OwnerNode extends Owner {
 const NO_ERR = {};
 let _activeOwnerScope: ScopeImpl | undefined;
 
-export function getActiveOwnerScope(): ScopeImpl | undefined {
-  return _activeOwnerScope;
-}
-
-export function setActiveOwnerScope(sc: ScopeImpl | undefined): void {
-  _activeOwnerScope = sc;
+export function runDetached<R>(scope: ScopeImpl, fn: () => R): R {
+  const prevOwner = scope._owner;
+  const prevActive = _activeOwnerScope;
+  scope._owner = undefined;
+  _activeOwnerScope = undefined;
+  try {
+    return runUntracked(scope, fn);
+  } finally {
+    scope._owner = prevOwner;
+    _activeOwnerScope = prevActive;
+  }
 }
 
 function resolveOwnerScope(scope?: ReactiveScope): ScopeImpl {
@@ -236,8 +241,12 @@ export function catchError<T>(
   scope?: ReactiveScope,
 ): T | undefined {
   const sc = resolveOwnerScope(scope);
-  const errOwner = mkOwner(sc, sc._owner);
+  const parent = sc._owner;
+  const errOwner = mkOwner(sc, parent);
   errOwner._eh = [handler];
+  if (parent === undefined) {
+    errOwner._od = registerScopeCleanup(sc, () => disposeOwner(errOwner));
+  }
   try {
     return runWithOwner(errOwner, fn);
   } catch (err) {
@@ -267,20 +276,13 @@ export function scoped<T>(factory: (scope: ReactiveScope) => T): Scoped<T> {
     if (hit === BUILDING) throw new Error('[@zwire/core] scoped(): factory re-entered itself');
     if (hit !== undefined) return hit.v;
     instances.set(sc, BUILDING);
-    const prevOwner = sc._owner;
-    const prevActive = _activeOwnerScope;
-    sc._owner = undefined;
-    _activeOwnerScope = undefined;
     try {
-      const v = runUntracked(sc, () => factory(sc));
+      const v = runDetached(sc, () => factory(sc));
       instances.set(sc, { v });
       return v;
     } catch (err) {
       instances.delete(sc);
       throw err;
-    } finally {
-      sc._owner = prevOwner;
-      _activeOwnerScope = prevActive;
     }
   };
 }

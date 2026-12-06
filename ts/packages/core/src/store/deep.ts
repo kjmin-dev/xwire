@@ -173,7 +173,13 @@ function getOrCreateProxy(node: PathTrieNode, raw: object): object {
       const ctx = node._sc._sub !== undefined ? activeCtx : undefined;
       if (ctx !== undefined) {
         markTraversed(ctx, node);
-        getOrCreateChild(node, prop)._sig.get();
+        if (!Array.isArray(raw) || (typeof prop === 'string' && !(Number(prop) >= 0))) {
+          getOrCreateChild(node, prop)._sig.get();
+        } else {
+          // For array index `in` checks (e.g. Array.prototype.map/filter/forEach), track
+          // length/structure without subscribing to the entire element object.
+          getOrCreateChild(node, 'length')._sig.get();
+        }
       }
       return prop in raw;
     },
@@ -500,7 +506,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const onSW = this._sc._inst?.onStoreWrite;
     let next: Record<PropertyKey, unknown>;
     if (this._sh || onSW !== undefined) {
-      next = { ...prev };
+      next = Object.assign(Object.getPrototypeOf(prev) === null ? Object.create(null) : {}, prev);
       this._sh = onSW !== undefined;
     } else {
       next = prev;
@@ -544,7 +550,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const onSW = this._sc._inst?.onStoreWrite;
     let next: Record<PropertyKey, unknown>;
     if (this._sh || onSW !== undefined) {
-      next = { ...prev };
+      next = Object.assign(Object.getPrototypeOf(prev) === null ? Object.create(null) : {}, prev);
       this._sh = onSW !== undefined;
     } else {
       next = prev;

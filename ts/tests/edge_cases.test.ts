@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { testCollectionQueries } from './collection_queries.test.ts';
 import {
+  createRoot,
   createScope,
   effect,
   onUnwatched,
   onWatched,
+  shallowEqual,
   subscribe,
   type Atom,
   type WritableSignal,
@@ -13,6 +15,7 @@ import {
   computed,
   untracked,
   disposeScope,
+  watch,
 } from '../packages/core/src/index.ts';
 import {
   scheduleFlushHook,
@@ -31,8 +34,19 @@ import {
   type DeepPath,
   type DeepValue,
 } from '../packages/core/src/optics/index.ts';
-import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
-import { createCollection } from '../packages/core/src/collections/index.ts';
+import {
+  createDeepStore,
+  createObjectStore,
+  createProjection,
+  createSelector,
+  reconcile,
+} from '../packages/core/src/store/index.ts';
+import {
+  createCollection,
+  createQueryCollection,
+  createTransactionalCollection,
+} from '../packages/core/src/collections/index.ts';
+import { resource } from '../packages/core/src/resource/index.ts';
 import {
   attachInspector,
   createSyncBridge,
@@ -1900,6 +1914,252 @@ function testStoreDeleteKeyAndAtomMapMaxEntries(): void {
   }
 }
 
+function testM1CoreHardeningRegressions(): void {
+  // 1. resource({ lazy: true }) activated inside effect/createRoot survives caller disposal
+  {
+    const sc = createScope();
+    const key = atom(1, { scope: sc });
+    let loads = 0;
+    const res = resource(
+      () => {
+        loads++;
+        const k = key.get();
+        return Promise.resolve(k * 10);
+      },
+      { scope: sc, lazy: true },
+    );
+    const stopRoot = createRoot((dispose) => {
+      effect(
+        () => {
+          res.state.get();
+        },
+        { scope: sc },
+      );
+      return dispose;
+    }, sc);
+    assert.strictEqual(loads, 1);
+    stopRoot();
+    key.set(2);
+    assert.strictEqual(loads, 2);
+    res.refetch();
+    assert.strictEqual(loads, 3);
+    disposeScope(sc);
+  }
+
+  // 2. createSelector inside createRoot: Row 1 unmount does not kill Row 2
+  {
+    const sc = createScope();
+    const active = atom(1, { scope: sc });
+    const isSelected = createSelector(active, sc);
+    const row2Seen: boolean[] = [];
+    const disposeRow1 = createRoot((dispose) => {
+      subscribe(isSelected(1), () => {}, sc);
+      return dispose;
+    }, sc);
+    const disposeRow2 = createRoot((dispose) => {
+      subscribe(isSelected(2), (v) => row2Seen.push(v), sc);
+      return dispose;
+    }, sc);
+    disposeRow1();
+    active.set(2);
+    assert.deepStrictEqual(row2Seen, [true]);
+    active.set(3);
+    assert.deepStrictEqual(row2Seen, [true, false]);
+    disposeRow2();
+    disposeScope(sc);
+  }
+
+  // 3. linkSub throwing onWatched rolls back sub._deps so later recovery still tracks dep
+  {
+    const sc = createScope();
+    const flag = atom(false, { scope: sc });
+    const a = atom(1, { scope: sc });
+    let shouldThrow = true;
+    onWatched(a, () => {
+      if (shouldThrow) {
+        shouldThrow = false;
+        throw new Error('transient-watch-fail');
+      }
+    });
+    const c = computed(() => (flag.get() ? a.get() : 0), { scope: sc });
+    const seen: number[] = [];
+    const stop = subscribe(c, (v) => seen.push(v), sc);
+    assert.throws(() => flag.set(true), /transient-watch-fail/);
+    assert.strictEqual(c.get(), 1);
+    a.set(2);
+    assert.deepStrictEqual(seen, [2]);
+    stop();
+    disposeScope(sc);
+  }
+
+  // 4. runAtomic rollback on ObjectStore emits zero phantom SyncBridge patches
+  {
+    const sc = createScope();
+    const obj = hydratable(createObjectStore({ count: 1 }, sc), 'obj', { scope: sc });
+    const pushed: unknown[] = [];
+    const bridge = createSyncBridge(sc, {
+      push(patches) {
+        pushed.push(patches);
+      },
+      subscribe() {
+        return () => {};
+      },
+    });
+    const layer = createOptimisticLayer(sc);
+    layer.update(obj.field('count'), (v) => v + 5);
+    assert.throws(
+      () =>
+        layer.settle(() => {
+          obj.setKey('count', 99);
+          throw new Error('settle-fail');
+        }),
+      /settle-fail/,
+    );
+    assert.strictEqual(obj.get().count, 1);
+    assert.strictEqual(pushed.length, 0);
+    bridge.dispose();
+    disposeScope(sc);
+  }
+
+  // 5. setValue() inside STM Draft is a blind write (no spurious StmConflictError)
+  {
+    const sc = createScope();
+    const a = atom(1, { scope: sc });
+    const draft = createDraft(sc);
+    draft.run(() => {
+      a.setValue(10);
+    });
+    a.set(2);
+    draft.commit({ verifyReads: true });
+    assert.strictEqual(a.get(), 10);
+    disposeScope(sc);
+  }
+
+  // 6. QueryCollection.clear() notifies getSignal/hasSignal when size > 0 && indexedSize === 0
+  {
+    const sc = createScope();
+    const col = createQueryCollection<{ id: number; ok: boolean }, number>({
+      scope: sc,
+      getId: (r) => r.id,
+      compare: (a, b) => a.id - b.id,
+      filter: (r) => r.ok,
+      initial: [{ id: 1, ok: false }],
+    });
+    assert.strictEqual(col.size, 1);
+    assert.strictEqual(col.indexedSize, 0);
+    const has1 = col.hasSignal(1);
+    const get1 = col.getSignal(1);
+    assert.strictEqual(has1.get(), true);
+    assert.deepStrictEqual(get1.get(), { id: 1, ok: false });
+    col.clear();
+    assert.strictEqual(has1.get(), false);
+    assert.strictEqual(get1.get(), undefined);
+    disposeScope(sc);
+  }
+
+  // 7. TransactionalCollection effective draft commits only draft-written keys
+  {
+    const sc = createScope();
+    const col = createTransactionalCollection<{ id: number; v: number }, number>({
+      scope: sc,
+      getId: (r) => r.id,
+      compare: (a, b) => a.id - b.id,
+      initial: [
+        { id: 1, v: 10 },
+        { id: 2, v: 20 },
+      ],
+    });
+    const layer = createOptimisticLayer(sc);
+    col.upsert({ id: 1, v: 99 }, layer);
+    const draft = createDraft(sc, { base: 'effective' });
+    draft.run(() => {
+      assert.strictEqual(col.get(1)?.v, 99);
+      col.upsert({ id: 2, v: 200 });
+    });
+    draft.commit();
+    layer.revert();
+    assert.strictEqual(col.get(1)?.v, 10);
+    assert.strictEqual(col.get(2)?.v, 200);
+    disposeScope(sc);
+  }
+
+  // 8. reconcile() updates committed base even when server matches optimistic overlay
+  {
+    const sc = createScope();
+    const store = createObjectStore({ name: 'old', count: 1 }, sc);
+    const layer = createOptimisticLayer(sc);
+    layer.update(store.field('count'), () => 5);
+    reconcile(store, { name: 'old', count: 5 });
+    layer.revert();
+    assert.strictEqual(store.get().count, 5);
+    disposeScope(sc);
+  }
+
+  // 9. createProjection exposes _dep (cross-scope subscribe works) and recovers after initial throw
+  {
+    const sc = createScope();
+    const other = createScope();
+    const src = atom(1, { scope: sc });
+    let fail = true;
+    const proj = createProjection(
+      (draft) => {
+        const v = src.get();
+        if (fail) {
+          fail = false;
+          throw new Error('init-proj-fail');
+        }
+        draft.v = v;
+      },
+      { v: 0 },
+      sc,
+    );
+    assert.throws(
+      () =>
+        proj.subscribeField(
+          (s) => s.v,
+          () => {},
+        ),
+      /init-proj-fail/,
+    );
+    const seen: number[] = [];
+    const stop = proj.subscribeField(
+      (s) => s.v,
+      (v) => seen.push(v),
+    );
+    const crossSeen: number[] = [];
+    const stopCross = subscribe(proj, (s) => crossSeen.push(s.v), other);
+    src.set(2);
+    assert.deepStrictEqual(seen, [2]);
+    assert.deepStrictEqual(crossSeen, [2]);
+    stop();
+    stopCross();
+    disposeScope(sc);
+    disposeScope(other);
+  }
+
+  // 10. shallowEqual sparse arrays and non-enumerable properties
+  const sparse: unknown[] = [];
+  sparse.length = 2;
+  assert.strictEqual(shallowEqual(sparse, []), false);
+  const nonEnum = Object.defineProperty({ y: 2 }, 'x', { value: 1, enumerable: false });
+  assert.strictEqual(shallowEqual({ x: 1 }, nonEnum), false);
+
+  // 11. watch() cleans up subscription if source.get() throws
+  {
+    const sc = createScope();
+    const a = atom(1, { scope: sc });
+    const badSig = {
+      get(): number {
+        throw new Error('bad-get');
+      },
+      subscribe: (l: (v: number) => void) => a.subscribe(l),
+    };
+    assert.throws(() => watch(badSig, () => {}, { scope: sc }), /bad-get/);
+    assert.strictEqual(subLinkCount(a), 0);
+    disposeScope(sc);
+  }
+}
+
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
@@ -1911,4 +2171,5 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testP1LifecycleEffectsAndGuards();
   testP0CoreStoreAndTxRegressions();
   testStoreDeleteKeyAndAtomMapMaxEntries();
+  testM1CoreHardeningRegressions();
 }

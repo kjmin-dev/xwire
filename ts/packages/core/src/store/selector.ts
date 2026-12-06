@@ -1,4 +1,3 @@
-import { subscribe } from '../core/computed.ts';
 import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
@@ -8,7 +7,9 @@ import {
   resolveDepNode,
   resolveScope,
   runBatch,
+  runDetached,
   runUntracked,
+  subscribe,
 } from '../core/internal.ts';
 import type {
   ReactiveScope,
@@ -95,22 +96,24 @@ export function createSelector<T>(
   const ensureSub = (): void => {
     if (unsub !== undefined) return;
     current = readUntracked(source, sc);
-    unsub = subscribe(
-      source,
-      (next) => {
-        if (Object.is(current, next)) return;
-        const prev = current;
-        current = next;
-        const prevEntry = map.get(prev);
-        const nextEntry = map.get(next);
-        if (prevEntry !== undefined || nextEntry !== undefined) {
-          runBatch(sc, () => {
-            prevEntry?._atom.setValue(false);
-            nextEntry?._atom.setValue(true);
-          });
-        }
-      },
-      sc,
+    unsub = runDetached(sc, () =>
+      subscribe(
+        source,
+        (next) => {
+          if (Object.is(current, next)) return;
+          const prev = current;
+          current = next;
+          const prevEntry = map.get(prev);
+          const nextEntry = map.get(next);
+          if (prevEntry !== undefined || nextEntry !== undefined) {
+            runBatch(sc, () => {
+              prevEntry?._atom.setValue(false);
+              nextEntry?._atom.setValue(true);
+            });
+          }
+        },
+        sc,
+      ),
     );
   };
 
