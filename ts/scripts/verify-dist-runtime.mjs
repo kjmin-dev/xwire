@@ -71,14 +71,24 @@ function runStagedSmoke(tsRootDir) {
     }
 
     // Link peer/runtime dependencies from ts/node_modules (excluding @zwire and hidden caches).
+    // Resolve realpaths and expand @scope directories so nested pnpm junctions work across Windows drives.
     const rootNodeModules = path.join(tsRootDir, 'node_modules');
     for (const entry of fs.readdirSync(rootNodeModules, { withFileTypes: true })) {
       if (entry.name === '@zwire' || entry.name.startsWith('.')) continue;
-      fs.symlinkSync(
-        path.join(rootNodeModules, entry.name),
-        path.join(tmpNodeModules, entry.name),
-        linkType,
-      );
+      const srcPath = path.join(rootNodeModules, entry.name);
+      const dstPath = path.join(tmpNodeModules, entry.name);
+      if (entry.name.startsWith('@')) {
+        fs.mkdirSync(dstPath, { recursive: true });
+        for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
+          fs.symlinkSync(
+            fs.realpathSync(path.join(srcPath, sub.name)),
+            path.join(dstPath, sub.name),
+            linkType,
+          );
+        }
+      } else {
+        fs.symlinkSync(fs.realpathSync(srcPath), dstPath, linkType);
+      }
     }
 
     fs.writeFileSync(
