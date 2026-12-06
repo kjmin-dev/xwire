@@ -4,6 +4,7 @@ description: TypeScript(@zwire/core) 또는 Rust(zwire)에 zwire를 설치하고
 ---
 
 import { TabItem, Tabs } from "@astrojs/starlight/components";
+import InstallTabs from "../../../components/InstallTabs.astro";
 
 `zwire`는 **TypeScript(`@zwire/*`, npm)**와 **Rust(`zwire*`, crates.io)** 양쪽에서 런타임 의존성 0개로 동일한 핵심 시맨틱을 제공합니다.
 
@@ -11,13 +12,9 @@ import { TabItem, Tabs } from "@astrojs/starlight/components";
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
-    코어 패키지를 설치합니다(React, Vue, Solid, Svelte 어댑터는 필요 시 선택 설치):
+    코어 패키지를 설치합니다 (필요 시 `@zwire/react`, `@zwire/vue`, `@zwire/solid`, `@zwire/svelte` 어댑터를 함께 설치):
 
-    ```sh
-    npm install @zwire/core
-    # 선택 UI 프레임워크 어댑터:
-    # npm install @zwire/react   # 또는 @zwire/vue, @zwire/solid, @zwire/svelte
-    ```
+    <InstallTabs packages="@zwire/core" />
 
     시그널, 파생 computed, 그리고 자동 리베이스 옵티미스틱 레이어를 실행합니다:
 

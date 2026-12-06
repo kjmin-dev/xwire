@@ -1,0 +1,21 @@
+---
+import { Code, TabItem, Tabs } from "@astrojs/starlight/components";
+import { formatInstallCommands, PACKAGE_MANAGERS } from "../../scripts/pkg-tabs.ts";
+
+interface Props {
+  packages: string;
+}
+
+const { packages } = Astro.props;
+const commands = formatInstallCommands(packages);
+---
+
+<Tabs syncKey="pkg">
+  {
+    PACKAGE_MANAGERS.map((pm) => (
+      <TabItem label={pm}>
+        <Code code={commands[pm]} lang="sh" />
+      </TabItem>
+    ))
+  }
+</Tabs>

@@ -2,6 +2,8 @@
 // (`src/pages/[...slug].md.ts`), stripping browser-only demo frames and Astro component tags while
 // keeping fenced code blocks (including `mermaid` diagrams) and tables intact.
 
+import { installTabsMarkdown } from "./pkg-tabs.ts";
+
 /** Whether a Starlight docs entry belongs to the default English locale rather than `/ko/`. */
 export const isEnglishDoc = (id: string): boolean => id !== "ko" && !id.startsWith("ko/");
 
@@ -17,6 +19,14 @@ export function plainMarkdown(body: string): string {
     .replace(/^import .* from ["'](@astrojs\/starlight\/components|.*\.astro)["'];$/gm, "")
     .replace(/^\{\/\*.*\*\/\}$/gm, "")
     .replace(/^\s*<Demo\s+[^/]*\/>$/gm, "")
+    .replace(
+      /^([ \t]*)<InstallTabs\s+packages="([^"]+)"\s*\/>$/gm,
+      (_, indent: string, packages: string) =>
+        installTabsMarkdown(packages)
+          .split("\n")
+          .map((line) => `${indent}${line}`)
+          .join("\n"),
+    )
     .replace(
       /^\s*<TrackCards(?:\s+[^/]*)?\/>$/gm,
       [

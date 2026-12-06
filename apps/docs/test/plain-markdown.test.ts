@@ -95,3 +95,21 @@ test("plainMarkdown converts TrackCards into plain Markdown ecosystem links", ()
   assert.ok(out.includes("[zwire Facade](/rust/overview/)"));
   assert.ok(!out.includes("<TrackCards"));
 });
+
+test("plainMarkdown converts InstallTabs (top-level and nested inside Tabs) cleanly", () => {
+  const body = [
+    'import { TabItem, Tabs } from "@astrojs/starlight/components";',
+    'import InstallTabs from "../../components/InstallTabs.astro";',
+    "",
+    '<Tabs syncKey="lang">',
+    '  <TabItem label="TypeScript">',
+    '    <InstallTabs packages="@zwire/core" />',
+    "  </TabItem>",
+    "</Tabs>",
+  ].join("\n");
+  const out = plainMarkdown(body);
+  assert.ok(out.includes("### TypeScript"));
+  assert.ok(out.includes("npm install @zwire/core"));
+  assert.ok(out.includes("pnpm add @zwire/core"));
+  assert.ok(!out.includes("<InstallTabs"));
+});

@@ -4,6 +4,7 @@ description: Install @zwire/core in TypeScript or zwire in Rust and run your fir
 ---
 
 import { TabItem, Tabs } from "@astrojs/starlight/components";
+import InstallTabs from "../../components/InstallTabs.astro";
 
 `zwire` ships identical core semantics across **TypeScript (`@zwire/*` on npm)** and **Rust (`zwire*` on crates.io)** with zero runtime dependencies.
 
@@ -11,13 +12,9 @@ import { TabItem, Tabs } from "@astrojs/starlight/components";
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
-    Install the core package (and optionally a UI adapter for React, Vue, Solid, or Svelte):
+    Install the core package (and optionally add a UI adapter such as `@zwire/react`, `@zwire/vue`, `@zwire/solid`, or `@zwire/svelte`):
 
-    ```sh
-    npm install @zwire/core
-    # Optional UI framework adapters:
-    # npm install @zwire/react   # or @zwire/vue, @zwire/solid, @zwire/svelte
-    ```
+    <InstallTabs packages="@zwire/core" />
 
     Create a signal, a derived computed, and an auto-rebasing optimistic layer:
 

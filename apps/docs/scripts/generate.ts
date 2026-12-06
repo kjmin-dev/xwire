@@ -18,6 +18,7 @@
 
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
+import { replaceNpmInstallBlocks } from "./pkg-tabs.ts";
 import { demoFrame } from "./plain-markdown.ts";
 import { previewLink } from "./preview.ts";
 
@@ -138,6 +139,7 @@ async function docPage(
   frontmatter: { title: string; description: string; order?: number; badge?: string },
   extraLinks: LinkRule[] = [],
   prepend = "",
+  options?: { pkgTabs?: boolean },
 ) {
   const raw = (await readFile(join(root, source), "utf8")).replaceAll("\r\n", "\n");
   let body = raw.replace(/^# .*\n+/, "").trim();
@@ -147,7 +149,21 @@ async function docPage(
   // Normalize rustdoc fence attributes (e.g. ```rust,ignore) for Expressive Code highlighting.
   body = body.replace(/^```rust,[a-z_]+$/gm, "```rust");
   assertNoBrokenLinks(source, body);
-  await page(destination, frontmatter, body);
+
+  let finalDest = destination;
+  if (options?.pkgTabs) {
+    const converted = replaceNpmInstallBlocks(body);
+    if (converted.replaced > 0) {
+      finalDest = destination.replace(/\.md$/, ".mdx");
+      const importPath = posix.relative(
+        posix.dirname(`src/content/docs/${finalDest}`),
+        "src/components/InstallTabs.astro",
+      );
+      body = `import InstallTabs from "${importPath}";\n\n${converted.body}`;
+    }
+  }
+
+  await page(finalDest, frontmatter, body);
 }
 
 // ---------------------------------------------------------------- API.md splitter
@@ -384,11 +400,18 @@ for (const [index, entry] of [
       "Svelte 5.7+ createSubscriber reactive refs, store contract helpers, ScopeProvider.svelte, and mirror subpath APIs.",
   },
 ].entries()) {
-  await docPage(entry.source, `typescript/${entry.path}.md`, {
-    title: entry.title,
-    description: entry.description,
-    order: index + 1,
-  });
+  await docPage(
+    entry.source,
+    `typescript/${entry.path}.md`,
+    {
+      title: entry.title,
+      description: entry.description,
+      order: index + 1,
+    },
+    [],
+    "",
+    { pkgTabs: true },
+  );
 }
 
 // Rust crates & optional bridges

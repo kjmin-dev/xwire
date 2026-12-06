@@ -1,0 +1,1 @@
+- **Docs** — Add synchronized package manager selector tabs (`npm`, `pnpm`, `yarn`, `bun`, persisted via `syncKey="pkg"`) for TypeScript installation commands across Getting Started (English & Korean) and all `@zwire/*` package pages.
