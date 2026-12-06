@@ -301,3 +301,65 @@ fn derive_v2_generics_enums_attrs_and_sync_reactive_store() {
         );
     }
 }
+
+#[test]
+fn collections_aggregate_and_group_by_signals() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Item {
+        id: u32,
+        cat: &'static str,
+        qty: u32,
+    }
+
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |i: &Item| i.id, |a, b| a.id.cmp(&b.id));
+    let total = col.aggregate_signal(|rows| rows.iter().map(|r| r.qty).sum::<u32>());
+    let grouped = col.group_by_signal(|r| r.cat);
+    assert_eq!(scope.get(total), 0);
+    assert!(scope.get(grouped).is_empty());
+
+    col.upsert_many([
+        Item {
+            id: 1,
+            cat: "a",
+            qty: 10,
+        },
+        Item {
+            id: 2,
+            cat: "b",
+            qty: 5,
+        },
+        Item {
+            id: 3,
+            cat: "a",
+            qty: 7,
+        },
+    ]);
+    assert_eq!(scope.get(total), 22);
+    let g = scope.get(grouped);
+    assert_eq!(g.get("a").map(Vec::len), Some(2));
+    assert_eq!(g.get("b").map(Vec::len), Some(1));
+
+    #[cfg(feature = "sync")]
+    {
+        let sync = SyncScope::new();
+        let scol = SyncReactiveCollection::new(&sync, |i: &Item| i.id, |a, b| a.id.cmp(&b.id));
+        let stotal = scol.aggregate_signal(|rows| rows.iter().map(|r| r.qty).sum::<u32>());
+        let sgrouped = scol.group_by_signal(|r| r.cat);
+        assert_eq!(sync.get(stotal), 0);
+        scol.upsert_many([
+            Item {
+                id: 1,
+                cat: "x",
+                qty: 3,
+            },
+            Item {
+                id: 2,
+                cat: "x",
+                qty: 4,
+            },
+        ]);
+        assert_eq!(sync.get(stotal), 7);
+        assert_eq!(sync.get(sgrouped).get("x").map(Vec::len), Some(2));
+    }
+}

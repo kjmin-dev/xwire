@@ -11,6 +11,7 @@
 //! readers, and new subscribers can never regress a signal or miss a committed write.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -400,6 +401,62 @@ where
                 .into_iter()
                 .map(|r| (**r).clone())
                 .collect()
+        })
+    }
+
+    /// Derives a thread-safe reactive aggregate over all indexed rows in sort order.
+    pub fn aggregate_signal<R>(
+        &self,
+        reducer: impl Fn(&[T]) -> R + Send + Sync + 'static,
+    ) -> SyncComputed<R>
+    where
+        R: PartialEq + Send + Sync + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            let rows: Vec<T> = {
+                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                let total = state.index.indexed_len();
+                state
+                    .index
+                    .range(0, total)
+                    .into_iter()
+                    .map(|r| (**r).clone())
+                    .collect()
+            };
+            reducer(&rows)
+        })
+    }
+
+    /// Groups all indexed rows into a sorted [`BTreeMap<G, Vec<T>>`] preserving index order within
+    /// each group.
+    pub fn group_by_signal<G>(
+        &self,
+        key_of: impl Fn(&T) -> G + Send + Sync + 'static,
+    ) -> SyncComputed<BTreeMap<G, Vec<T>>>
+    where
+        G: Ord + Send + Sync + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            let rows: Vec<T> = {
+                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                let total = state.index.indexed_len();
+                state
+                    .index
+                    .range(0, total)
+                    .into_iter()
+                    .map(|r| (**r).clone())
+                    .collect()
+            };
+            let mut groups: BTreeMap<G, Vec<T>> = BTreeMap::new();
+            for row in rows {
+                let key = key_of(&row);
+                groups.entry(key).or_default().push(row);
+            }
+            groups
         })
     }
 

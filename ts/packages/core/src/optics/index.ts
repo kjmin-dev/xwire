@@ -14,6 +14,7 @@ import {
 import type {
   Atom,
   AtomOptions,
+  ComputedOptions,
   EqualityFn,
   ReactiveScope,
   WritableSignal,
@@ -411,9 +412,11 @@ class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritabl
   declare _rt: LiftedWritableSignal<S>;
   declare _lens: Lens<S, V>;
 
-  constructor(root: WritableSignal<S>, projection: Lens<S, V>) {
-    super(resolveDepNode(root)?._scope ?? (defaultScope as ScopeImpl), () =>
-      projection.get(root.get()),
+  constructor(root: WritableSignal<S>, projection: Lens<S, V>, options?: ComputedOptions<V>) {
+    super(
+      resolveDepNode(root)?._scope ?? (defaultScope as ScopeImpl),
+      () => projection.get(root.get()),
+      options,
     );
     this._rt = root;
     this._lens = projection;
@@ -456,8 +459,12 @@ class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritabl
   }
 }
 
-export function lens<S, V>(root: WritableSignal<S>, projection: Lens<S, V>): Atom<V> {
-  return new LensSignal(root, projection);
+export function lens<S, V>(
+  root: WritableSignal<S>,
+  projection: Lens<S, V>,
+  options?: ComputedOptions<V>,
+): Atom<V> {
+  return new LensSignal(root, projection, options);
 }
 
 export function focus<T extends object, const P extends DeepPath<T>>(
