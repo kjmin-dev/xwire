@@ -17,19 +17,19 @@ run_cmd node --test ./scripts/changelog.test.ts
 
 (
   cd ts
-  run_cmd npm run check
+  run_cmd pnpm run check
   if [ -d bench/node_modules ]; then
-    run_cmd npm run typecheck:bench
+    run_cmd pnpm run typecheck:bench
     run_cmd node ./bench/run_precision_bench.ts --check-bundles
   fi
-  run_cmd npm run build
-  run_cmd npm run verify:dist
-  run_cmd npm run verify:dist:runtime
-  run_cmd npm test
+  run_cmd pnpm run build
+  run_cmd pnpm run verify:dist
+  run_cmd pnpm run verify:dist:runtime
+  run_cmd pnpm test
 
   if run_cmd sh -c 'command -v bun >/dev/null 2>&1'; then
-    run_cmd npm run verify:dist:bun
-    run_cmd npm run test:bun
+    run_cmd pnpm run verify:dist:bun
+    run_cmd pnpm run test:bun
   fi
 )
 

@@ -1,0 +1,18 @@
+packages:
+  - ts
+  - ts/packages/core
+  - ts/packages/adapters/*
+  - ts/bench
+  - apps/docs
+  - apps/preview
+  - tools/deploy
+
+linkWorkspacePackages: true
+preferWorkspacePackages: true
+autoInstallPeers: false
+
+# Wrangler (tools/deploy) deploys the two sites as static assets, which needs neither package's
+# install script. Deployments run with a credential, so nothing runs that does not have to.
+allowBuilds:
+  esbuild: false
+  workerd: false

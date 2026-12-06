@@ -1,0 +1,8 @@
+# Keep search engines focused on zwire.studiocyf.app rather than the interactive example host.
+/*
+  X-Robots-Tag: noindex
+/*.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=3600
+/*.js
+  Cache-Control: public, max-age=3600

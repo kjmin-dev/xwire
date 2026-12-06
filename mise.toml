@@ -1,6 +1,11 @@
 [tools]
 node = "26.14.0"
 bun = "1.3.11"
+pnpm = "12.19.0"
+
+[tasks.install]
+description = "Install all JavaScript workspace dependencies with pnpm"
+run = "pnpm install"
 
 [tasks."sync:spec"]
 description = "Synchronize spec/conformance.json into rust/crates/zwire/tests/conformance.json"
@@ -20,7 +25,7 @@ node --test ./scripts/changelog.test.ts
 [tasks."check:ts"]
 description = "Format check, type-aware lint, and typecheck the TypeScript workspace"
 dir = "ts"
-run = "npm run check"
+run = "pnpm run check"
 
 [tasks."check:rust"]
 description = "Format check, clippy (-D warnings, all/no-default/no_std), rustdoc, and wasm32 check"
@@ -42,7 +47,7 @@ depends = ["check:spec", "check:changelog", "check:ts", "check:rust", "check:bri
 [tasks.fmt]
 description = "Format TypeScript and Rust codebases"
 run = """
-npm --prefix ts run fmt
+pnpm --dir ts run fmt
 (cd rust && cargo fmt --all && cargo fmt --manifest-path ../bridges/wasm/Cargo.toml && cargo fmt --manifest-path ../bridges/serde/Cargo.toml)
 """
 
@@ -50,18 +55,18 @@ npm --prefix ts run fmt
 description = "Build publishable ESM + declarations and verify dist exports (Node + Bun)"
 dir = "ts"
 run = """
-npm run build
-npm run verify:dist
-npm run verify:dist:bun
-npm run verify:dist:runtime
+pnpm run build
+pnpm run verify:dist
+pnpm run verify:dist:bun
+pnpm run verify:dist:runtime
 """
 
 [tasks."test:ts"]
 description = "Run full TypeScript test suite on Node (V8) and Bun (JSC)"
 dir = "ts"
 run = """
-npm test
-npm run test:bun
+pnpm test
+pnpm run test:bun
 """
 
 [tasks."test:rust"]
@@ -130,7 +135,55 @@ run = "node ./scripts/bump-version.ts"
 [tasks."test:wasm"]
 description = "Build and exercise the Rust WASM engine and React order book (requires wasm-bindgen CLI)"
 run = """
-npm --prefix ts run build
+pnpm --dir ts run build
 node ./examples/wasm-orderbook/build.mjs
 node ./examples/wasm-orderbook/smoke.mjs
 """
+
+[tasks."docs:dev"]
+description = "Run the documentation site on http://localhost:4321"
+dir = "apps/docs"
+run = "pnpm run dev"
+
+[tasks."docs:build"]
+description = "Generate pages and build the documentation site into apps/docs/dist"
+dir = "apps/docs"
+run = "pnpm run build"
+
+[tasks."docs:preview"]
+description = "Serve the built documentation site"
+depends = ["docs:build"]
+dir = "apps/docs"
+run = "pnpm run preview"
+
+[tasks."check:site"]
+description = "Generate, typecheck, test, and build the documentation site"
+dir = "apps/docs"
+run = """
+pnpm run generate
+pnpm run typecheck
+pnpm test
+pnpm run build
+"""
+
+[tasks."preview:build"]
+description = "Build the live example preview site into apps/preview/dist (requires `mise run build:ts` and wasm-bindgen)"
+dir = "apps/preview"
+run = "pnpm run build"
+
+[tasks."preview:dev"]
+description = "Serve the built live example preview site on http://localhost:4173"
+depends = ["preview:build"]
+dir = "apps/preview"
+run = "pnpm run preview"
+
+# The deploy tasks upload a pre-built dist directory and deliberately depend on nothing:
+# CI builds in one job and deploys in another so the job holding Cloudflare secrets runs
+# only lockfile-pinned Wrangler from @zwire/deploy.
+[tasks."deploy:docs"]
+description = "Deploy apps/docs/dist to Cloudflare Workers; build first with mise run check:site"
+run = "pnpm --filter @zwire/deploy exec wrangler deploy --cwd ../../apps/docs"
+
+[tasks."deploy:preview"]
+description = "Deploy apps/preview/dist to Cloudflare Workers; build first with mise run preview:build"
+run = "pnpm --filter @zwire/deploy exec wrangler deploy --cwd ../../apps/preview"

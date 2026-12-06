@@ -1,0 +1,78 @@
+---
+title: 시작하기
+description: TypeScript(@zwire/core) 또는 Rust(zwire)에 zwire를 설치하고 첫 스코프 기반 반응형 그래프와 옵티미스틱 레이어를 실행합니다.
+---
+
+import { TabItem, Tabs } from "@astrojs/starlight/components";
+
+`zwire`는 **TypeScript(`@zwire/*`, npm)**와 **Rust(`zwire*`, crates.io)** 양쪽에서 런타임 의존성 0개로 동일한 핵심 시맨틱을 제공합니다.
+
+## 설치 및 첫 예제
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    코어 패키지를 설치합니다(React, Vue, Solid, Svelte 어댑터는 필요 시 선택 설치):
+
+    ```sh
+    npm install @zwire/core
+    # 선택 UI 프레임워크 어댑터:
+    # npm install @zwire/react   # 또는 @zwire/vue, @zwire/solid, @zwire/svelte
+    ```
+
+    시그널, 파생 computed, 그리고 자동 리베이스 옵티미스틱 레이어를 실행합니다:
+
+    ```ts
+    import { atom, batch, computed } from '@zwire/core';
+    import { createOptimisticLayer } from '@zwire/core/tx';
+
+    const balance = atom(1000);
+    const display = computed(() => `$${balance.get()}`);
+
+    const hold = createOptimisticLayer();
+    hold.update(balance, (b) => b - 150); // UI: $850
+
+    // 동시 서버 푸시 도착 -> 진행 중인 옵티미스틱 레이어가 자동 리베이스됩니다!
+    batch(() => balance.set(1500)); // UI: $1350
+
+    // 깜빡임 없는 원자적 확정(settle):
+    hold.settle(() => balance.set(1350));
+    console.log(display.get()); // "$1350"
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    기능 플래그 기반 `zwire` 퍼사드 크레이트를 추가합니다(필요 시 `zwire-core`, `zwire-tx`, `zwire-collections`, `zwire-protocol` 개별 추가 가능):
+
+    ```sh
+    cargo add zwire
+    ```
+
+    `Scope` 안에서 동일한 자동 리베이스 트랜잭션을 실행합니다:
+
+    ```rust
+    use zwire::prelude::*;
+
+    let scope = Scope::new();
+    let balance = scope.atom(1_000_i64);
+    let display = scope.computed(move |cx| format!("${}", cx.get(balance)));
+
+    let mut hold = OptimisticLayer::new(&scope);
+    hold.update(balance, |b| b - 150); // UI: $850
+
+    // 동시 서버 푸시 -> 활성 레이어 자동 리베이스
+    scope.set(balance, 1_500);
+    assert_eq!(scope.get(display), "$1350");
+
+    // 원자적 확정(settle):
+    hold.settle_with(|| scope.set(balance, 1_350));
+    ```
+  </TabItem>
+</Tabs>
+
+## 다음 단계
+
+- [왜 zwire인가](/ko/why-zwire/) — 설계 목표, 솔직한 트레이드오프, CI 검증 범위
+- [ADR-001: 실측 기반 아키텍처 선정서](/ko/architecture/adr-001/) — Node v26 실측 데이터와 3계층 아키텍처 선정 배경 원문
+- [Scopes, SSR & Ownership](/guides/scopes-and-ssr/) — 요청별 스코프 격리와 `scoped()` 패턴
+- [Optimistic Layers & STM Drafts](/guides/optimistic-tx/) — 자동 리베이스와 STM 읽기 집합 검증
+- [Incremental Top-K Collections](/guides/collections/) — 5만 행 Top-K 증분 인덱스 데모
+- [API Reference](/reference/ts-core/) — TypeScript·Rust 전체 API 레퍼런스

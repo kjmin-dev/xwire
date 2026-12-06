@@ -1,0 +1,210 @@
+:root {
+  color-scheme: dark;
+  --bg: #0d131c;
+  --surface: #131c28;
+  --border: #233044;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #22d3ee;
+  --accent-bg: rgba(34, 211, 238, 0.14);
+  --server: #34d399;
+  --server-bg: rgba(52, 211, 153, 0.14);
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.14);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #0e7490;
+  --accent-bg: rgba(14, 116, 144, 0.1);
+  --server: #047857;
+  --server-bg: rgba(4, 120, 87, 0.1);
+  --danger: #b91c1c;
+  --danger-bg: rgba(185, 28, 28, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 1rem;
+  background: var(--bg);
+  color: var(--text);
+  font: 0.92rem/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+.zw-demo {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.zw-demo__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.zw-demo__tag {
+  font: 600 0.78rem/1.2 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  color: var(--accent);
+  letter-spacing: 0.02em;
+}
+
+.zw-segmented {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.zw-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 0.6rem;
+}
+
+.zw-metric {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.65rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.zw-metric--accent {
+  border-color: var(--accent);
+}
+
+.zw-metric__label {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.zw-metric__value {
+  font: 700 1.2rem/1.2 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.zw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.zw-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 0.4rem;
+  padding: 0.4rem 0.7rem;
+  font: 600 0.82rem/1.2 ui-sans-serif, system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.zw-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.zw-btn--primary {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.zw-btn--server {
+  border-color: var(--server);
+  background: var(--server-bg);
+  color: var(--server);
+}
+
+.zw-btn--danger {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.zw-btn--ghost {
+  background: transparent;
+  color: var(--muted);
+}
+
+.zw-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.zw-stack__title {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.zw-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.zw-pill {
+  font: 600 0.76rem/1.2 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  padding: 0.22rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.zw-log {
+  margin: 0;
+  padding: 0.55rem 0.75rem;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  font: 0.78rem/1.55 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.zw-log li:first-child {
+  color: var(--text);
+}
+
+.zw-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  overflow: hidden;
+  font: 0.82rem/1.4 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.zw-table th,
+.zw-table td {
+  padding: 0.42rem 0.7rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+.zw-table th:last-child,
+.zw-table td:last-child {
+  text-align: right;
+}
+
+.zw-table tr:last-child td {
+  border-bottom: 0;
+}

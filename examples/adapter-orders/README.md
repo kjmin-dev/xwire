@@ -26,7 +26,7 @@ React has its own example, the [WASM order book](../wasm-orderbook/README.md).
 From the repository root, with the pinned toolchains installed:
 
 ```sh
-(cd ts && npm ci --ignore-scripts && npm --prefix bench ci)
+pnpm install --frozen-lockfile --ignore-scripts
 mise run build:ts
 mise run test:adapter-examples
 python3 -m http.server 8080 --bind 127.0.0.1 --directory examples/adapter-orders/dist

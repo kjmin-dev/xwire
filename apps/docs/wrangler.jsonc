@@ -1,0 +1,20 @@
+// The documentation site on Cloudflare Workers, as static assets: no Worker script runs, so
+// requests are not counted against the free plan's daily limit.
+{
+  "name": "zwire-docs",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+  },
+  // Custom Domain: Cloudflare provisions the DNS record and TLS certificate automatically on
+  // deploy. The zone must be in the same Cloudflare account, and the hostname must not have a
+  // pre-existing CNAME record. In a fork, replace this hostname with one in your own zone.
+  "routes": [{ "pattern": "zwire.studiocyf.app", "custom_domain": true }],
+  // Serve only from the canonical domain above; never expose a workers.dev or preview URL.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Keep account_id out of this file; Wrangler reads CLOUDFLARE_ACCOUNT_ID in CI and
+  // `wrangler login` locally.
+}

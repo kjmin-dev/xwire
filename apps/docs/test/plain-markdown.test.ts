@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { demoFrame, isEnglishDoc, plainMarkdown } from "../scripts/plain-markdown.ts";
+
+test("isEnglishDoc excludes Korean index and nested Korean pages", () => {
+  assert.equal(isEnglishDoc("index"), true);
+  assert.equal(isEnglishDoc("why-zwire"), true);
+  assert.equal(isEnglishDoc("guides/optimistic-tx"), true);
+  assert.equal(isEnglishDoc("ko"), false);
+  assert.equal(isEnglishDoc("ko/getting-started"), false);
+  assert.equal(isEnglishDoc("ko/architecture/adr-001"), false);
+});
+
+test("plainMarkdown strips demo frames and MDX imports while keeping mermaid diagrams", () => {
+  const body = [
+    'import { Card, CardGrid } from "@astrojs/starlight/components";',
+    'import Demo from "../../components/Demo.astro";',
+    "",
+    '<Demo name="optimistic-rebase" title="Live optimistic rebase demo" />',
+    "",
+    demoFrame("<!-- demo: topk-churn -->", "topk-churn"),
+    "",
+    "```mermaid",
+    "flowchart TB",
+    "  L1 --> L0",
+    "```",
+    "",
+    "<CardGrid>",
+    '  <Card title="Zero-Global" icon="laptop">',
+    "    Isolated per-request scopes.",
+    "  </Card>",
+    "</CardGrid>",
+  ].join("\n");
+
+  assert.equal(
+    plainMarkdown(body),
+    [
+      "```mermaid",
+      "flowchart TB",
+      "  L1 --> L0",
+      "```",
+      "",
+      "## Zero-Global",
+      "",
+      "Isolated per-request scopes.",
+    ].join("\n"),
+  );
+});
+
+test("plainMarkdown turns Starlight Tabs into Markdown subsections", () => {
+  const body = [
+    'import { TabItem, Tabs } from "@astrojs/starlight/components";',
+    "",
+    '<Tabs syncKey="lang">',
+    '  <TabItem label="TypeScript">',
+    "    ```sh",
+    "    npm install @zwire/core",
+    "    ```",
+    "  </TabItem>",
+    '  <TabItem label="Rust">',
+    "    ```sh",
+    "    cargo add zwire",
+    "    ```",
+    "  </TabItem>",
+    "</Tabs>",
+  ].join("\n");
+
+  assert.equal(
+    plainMarkdown(body),
+    [
+      "### TypeScript",
+      "",
+      "```sh",
+      "npm install @zwire/core",
+      "```",
+      "",
+      "### Rust",
+      "",
+      "```sh",
+      "cargo add zwire",
+      "```",
+    ].join("\n"),
+  );
+});

@@ -8,10 +8,10 @@ Runtime versions are pinned in [`mise.toml`](mise.toml) and [`rust/rust-toolchai
 
 ```bash
 mise install
-(cd ts && npm install && npm --prefix bench ci)
+pnpm install
 ```
 
-Running `npm install` inside `ts/` automatically configures Git hooks in [`.githooks/`](.githooks) (`pre-commit` and `pre-push`).
+Running `pnpm install` at the repository root automatically configures Git hooks in [`.githooks/`](.githooks) (`pre-commit` and `pre-push`).
 
 ## Core Architectural Invariants
 
@@ -28,10 +28,13 @@ Running `npm install` inside `ts/` automatically configures Git hooks in [`.gith
 mise run check
 
 # Typecheck benchmarks and verify Rolldown tree-shaken bundle budgets
-(cd ts && npm run typecheck:bench && node ./bench/run_precision_bench.ts --check-bundles && bun ./bench/run_precision_bench.ts --check-bundles)
+(cd ts && pnpm run typecheck:bench && node ./bench/run_precision_bench.ts --check-bundles && bun ./bench/run_precision_bench.ts --check-bundles)
 
 # Build TypeScript ESM + declarations and verify dist exports (Node + Bun)
 mise run build:ts
+
+# Verify documentation site build, links, SEO, and unit tests
+mise run check:site
 
 # Run TypeScript (Node + Bun), Rust, and cross-language sync demo tests
 mise run test

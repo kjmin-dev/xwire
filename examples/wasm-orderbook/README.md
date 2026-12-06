@@ -12,7 +12,7 @@ The Rust engine ranks bids in a `ReactiveCollection` and exposes its committed b
 From the repository root, install the pinned toolchains, the JS dependencies and the matching wasm-bindgen CLI:
 
 ```sh
-(cd ts && npm ci --ignore-scripts && npm --prefix bench ci)
+pnpm install --frozen-lockfile --ignore-scripts
 (cd rust && rustup target add wasm32-unknown-unknown && cargo install wasm-bindgen-cli --version 0.2.130 --locked)
 mise run test:wasm
 python3 -m http.server 8080 --bind 127.0.0.1 --directory examples/wasm-orderbook/dist

@@ -1,0 +1,103 @@
+/*
+ * zwire documentation theme — high-performance engine dark/technical aesthetic.
+ * Monospace tabular-nums emphasis for benchmarks, signatures, and wire specifications.
+ */
+
+:root {
+  --sl-font: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --sl-font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  /* Dark mode (default technical obsidian + electric cyan accent) */
+  --sl-color-accent-low: #082f49;
+  --sl-color-accent: #06b6d4;
+  --sl-color-accent-high: #67e8f9;
+  --sl-color-white: #f8fafc;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-2: #cbd5e1;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-4: #475569;
+  --sl-color-gray-5: #1e293b;
+  --sl-color-gray-6: #111827;
+  --sl-color-black: #0a0e14;
+  --sl-color-bg-nav: #0d131c;
+  --sl-color-bg-sidebar: #0d131c;
+  --sl-color-hairline: #1e293b;
+  --sl-color-hairline-light: #1e293b;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #cffafe;
+  --sl-color-accent: #0e7490;
+  --sl-color-accent-high: #155e75;
+  --sl-color-white: #0f172a;
+  --sl-color-gray-1: #1e293b;
+  --sl-color-gray-2: #334155;
+  --sl-color-gray-3: #475569;
+  --sl-color-gray-4: #94a3b8;
+  --sl-color-gray-5: #cbd5e1;
+  --sl-color-gray-6: #f1f5f9;
+  --sl-color-gray-7: #f8fafc;
+  --sl-color-black: #ffffff;
+  --sl-color-bg-nav: #f8fafc;
+  --sl-color-bg-sidebar: #f8fafc;
+  --sl-color-hairline: #e2e8f0;
+  --sl-color-hairline-light: #e2e8f0;
+}
+
+/* Tabular numerals for benchmark tables and numeric metrics */
+.sl-markdown-content table {
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content table td,
+.sl-markdown-content table th {
+  border-color: var(--sl-color-hairline);
+}
+
+.sl-markdown-content code:not(pre code) {
+  border-radius: 0.25rem;
+  font-size: 0.875em;
+}
+
+.card {
+  border-radius: 0.65rem;
+  border-color: var(--sl-color-hairline);
+  background: var(--sl-color-bg-nav);
+}
+
+.sl-link-button {
+  border-radius: 0.5rem;
+  font-weight: 600;
+}
+
+/* Embedded interactive demo frames (both <Demo /> and generated guide markers) */
+.demo-embed {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.75rem;
+  overflow: hidden;
+  margin-block: 1.25rem;
+  background: var(--sl-color-bg-nav);
+}
+
+/* Client-hydrated Mermaid diagram containers */
+.zwire-mermaid {
+  margin-block: 1.5rem;
+  padding: 1rem;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.75rem;
+  background: var(--sl-color-bg-nav);
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+
+.zwire-mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.zwire-mermaid__fallback {
+  margin: 0;
+  font-size: 0.85rem;
+  white-space: pre;
+}

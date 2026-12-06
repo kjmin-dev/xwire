@@ -1,0 +1,47 @@
+---
+import { DEMO_NAMES, Demo, type DemoName } from "../../demos/index.tsx";
+import "../../styles/demo.css";
+
+export function getStaticPaths() {
+  return DEMO_NAMES.map((name) => ({ params: { name } }));
+}
+
+const name = Astro.params.name as DemoName;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>{name} · zwire demo</title>
+    <script is:inline>
+      const host = frameElement && parent.document.documentElement;
+      const apply = (theme) => {
+        if (theme === "light" || theme === "dark") {
+          document.documentElement.dataset.theme = theme;
+        }
+      };
+      apply(new URLSearchParams(location.search).get("theme") ?? host?.dataset.theme ?? "dark");
+      if (host) {
+        new MutationObserver(() => apply(host.dataset.theme)).observe(host, {
+          attributes: true,
+          attributeFilter: ["data-theme"],
+        });
+      }
+    </script>
+  </head>
+  <body>
+    <Demo name={name} client:load />
+    <script is:inline>
+      if (frameElement) {
+        const update = () => {
+          frameElement.style.height = `${Math.max(document.documentElement.scrollHeight, 220)}px`;
+        };
+        update();
+        new ResizeObserver(update).observe(document.body);
+      }
+    </script>
+  </body>
+</html>

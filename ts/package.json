@@ -1,13 +1,8 @@
 {
   "name": "zwire-ts-workspace",
   "private": true,
-  "workspaces": [
-    "packages/core",
-    "packages/adapters/*"
-  ],
   "type": "module",
   "scripts": {
-    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
     "clean": "node ./scripts/build.ts --clean",
     "build": "node ./scripts/build.ts",
     "verify:dist": "node ./scripts/verify-dist.ts",
@@ -20,7 +15,7 @@
     "lint:fix": "oxlint --fix",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
-    "check": "npm run fmt:check && npm run lint && npm run typecheck",
+    "check": "pnpm run fmt:check && pnpm run lint && pnpm run typecheck",
     "test": "node --expose-gc ./tests/run_tests.ts",
     "test:bun": "bun ./tests/run_tests.ts",
     "bench": "node --expose-gc ./bench/run_precision_bench.ts",
@@ -31,6 +26,11 @@
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "@zwire/core": "workspace:*",
+    "@zwire/react": "workspace:*",
+    "@zwire/solid": "workspace:*",
+    "@zwire/svelte": "workspace:*",
+    "@zwire/vue": "workspace:*",
     "fake-indexeddb": "^6.2.9",
     "happy-dom": "^21.0.4",
     "oxfmt": "^0.81.0",

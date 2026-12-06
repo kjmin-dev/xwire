@@ -18,6 +18,7 @@
 | `rust/crates/zwire{,-core,-tx,-collections,-protocol,-derive}/` | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace |
 | `bridges/{wasm,serde}/` | Optional dependency-bearing Rust bridge crates (`zwire-wasm` via `wasm-bindgen`, `zwire-serde` via `serde`) |
 | `examples/{rust-ts-sync,wasm-orderbook,adapter-orders}/` | Live Rust ↔ TypeScript cross-language sync, React + Rust WASM order book, and Vue / Solid / Svelte order boards |
+| `apps/{docs,preview}/`, `tools/deploy/` | Astro Starlight documentation website (`zwire.studiocyf.app`), live example preview site (`preview.zwire.studiocyf.app`), and lockfile-pinned Wrangler deploy tooling |
 | `ts/tests/`, `ts/bench/`, `ts/scripts/`, `scripts/` | 27-suite Node/Bun tests, 15-run isolated benchmarks, dist & docs verifiers, monorepo release scripts |
 
 ## Core Invariants (Non-Negotiable)
@@ -29,12 +30,12 @@
 
 ## Toolchain & Verification
 
-- Pinned runtimes: `mise.toml` (`node 26.14.0`, `bun 1.3.11`) and `rust/rust-toolchain.toml` (`1.100.0`, Edition 2024).
+- Pinned runtimes: `mise.toml` (`node 26.14.0`, `bun 1.3.11`, `pnpm 12.19.0`) and `rust/rust-toolchain.toml` (`1.100.0`, Edition 2024).
 - Unified task runner (`mise.toml`):
   - `mise run check` (`check:spec`, `check:changelog`, `check:ts`, `check:rust`, `check:bridges`)
-  - `mise run build:ts` (`build`, `verify:dist`, `verify:dist:bun`, `verify:dist:runtime`), then `mise run check:docs`
+  - `mise run build:ts` (`build`, `verify:dist`, `verify:dist:bun`, `verify:dist:runtime`), then `mise run check:docs` and `mise run check:site`
   - `mise run test` (`test:ts`, `test:rust`, `test:bridges`, `test:examples`, `test:adapter-examples`)
-- Additional TS bench/bundle checks (`cd ts`): `npm run typecheck:bench`, `node ./bench/run_precision_bench.ts --check-bundles`, `bun ./bench/run_precision_bench.ts --check-bundles`.
+- Additional TS bench/bundle checks (`cd ts`): `pnpm run typecheck:bench`, `node ./bench/run_precision_bench.ts --check-bundles`, `bun ./bench/run_precision_bench.ts --check-bundles`.
 - Additional Rust packaging check (`cd rust`): `cargo package --offline --workspace` + local-registry test (see `.github/workflows/ci.yml`).
 
 ## Progressive-Disclosure Docs (Read Only When Relevant)

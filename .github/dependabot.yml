@@ -14,19 +14,11 @@ updates:
           - '*'
 
   - package-ecosystem: npm
-    directory: /ts
+    directory: /
     schedule:
       interval: weekly
     groups:
-      dev-tooling:
-        dependency-type: development
-
-  - package-ecosystem: npm
-    directory: /ts/bench
-    schedule:
-      interval: weekly
-    groups:
-      bench-dependencies:
+      js-dependencies:
         patterns:
           - '*'
 
