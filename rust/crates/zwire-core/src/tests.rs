@@ -1931,3 +1931,79 @@ fn sync_nested_stale_evaluation_never_validates_an_uncommitted_value() {
     assert_eq!(scope.get(outer), 2);
     assert!(!interleave.load(Ordering::SeqCst));
 }
+
+#[test]
+fn pure_scalar_self_mutating_computed_does_not_cache_stale_value() {
+    let scope = Scope::new();
+    let count = scope.atom(0i64);
+    let weak = scope.downgrade();
+    let derived = scope.computed(move |cx| {
+        let v = cx.get(count);
+        if v == 0
+            && let Some(sc) = weak.upgrade()
+        {
+            sc.set(count, 1);
+        }
+        v * 10
+    });
+    assert_eq!(scope.get(derived), 10);
+    assert_eq!(scope.get(derived), 10);
+}
+
+#[test]
+fn dropping_hook_closure_reentrantly_does_not_panic() {
+    struct ReentrantDrop {
+        weak: crate::WeakScope,
+        atom: crate::Atom<i32>,
+    }
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            if let Some(sc) = self.weak.upgrade() {
+                let _ = sc.get(self.atom);
+            }
+        }
+    }
+
+    let scope = Scope::new();
+    let a = scope.atom(1i32);
+    let payload = ReentrantDrop {
+        weak: scope.downgrade(),
+        atom: a,
+    };
+    let guard = scope.on_watched(a, move || {
+        let _ = &payload;
+        None
+    });
+    drop(guard);
+    assert_eq!(scope.get(a), 1);
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_watched_self_mutating_computed_terminates_without_livelock() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::SyncScope;
+
+    let scope = SyncScope::new();
+    let counter = scope.atom(0i64);
+    let errors = Arc::new(AtomicUsize::new(0));
+    let errs_c = Arc::clone(&errors);
+    let _err_guard = scope.on_error(move |_, _| {
+        errs_c.fetch_add(1, Ordering::Relaxed);
+    });
+    let weak = scope.downgrade();
+    let self_mutating = scope.computed(move |cx| {
+        let v = cx.get(counter);
+        if v >= 1000
+            && let Some(sc) = weak.upgrade()
+        {
+            sc.set(counter, v + 1);
+        }
+        v
+    });
+    let _sub = scope.subscribe(self_mutating, |_| {});
+    scope.set(counter, 1000);
+    assert!(errors.load(Ordering::Relaxed) >= 1 || scope.get(counter) > 1000);
+}

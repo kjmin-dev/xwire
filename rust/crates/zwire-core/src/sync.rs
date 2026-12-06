@@ -25,6 +25,10 @@ use crate::types::{CoreError, ErrorSource, NodeId, OwnerId, ScopeMode, WatchOpti
 
 /// Thread-safe type-erased value held by a sync atom.
 pub type SyncVal = Arc<dyn Any + Send + Sync>;
+
+/// Upper bound on concurrent recomputation retries before bailing out of a write storm or
+/// self-mutating computed.
+const MAX_COMPUTE_RETRIES: usize = 128;
 #[path = "sync_extensions.rs"]
 mod extensions;
 use extensions::{BaseObserver, SyncOverlay};
@@ -808,9 +812,10 @@ impl SyncScopeInner {
         on_watched: Option<SyncWatchedCallback>,
         on_unwatched: Option<SyncUnwatchedCallback>,
     ) {
-        if let Some(n) = self.node_mut(dep) {
-            n.flags |= F_HAS_HOOKS;
-        }
+        let Some(n) = self.node_mut(dep) else {
+            return;
+        };
+        n.flags |= F_HAS_HOOKS;
         let entry = self.hooks.entry(dep).or_insert_with(|| SyncHookEntry {
             watched: Vec::new(),
             unwatched: Vec::new(),
@@ -1021,6 +1026,8 @@ impl SyncScopeInner {
                                 cn.flags |= F_PENDING;
                             }
                         }
+                    } else if let Some(cn) = self.node_mut(dep) {
+                        cn.flags |= F_DIRTY;
                     }
                     cur = nx;
                 }
@@ -1535,6 +1542,7 @@ struct SyncScopeShared {
 pub struct SyncBatchGuard<'a> {
     scope: &'a SyncScope,
     tid: ThreadId,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for SyncBatchGuard<'_> {
@@ -1669,13 +1677,15 @@ fn wrap_sync_typed_eq<T: Send + Sync + 'static>(eq: SyncTypedEqFn<T>) -> SyncEqF
 
 #[inline]
 fn sync_values_equal(eq: &SyncEqFn, a: &SyncVal, b: &SyncVal) -> bool {
-    if Arc::ptr_eq(a, b) {
-        return true;
-    }
     match eq {
-        SyncEqFn::PureScalar => SyncValSlot::from_sync_val(Arc::clone(a))
-            .scalar_eq(&SyncValSlot::from_sync_val(Arc::clone(b))),
-        SyncEqFn::Static(f) => f(&**a, &**b),
+        SyncEqFn::PureScalar => {
+            if Arc::ptr_eq(a, b) {
+                return true;
+            }
+            SyncValSlot::from_sync_val(Arc::clone(a))
+                .scalar_eq(&SyncValSlot::from_sync_val(Arc::clone(b)))
+        }
+        SyncEqFn::Static(f) => Arc::ptr_eq(a, b) || f(&**a, &**b),
         SyncEqFn::Custom(f) => f(&**a, &**b),
     }
 }
@@ -1692,14 +1702,7 @@ fn sync_slots_equal(eq: &SyncEqFn, a: &SyncValSlot, b: &SyncValSlot) -> bool {
             }
             f(a.as_any(), b.as_any())
         }
-        SyncEqFn::Custom(f) => {
-            if let (SyncValSlot::Boxed(ra), SyncValSlot::Boxed(rb)) = (a, b)
-                && Arc::ptr_eq(ra, rb)
-            {
-                return true;
-            }
-            f(a.as_any(), b.as_any())
-        }
+        SyncEqFn::Custom(f) => f(a.as_any(), b.as_any()),
     }
 }
 
@@ -2183,7 +2186,11 @@ impl SyncScope {
             });
             entry.depth += 1;
         }
-        SyncBatchGuard { scope: self, tid }
+        SyncBatchGuard {
+            scope: self,
+            tid,
+            _not_send: PhantomData,
+        }
     }
 
     /// Coalesces writes performed on the **current thread** into a single glitch-free flush upon
@@ -2753,19 +2760,33 @@ impl SyncScope {
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
-            let mut inner = sc.lock();
-            let remove_entry = if let Some(e) = inner.hooks.get_mut(&dep) {
-                e.watched.retain(|(t, _)| *t != token);
-                e.watched.is_empty() && e.unwatched.is_empty() && e.cleanups.is_empty()
-            } else {
-                false
-            };
-            if remove_entry {
-                inner.hooks.remove(&dep);
-                if let Some(n) = inner.node_mut(dep) {
-                    n.flags &= !F_HAS_HOOKS;
+            let removed = {
+                let mut inner = sc.lock();
+                let mut dropped = Vec::new();
+                let remove_entry = if let Some(e) = inner.hooks.get_mut(&dep) {
+                    let mut i = 0;
+                    while i < e.watched.len() {
+                        if e.watched[i].0 == token {
+                            dropped.push(e.watched.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    e.watched.is_empty() && e.unwatched.is_empty() && e.cleanups.is_empty()
+                } else {
+                    false
+                };
+                if remove_entry {
+                    let entry = inner.hooks.remove(&dep);
+                    if let Some(n) = inner.node_mut(dep) {
+                        n.flags &= !F_HAS_HOOKS;
+                    }
+                    (dropped, entry)
+                } else {
+                    (dropped, None)
                 }
-            }
+            };
+            drop(removed);
         }))
     }
 
@@ -2788,19 +2809,33 @@ impl SyncScope {
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
-            let mut inner = sc.lock();
-            let remove_entry = if let Some(e) = inner.hooks.get_mut(&dep) {
-                e.unwatched.retain(|(t, _)| *t != token);
-                e.watched.is_empty() && e.unwatched.is_empty() && e.cleanups.is_empty()
-            } else {
-                false
-            };
-            if remove_entry {
-                inner.hooks.remove(&dep);
-                if let Some(n) = inner.node_mut(dep) {
-                    n.flags &= !F_HAS_HOOKS;
+            let removed = {
+                let mut inner = sc.lock();
+                let mut dropped = Vec::new();
+                let remove_entry = if let Some(e) = inner.hooks.get_mut(&dep) {
+                    let mut i = 0;
+                    while i < e.unwatched.len() {
+                        if e.unwatched[i].0 == token {
+                            dropped.push(e.unwatched.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    e.watched.is_empty() && e.unwatched.is_empty() && e.cleanups.is_empty()
+                } else {
+                    false
+                };
+                if remove_entry {
+                    let entry = inner.hooks.remove(&dep);
+                    if let Some(n) = inner.node_mut(dep) {
+                        n.flags &= !F_HAS_HOOKS;
+                    }
+                    (dropped, entry)
+                } else {
+                    (dropped, None)
                 }
-            }
+            };
+            drop(removed);
         }))
     }
 
@@ -2821,7 +2856,20 @@ impl SyncScope {
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
-            sc.lock().error_hooks.retain(|(t, _)| *t != token);
+            let removed = {
+                let mut inner = sc.lock();
+                let mut dropped = Vec::new();
+                let mut i = 0;
+                while i < inner.error_hooks.len() {
+                    if inner.error_hooks[i].0 == token {
+                        dropped.push(inner.error_hooks.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                dropped
+            };
+            drop(removed);
         }))
     }
 
@@ -2946,19 +2994,47 @@ impl SyncScope {
             }
         });
 
-        let remaining_hooks = {
+        let (
+            remaining_hooks,
+            error_hooks,
+            observers,
+            compute_observers,
+            flush_observers,
+            pollers,
+            extensions,
+        ) = {
             let mut inner = self.lock();
-            inner.error_hooks.clear();
-            inner.observers.clear();
+            inner.qh = None;
+            inner.qt = None;
+            let error_hooks = core::mem::take(&mut inner.error_hooks);
+            let observers = core::mem::take(&mut inner.observers);
             self.shared
                 .commit_observer_count
                 .store(0, Ordering::Relaxed);
-            inner.compute_observers.clear();
-            inner.flush_observers.clear();
+            let compute_observers = core::mem::take(&mut inner.compute_observers);
+            let flush_observers = core::mem::take(&mut inner.flush_observers);
             inner.keys.clear();
-            inner.pollers.clear();
-            core::mem::take(&mut inner.hooks)
+            let pollers = core::mem::take(&mut inner.pollers);
+            let extensions = core::mem::take(&mut inner.extensions);
+            let remaining_hooks = core::mem::take(&mut inner.hooks);
+            (
+                remaining_hooks,
+                error_hooks,
+                observers,
+                compute_observers,
+                flush_observers,
+                pollers,
+                extensions,
+            )
         };
+        drop((
+            error_hooks,
+            observers,
+            compute_observers,
+            flush_observers,
+            pollers,
+            extensions,
+        ));
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
                 run_sync_unwatch_callback(cleanup);
@@ -2970,16 +3046,22 @@ impl SyncScope {
         let mut inner = self.lock();
         let parent_disposed =
             inner.disposed || parent.is_some_and(|pid| inner.owner(pid).is_none_or(|p| p.disposed));
+        if parent_disposed {
+            return OwnerId {
+                scope_id: inner.scope_id,
+                index: u32::MAX,
+                generation: 0,
+            };
+        }
         let oid = inner.alloc_owner_node(SyncOwnerNode {
-            parent: if parent_disposed { None } else { parent },
+            parent,
             children: Vec::new(),
             nodes: Vec::new(),
             subs: Vec::new(),
             cleanups: Vec::new(),
-            disposed: parent_disposed,
+            disposed: false,
         });
-        if !parent_disposed
-            && let Some(pid) = parent
+        if let Some(pid) = parent
             && let Some(p) = inner.owner_mut(pid)
         {
             p.children.push(oid);
@@ -3191,7 +3273,6 @@ impl SyncScope {
         id: NodeId,
         parent_frame: Option<&EvalFrame<'_>>,
     ) -> Result<(SyncValSlot, u64), CoreError> {
-        const MAX_COMPUTE_RETRIES: usize = 128;
         /// Version reported for a nested result that was computed but not committed.
         const UNCOMMITTED_VERSION: u64 = u64::MAX;
 
@@ -3742,14 +3823,15 @@ impl SyncScope {
                     listener(val.as_any());
                 }
                 Work::PullAndRun(eff_id, link_idx, target, mut target_flags) => {
+                    let mut pull_attempts = 0_usize;
                     let invoke = loop {
+                        let is_user_eff = (target_flags & F_USER_EFFECT) != 0;
+                        let err_source = if is_user_eff {
+                            ErrorSource::Effect
+                        } else {
+                            ErrorSource::Compute
+                        };
                         if (target_flags & (F_DIRTY | F_PENDING)) != 0 {
-                            let is_user_eff = (target_flags & F_USER_EFFECT) != 0;
-                            let err_source = if is_user_eff {
-                                ErrorSource::Effect
-                            } else {
-                                ErrorSource::Compute
-                            };
                             phase.set(err_source);
                             if let Err(err) = self.pull(target, None) {
                                 phase.set(ErrorSource::Effect);
@@ -3778,6 +3860,16 @@ impl SyncScope {
 
                         let next_flags = inner.node(target).map_or(0, |n| n.flags);
                         if (next_flags & (F_DIRTY | F_PENDING)) != 0 {
+                            pull_attempts += 1;
+                            if pull_attempts >= MAX_COMPUTE_RETRIES {
+                                drop(inner);
+                                drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
+                                    || {
+                                        self.notify_error("max_compute_retries", err_source);
+                                    },
+                                )));
+                                break None;
+                            }
                             target_flags = next_flags;
                             drop(inner);
                             continue;
