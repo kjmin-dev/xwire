@@ -110,8 +110,11 @@ zwire/
 ├── rust/          # Rust 1.100 workspace (engine, collections, transactions, protocol, derive macro and facade)
 ├── bridges/wasm/  # Optional wasm-bindgen connection for a Rust scope
 ├── bridges/serde/ # Optional no_std serde serialization bridge for WireValue and StatePatch
+├── apps/docs/     # Astro Starlight documentation website (zwire.studiocyf.app)
+├── apps/preview/  # Live example preview site (preview.zwire.studiocyf.app)
+├── tools/deploy/  # Lockfile-pinned Wrangler tooling for Cloudflare Workers deployment
 ├── examples/      # Native Rust/TS sync, React/WASM order book, and Vue/Solid/Svelte order boards
-├── docs/          # Architecture, API reference, benchmarks, Rust guidelines, releasing
+├── docs/          # Architecture, guides, API reference, benchmarks, Rust guidelines, releasing
 ├── changes/       # Conflict-free changelog fragments
 ├── scripts/       # Monorepo-wide sync-spec, changelog, version-bump, and OIDC publishers
 └── mise.toml      # Pinned runtimes and unified task runner
@@ -119,6 +122,8 @@ zwire/
 
 ## Documentation
 
+- **[Documentation Website](https://zwire.studiocyf.app)** ([live example previews](https://preview.zwire.studiocyf.app)) — guides, interactive demos, API reference, and LLM-ready `/llms.txt` / `/*.md` endpoints
+- **[Why zwire](docs/why-zwire.md)** — design goals, honest trade-offs, and automated verification guarantees
 - [React + Rust WASM order book](examples/wasm-orderbook/README.md) — reserve funds, apply a Rust update and observe the optimistic rebase in the UI.
 - [Order board in Vue, Solid and Svelte](examples/adapter-orders/README.md) — per-scope state, hydration, optimistic actions, Top-K lists and a lazy resource through each adapter.
 - **[ADR-002: Adapter Ergonomics](docs/ADR-002-adapter-ergonomics.md)** — adapter dependency rule, hook conventions and per-flow APIs
@@ -133,14 +138,15 @@ zwire/
 
 ## Development
 
-Runtime versions (`node 26.14.0`, `bun 1.3.11`) are pinned in [`mise.toml`](mise.toml) and Rust `1.100.0` (Edition 2024) in [`rust/rust-toolchain.toml`](rust/rust-toolchain.toml).
+Runtime versions (`node 26.14.0`, `bun 1.3.11`, `pnpm 12.19.0`) are pinned in [`mise.toml`](mise.toml) and Rust `1.100.0` (Edition 2024) in [`rust/rust-toolchain.toml`](rust/rust-toolchain.toml).
 
 ```bash
 mise install
-(cd ts && npm install)
+pnpm install
 
 mise run check          # spec + changelog + TS (oxfmt/oxlint/tsrs) + Rust (fmt/clippy/doc/wasm32)
 mise run build:ts       # build ESM/.d.ts + tsrs/tsc declaration parity + runtime smoke
+mise run check:site     # generate, typecheck, test, and build the Astro Starlight docs site
 mise run test           # TS (Node + Bun) + Rust (unit/integration/conformance/doc) + examples
 ```
 

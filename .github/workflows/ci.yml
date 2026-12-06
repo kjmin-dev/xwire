@@ -40,19 +40,18 @@ jobs:
       - name: Verify pinned runtimes
         run: |
           node -v
-          npm -v
+          pnpm -v
           bun -v
 
       - name: Install dependencies
-        run: |
-          npm ci --ignore-scripts
-          npm --prefix bench ci
+        working-directory: .
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Format, lint, and typecheck (Oxfmt + Oxlint + tsrs)
-        run: npm run check
+        run: pnpm run check
 
       - name: Typecheck benchmark harness (tsrs)
-        run: npm run typecheck:bench
+        run: pnpm run typecheck:bench
 
       - name: Verify tree-shaken bundle budgets (Rolldown + gzip on Node & Bun)
         run: |
@@ -60,20 +59,20 @@ jobs:
           bun ./bench/run_precision_bench.ts --check-bundles
 
       - name: Build ESM and declarations (tsrs)
-        run: npm run build
+        run: pnpm run build
 
       - name: Verify built package exports, declarations, sourcemaps, and tsrs + tsc consumers (Node / Bun)
         run: |
-          npm run verify:dist
-          npm run verify:dist:bun
-          npm run verify:dist:runtime
-          npm run check:docs
+          pnpm run verify:dist
+          pnpm run verify:dist:bun
+          pnpm run verify:dist:runtime
+          pnpm run check:docs
 
       - name: Run tests, fuzz, adapters and conformance (Node / V8)
-        run: npm test
+        run: pnpm test
 
       - name: Run tests, fuzz, adapters and conformance (Bun / JSC)
-        run: npm run test:bun
+        run: pnpm run test:bun
 
       - name: Upload built dist artifacts
         uses: actions/upload-artifact@v7
@@ -91,17 +90,18 @@ jobs:
       fail-fast: false
       matrix:
         node-version: ['20', '22', '24']
-    defaults:
-      run:
-        working-directory: ts
     steps:
       - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+        env:
+          MISE_AUTO_INSTALL: 'false'
+        with:
+          install_args: pnpm
 
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
-          cache: npm
-          cache-dependency-path: ts/package-lock.json
 
       - name: Download built dist artifacts
         uses: actions/download-artifact@v8
@@ -110,10 +110,11 @@ jobs:
           path: ts/packages
 
       - name: Install runtime peer dependencies
-        run: npm ci --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter zwire-ts-workspace
 
       - name: Verify built ESM packages on Node ${{ matrix.node-version }}
-        run: npm run verify:dist:runtime
+        working-directory: ts
+        run: pnpm run verify:dist:runtime
 
   verify-rust:
     name: Verify Rust 1.100 Workspace (zwire)
@@ -210,15 +211,43 @@ jobs:
 
       - name: Exercise the React frontend against compiled Rust WASM
         run: |
-          npm --prefix ts ci --ignore-scripts
-          npm --prefix ts/bench ci
+          pnpm install --frozen-lockfile --ignore-scripts
           rustup target add wasm32-unknown-unknown --toolchain 1.100.0
           mise run test:wasm
 
       - name: Exercise the Vue, Solid and Svelte order boards
         run: |
-          npm --prefix ts run build
+          pnpm --dir ts run build
           mise run test:adapter-examples
+
+      - name: Build and verify live preview site
+        env:
+          DOCS_SITE: https://zwire.studiocyf.app
+        run: |
+          mise run preview:build
+          pnpm --filter @zwire/preview test
+
+  verify-docs-site:
+    name: Verify Documentation Site (Astro Starlight)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MISE_AUTO_INSTALL: 'false'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node pnpm
+
+      - name: Install workspace dependencies
+        run: mise exec -- pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Generate, typecheck, test, and build documentation site
+        env:
+          DOCS_SITE: https://zwire.studiocyf.app
+          PREVIEW_SITE: https://preview.zwire.studiocyf.app
+        run: mise run check:site
 
   verify-cross-platform:
     name: Verify Cross-Platform (${{ matrix.os }})
@@ -233,11 +262,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v7
+      - uses: jdx/mise-action@v5
+        env:
+          MISE_AUTO_INSTALL: 'false'
         with:
-          node-version: '26.14.0'
-          cache: npm
-          cache-dependency-path: ts/package-lock.json
+          install_args: node pnpm
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -250,17 +279,16 @@ jobs:
           node --test ./scripts/changelog.test.ts
 
       - name: Install TypeScript dev dependencies
-        working-directory: ts
-        run: npm ci --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Build, verify dist, and run TypeScript test & conformance suites
         working-directory: ts
         run: |
-          npm run check
-          npm run build
-          npm run verify:dist
-          npm run verify:dist:runtime
-          npm test
+          pnpm run check
+          pnpm run build
+          pnpm run verify:dist
+          pnpm run verify:dist:runtime
+          pnpm test
 
       - name: Run Rust workspace tests and offline packaging check
         working-directory: rust

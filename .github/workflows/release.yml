@@ -78,25 +78,22 @@ jobs:
           cat "$notes"
 
       - name: Install TypeScript dependencies
-        working-directory: ts
-        run: |
-          npm ci --ignore-scripts
-          npm --prefix bench ci
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Verify TypeScript quality, bundles, dist, and tests
         working-directory: ts
         run: |
-          npm run check
-          npm run typecheck:bench
+          pnpm run check
+          pnpm run typecheck:bench
           node ./bench/run_precision_bench.ts --check-bundles
           bun ./bench/run_precision_bench.ts --check-bundles
-          npm run build
-          npm run verify:dist
-          npm run verify:dist:bun
-          npm run verify:dist:runtime
-          npm run check:docs
-          npm test
-          npm run test:bun
+          pnpm run build
+          pnpm run verify:dist
+          pnpm run verify:dist:bun
+          pnpm run verify:dist:runtime
+          pnpm run check:docs
+          pnpm test
+          pnpm run test:bun
 
       - name: Pack npm workspace tarballs
         working-directory: ts

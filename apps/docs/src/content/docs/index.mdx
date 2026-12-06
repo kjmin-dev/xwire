@@ -1,0 +1,65 @@
+---
+title: zwire
+description: Zero-global, zero-dependency transactional reactive state engine for TypeScript (@zwire/*) and Rust (zwire) with rebaseable optimistic layers, O(1) incremental Top-K collections, and an open wire protocol.
+template: splash
+hero:
+  title: Zero-global transactional reactivity across TypeScript and Rust.
+  tagline: Per-request isolated scopes, auto-rebasing optimistic layers, STM drafts, O(1) boundary-pruned Top-K collections, and a canonical RFC-8259 wire protocol—sharing one 3-layer star-topology architecture across @zwire/* and Rust zwire (#![no_std]).
+  actions:
+    - text: Why zwire
+      link: /why-zwire/
+      icon: right-arrow
+    - text: Get started
+      link: /getting-started/
+      variant: secondary
+    - text: API Reference
+      link: /reference/ts-core/
+      variant: minimal
+    - text: Wire Protocol
+      link: /protocol/specification/
+      variant: minimal
+---
+
+import { Card, CardGrid } from "@astrojs/starlight/components";
+import Demo from "../../components/Demo.astro";
+
+Try `zwire`'s rebaseable optimistic layers live below—reserve funds, trigger a concurrent authoritative server push, and watch active layers automatically rebase before atomic zero-flicker `settle()`:
+
+<Demo name="optimistic-rebase" title="Live optimistic rebase demo" />
+
+## Headline Benchmarks (Apple M1)
+
+15-run process-isolated medians in TypeScript ([V8 & JSC benchmarks](/architecture/benchmarks/)) and Rust 1.100 release benches:
+
+| Runtime / Suite | Scenario | Median |
+| :--- | :--- | ---: |
+| **TS — V8 (`Node 26`) / JSC (`Bun 1.3`)** | **B1** Single atom R/W | **`42.7 ns/op`** / **`33.1 ns/op`** |
+| **TS — V8 (`Node 26`)** | **B9a** 50k Collection Initial Build | **`0.51 ms`** / **`406 KB`** |
+| **TS — V8 (`Node 26`)** | **B9b** 50k Random Row Update + Top-50 | **`0.038 µs/upd`** |
+| **Rust 1.100 (`engine_bench`)** | **B1** `Scope` atom set + watched computed | **`80.6 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B3** `SyncScope` 4-thread concurrent R/W | **`624 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B5b** `PureReactiveCollection` 50k upsert + Top-50 | **`171.9 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B5c** `SyncPureReactiveCollection` 50k 4T + Top-50 | **`535.7 ns/op`** |
+
+<CardGrid>
+  <Card title="Zero-Global Scoped Engine" icon="laptop">
+    Every reactive graph lives inside a `ReactiveScope` (TS) or `Scope` / `SyncScope` (Rust). SSR
+    mode silences subscriptions per request, and forward-only unwatched links guarantee immediate GC
+    collection in V8 and JSC.
+  </Card>
+  <Card title="Rebaseable Optimistic Layers & STM" icon="approve-check">
+    Overlapping optimistic intents auto-rebase on concurrent server pushes with zero lost updates,
+    zero-flicker atomic `settle()`, surgical single-layer `revert()`, and read-set verified STM
+    `Draft`s.
+  </Card>
+  <Card title="Exact Incremental Top-K Collections" icon="rocket">
+    2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deterministic key tie-breaking
+    and `O(1)` boundary pruning across `@zwire/core/collections` and `#![no_std]`
+    `zwire-collections`.
+  </Card>
+  <Card title="One Open Wire Protocol Across Languages" icon="document">
+    Canonical RFC-8259 hydration, lossless 64-bit integer transfer, coalesced echo-safe
+    `SyncBridge`, 4 UI adapters (`@zwire/{react,vue,solid,svelte}`), and optional `zwire-wasm` and
+    `zwire-serde` bridges.
+  </Card>
+</CardGrid>

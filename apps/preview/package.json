@@ -1,0 +1,10 @@
+{
+  "name": "@zwire/preview",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "preview": "node scripts/serve.ts",
+    "test": "node --test \"test/*.test.ts\""
+  }
+}

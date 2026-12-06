@@ -14,9 +14,10 @@
 
 - [ ] `mise run check` (`check:spec`, `check:changelog`, `check:ts`, `check:rust`)
 - [ ] `mise run build:ts` (`build`, `verify:dist`, `verify:dist:bun`, `verify:dist:runtime`)
+- [ ] `mise run check:docs` and `mise run check:site`
 - [ ] `mise run test` (`test:ts` on Node & Bun, `test:rust`, `test:examples`)
 
 ### Benchmarks & Packaging
 
-- [ ] `(cd ts && npm run typecheck:bench && node ./bench/run_precision_bench.ts --check-bundles && bun ./bench/run_precision_bench.ts --check-bundles)`
+- [ ] `(cd ts && pnpm run typecheck:bench && node ./bench/run_precision_bench.ts --check-bundles && bun ./bench/run_precision_bench.ts --check-bundles)`
 - [ ] `(cd rust && cargo package --offline --workspace)`

@@ -1,0 +1,63 @@
+---
+title: zwire
+description: TypeScript(@zwire/*)와 Rust(zwire)를 위한 제로 글로벌·제로 의존성 트랜잭션 반응형 상태 엔진 — 자동 리베이스 옵티미스틱 레이어, O(1) 증분 Top-K 컬렉션, 오픈 와이어 프로토콜.
+template: splash
+hero:
+  title: TypeScript와 Rust를 잇는 제로 글로벌 트랜잭션 반응형 엔진.
+  tagline: 요청별 격리 스코프, 동시 서버 푸시에도 자동 리베이스되는 옵티미스틱 레이어, STM Draft, O(1) 경계 가지치기 Top-K 컬렉션, 그리고 RFC-8259 오픈 와이어 프로토콜을 @zwire/*와 Rust zwire(#![no_std])에 동일한 3계층 아키텍처로 구현했습니다.
+  actions:
+    - text: 왜 zwire인가
+      link: /ko/why-zwire/
+      icon: right-arrow
+    - text: 시작하기
+      link: /ko/getting-started/
+      variant: secondary
+    - text: API 레퍼런스
+      link: /reference/ts-core/
+      variant: minimal
+    - text: 와이어 프로토콜
+      link: /protocol/specification/
+      variant: minimal
+---
+
+import { Card, CardGrid } from "@astrojs/starlight/components";
+import Demo from "../../../components/Demo.astro";
+
+아래 인터랙티브 데모에서 `Reserve -$150`을 누른 뒤 `Server Push +$500`을 실행해 보세요. 진행 중인 옵티미스틱 레이어가 최신 서버 상태 위로 **자동 리베이스**되며, `Settle` 시 화면 깜빡임 없이 원자적으로 확정됩니다.
+
+<Demo name="optimistic-rebase" title="옵티미스틱 리베이스 라이브 데모" />
+
+## 핵심 벤치마크 (Apple M1)
+
+TypeScript 15회 프로세스 격리 중앙값([전체 벤치마크](/architecture/benchmarks/)) 및 Rust 1.100 릴리스 측정치:
+
+| 런타임 / 스위트 | 시나리오 | 중앙값 |
+| :--- | :--- | ---: |
+| **TS — V8 (`Node 26`) / JSC (`Bun 1.3`)** | **B1** 단일 Atom R/W | **`42.7 ns/op`** / **`33.1 ns/op`** |
+| **TS — V8 (`Node 26`)** | **B9a** 5만 행 컬렉션 초기 빌드 | **`0.51 ms`** / **`406 KB`** |
+| **TS — V8 (`Node 26`)** | **B9b** 5만 행 랜덤 업데이트 + Top-50 | **`0.038 µs/upd`** |
+| **Rust 1.100 (`engine_bench`)** | **B1** `Scope` atom set + watched computed | **`80.6 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B3** `SyncScope` 4스레드 동시 R/W | **`624 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B5b** `PureReactiveCollection` 5만 행 upsert + Top-50 | **`171.9 ns/op`** |
+| **Rust 1.100 (`engine_bench`)** | **B5c** `SyncPureReactiveCollection` 5만 행 4T + Top-50 | **`535.7 ns/op`** |
+
+<CardGrid>
+  <Card title="제로 글로벌 스코프 엔진" icon="laptop">
+    모듈 전역 가변 상태 없이 모든 그래프가 `ReactiveScope`(TS) 또는 `Scope`/`SyncScope`(Rust)
+    안에 격리됩니다. SSR 모드에서 리스너 누수를 원천 차단하고, 미구독 `computed`는 단방향 링크로
+    즉시 GC 회수됩니다.
+  </Card>
+  <Card title="자동 리베이스 옵티미스틱 레이어 & STM" icon="approve-check">
+    겹쳐 있는 옵티미스틱 의도(intent)가 동시 서버 업데이트 위로 자동 리베이스되어 갱신 유실이
+    없습니다. 무깜빡임 원자적 `settle()`, 단일 레이어 `revert()`, 읽기 집합 검증 STM `Draft`를
+    제공합니다.
+  </Card>
+  <Card title="증분 Top-K 컬렉션" icon="rocket">
+    2레벨 청크 정렬 블록 인덱스(`BLOCK_TARGET = 128`)와 결정적 키 타이브레이킹, `O(1)` Top-K
+    경계 가지치기를 TypeScript와 `#![no_std]` Rust 크레이트 양쪽에서 동일하게 제공합니다.
+  </Card>
+  <Card title="언어를 관통하는 오픈 와이어 프로토콜" icon="document">
+    RFC-8259 하이드레이션, 무손실 64비트 정수 전송, 에코 방지 `SyncBridge`, 4개 UI 어댑터
+    (`@zwire/{react,vue,solid,svelte}`), 선택적 `zwire-wasm`·`zwire-serde` 브릿지를 지원합니다.
+  </Card>
+</CardGrid>

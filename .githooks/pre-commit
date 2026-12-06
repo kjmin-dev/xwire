@@ -18,7 +18,7 @@ if printf '%s\n' "$STAGED" | grep -qE '^(spec/|rust/crates/zwire/tests/conforman
 fi
 
 if printf '%s\n' "$STAGED" | grep -qE '^(ts/|scripts/)'; then
-  (cd ts && run_cmd npm run fmt:check && run_cmd npm run lint)
+  (cd ts && run_cmd pnpm run fmt:check && run_cmd pnpm run lint)
 fi
 
 if printf '%s\n' "$STAGED" | grep -q '^rust/'; then

@@ -1,0 +1,46 @@
+// Converts MDX or generated Starlight Markdown into clean plain Markdown for the `.md` endpoints
+// (`src/pages/[...slug].md.ts`), stripping browser-only demo frames and Astro component tags while
+// keeping fenced code blocks (including `mermaid` diagrams) and tables intact.
+
+/** Whether a Starlight docs entry belongs to the default English locale rather than `/ko/`. */
+export const isEnglishDoc = (id: string): boolean => id !== "ko" && !id.startsWith("ko/");
+
+/**
+ * Live-example iframe written into generated Markdown guides where `<!-- demo: <name> -->` appears.
+ * `data-demo` must remain the first attribute so `scripts/demo-frames.ts` finds it.
+ */
+export const demoFrame = (_: string, name: string): string =>
+  `<div class="demo-embed"><iframe data-demo="${name}" title="${name} interactive demo" src="/demo/${name}/" style="display: block; width: 100%; height: 18rem; border: 0"></iframe></div>`;
+
+export function plainMarkdown(body: string): string {
+  return body
+    .replace(/^import .* from ["'](@astrojs\/starlight\/components|.*\.astro)["'];$/gm, "")
+    .replace(/^\{\/\*.*\*\/\}$/gm, "")
+    .replace(/^\s*<Demo\s+[^/]*\/>$/gm, "")
+    .replace(/^<div class="demo-embed"><iframe data-demo="[^"]*"[^>]*><\/iframe><\/div>$/gm, "")
+    .replace(
+      /<div class="zwire-mermaid" data-mermaid="([^"]*)"><pre class="zwire-mermaid__fallback"><code>[\s\S]*?<\/code><\/pre><\/div>/g,
+      (_, encoded: string) => {
+        const raw = encoded
+          .replaceAll("&quot;", '"')
+          .replaceAll("&lt;", "<")
+          .replaceAll("&gt;", ">")
+          .replaceAll("&amp;", "&");
+        return `\`\`\`mermaid\n${raw}\n\`\`\``;
+      },
+    )
+    .replace(/^<\/?CardGrid>$/gm, "")
+    .replace(/^<Tabs(?:\s+[^>]*)?>$/gm, "")
+    .replace(/^<\/Tabs>$/gm, "")
+    .replace(
+      /^ {2}<TabItem label="([^"]+)"[^>]*>\n([\s\S]*?)\n {2}<\/TabItem>$/gm,
+      (_, label: string, content: string) =>
+        `\n### ${label}\n\n${content.replace(/^ {4}/gm, "")}\n`,
+    )
+    .replace(
+      /^ {2}<Card title="([^"]+)"[^>]*>\n([\s\S]*?)\n {2}<\/Card>$/gm,
+      (_, title: string, content: string) => `\n## ${title}\n\n${content.replace(/^ {4}/gm, "")}\n`,
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}

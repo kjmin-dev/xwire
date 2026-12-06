@@ -317,11 +317,20 @@ function runConsumerSuite(
       fs.symlinkSync(pkg.dir, path.join(scopeDir, pkg.dirName), linkType);
     }
     for (const peer of peerDepsToLink) {
-      fs.symlinkSync(
-        path.join(TS_ROOT_DIR, 'node_modules', peer),
-        path.join(tmpDir, 'node_modules', peer),
-        linkType,
-      );
+      const srcPath = path.join(TS_ROOT_DIR, 'node_modules', peer);
+      const dstPath = path.join(tmpDir, 'node_modules', peer);
+      if (peer.startsWith('@')) {
+        fs.mkdirSync(dstPath, { recursive: true });
+        for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
+          fs.symlinkSync(
+            fs.realpathSync(path.join(srcPath, sub.name)),
+            path.join(dstPath, sub.name),
+            linkType,
+          );
+        }
+      } else {
+        fs.symlinkSync(fs.realpathSync(srcPath), dstPath, linkType);
+      }
     }
 
     const consumerPkg = {

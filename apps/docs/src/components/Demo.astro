@@ -1,0 +1,29 @@
+---
+// Embeds an interactive zwire demo in a theme-synced iframe.
+// `data-demo` must stay the first attribute so `scripts/demo-frames.ts` inlines it on build.
+interface Props {
+  name: string;
+  title: string;
+}
+const { name, title } = Astro.props;
+---
+
+<div class="demo-embed">
+  <iframe data-demo={name} title={title} src={`/demo/${name}/`}></iframe>
+</div>
+
+<style>
+  .demo-embed {
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: 0.75rem;
+    overflow: hidden;
+    margin-block: 1.25rem;
+    background: var(--sl-color-bg-nav);
+  }
+  iframe {
+    display: block;
+    width: 100%;
+    height: 18rem;
+    border: 0;
+  }
+</style>

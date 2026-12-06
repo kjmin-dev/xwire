@@ -80,7 +80,7 @@ function main(): void {
     `Synchronized version ${nextVersion} across ${WORKSPACE_PACKAGES.length} TS packages and ${RUST_CRATE_MANIFESTS.length} Rust crates.`,
   );
   console.log(
-    'Next: refresh ts/package-lock.json (`cd ts && npm install --package-lock-only`) if needed, then run `mise run check`.',
+    'Next: refresh pnpm-lock.yaml (`pnpm install --lockfile-only`) if needed, then run `mise run check`.',
   );
 }
 

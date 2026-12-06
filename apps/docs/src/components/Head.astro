@@ -1,0 +1,39 @@
+---
+import Default from "@astrojs/starlight/components/Head.astro";
+---
+
+<Default {...Astro.props}><slot /></Default>
+<script>
+  const blocks = document.querySelectorAll<HTMLElement>(".zwire-mermaid");
+  if (blocks.length > 0) {
+    const render = async () => {
+      const { default: mermaid } = await import("mermaid");
+      const theme = document.documentElement.dataset.theme === "light" ? "default" : "dark";
+      mermaid.initialize({
+        startOnLoad: false,
+        theme,
+        securityLevel: "strict",
+        fontFamily: "var(--sl-font-mono)",
+      });
+      let idx = 0;
+      for (const el of blocks) {
+        const source = el.dataset.mermaid;
+        if (!source) continue;
+        try {
+          const { svg } = await mermaid.render(`zwire-mermaid-${idx++}-${Date.now()}`, source);
+          el.innerHTML = svg;
+          el.dataset.rendered = "true";
+        } catch {
+          // Keep the readable `<pre>` fallback on render errors.
+        }
+      }
+    };
+    void render();
+    new MutationObserver(() => {
+      void render();
+    }).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+  }
+</script>
