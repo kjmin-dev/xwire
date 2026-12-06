@@ -114,6 +114,7 @@ interface FocusTrieNode {
 interface FocusCacheRoot {
   root: FocusTrieNode;
   size: number;
+  nextPrune: number;
 }
 
 const UNSET = /* @__PURE__ */ Symbol();
@@ -181,10 +182,15 @@ function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
       enforceMaxEntries(m, UNSET);
     };
     if (ev !== 'none' && m._tl > 0) {
-      opts.onWatched = () => clearTimer(m, key);
+      opts.onWatched = () => {
+        if (m._m.get(key) !== atom) return;
+        clearTimer(m, key);
+      };
       opts.onUnwatched = () => {
+        if (m._m.get(key) !== atom) return;
         clearTimer(m, key);
         const id = setTimeout(() => {
+          if (m._m.get(key) !== atom) return;
           m._tm?.delete(key);
           onIdle();
         }, m._tl);
@@ -239,13 +245,19 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   get(key: K): Atom<V> {
-    if (this._la !== undefined && Object.is(this._lk, key)) return this._la;
+    if (this._la !== undefined && Object.is(this._lk, key)) {
+      if (this._tl > 0) clearTimer(this, key);
+      return this._la;
+    }
     let atom = this._m.get(key);
     if (atom === undefined) {
       atom = createMapEntry(this, key);
-    } else if (this._mx > 0) {
-      this._m.delete(key);
-      this._m.set(key, atom);
+    } else {
+      if (this._tl > 0) clearTimer(this, key);
+      if (this._mx > 0) {
+        this._m.delete(key);
+        this._m.set(key, atom);
+      }
     }
     this._lk = key;
     this._la = atom;
@@ -471,12 +483,13 @@ export function focus<T extends object, V = unknown>(
       return node.sig as LensSignal<T, V>;
     }
   } else {
-    cache = { root: { sig: undefined, ch: undefined }, size: 0 };
+    cache = { root: { sig: undefined, ch: undefined }, size: 0, nextPrune: MAX_FOCUS_CACHE };
     FOCUS_CACHE.set(root, cache);
   }
 
-  if (cache.size >= MAX_FOCUS_CACHE) {
+  if (cache.size >= cache.nextPrune) {
     pruneFocusTrie(cache.root, cache);
+    cache.nextPrune = Math.max(MAX_FOCUS_CACHE, cache.size * 2);
   }
 
   let node = cache.root;

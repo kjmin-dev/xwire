@@ -4,6 +4,7 @@ import {
   isNotReady,
   registerScopeCleanup,
   resolveScope,
+  runDetached,
   runUntracked,
 } from '../core/internal.ts';
 import type {
@@ -117,13 +118,19 @@ export function resource<T>(
       return;
     }
 
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) {
+      void Promise.resolve(promise).catch(() => {});
+      return;
+    }
     state.setValue(
       previous
         ? { status: 'refreshing', value: previous.value }
         : { status: 'pending', promise: suspended },
     );
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) {
+      void Promise.resolve(promise).catch(() => {});
+      return;
+    }
 
     void publish(promise, controller.signal, wake);
   }
@@ -133,7 +140,7 @@ export function resource<T>(
     started = true;
     try {
       if (scope.mode === 'ssr') runUntracked(scope, start);
-      else stop = effect(start, { scope });
+      else stop = runDetached(scope, () => effect(start, { scope }));
     } catch (error) {
       dispose();
       throw error;
@@ -147,7 +154,7 @@ export function resource<T>(
       return;
     }
     if (scope.mode === 'ssr') runUntracked(scope, start);
-    else if (stop === undefined) stop = effect(start, { scope });
+    else if (stop === undefined) stop = runDetached(scope, () => effect(start, { scope }));
     else reload.set((n) => n + 1);
   }
 
@@ -184,7 +191,7 @@ export function resource<T>(
   if (!isLazy) {
     try {
       if (scope.mode === 'ssr') runUntracked(scope, start);
-      else stop = effect(start, { scope });
+      else stop = runDetached(scope, () => effect(start, { scope }));
     } catch (error) {
       dispose();
       throw error;
@@ -205,7 +212,12 @@ export function resource<T>(
         },
         subscribe(listener: Subscriber<ResourceState<T>>): Unsubscribe {
           const unsub = state.subscribe(listener);
-          activate();
+          try {
+            activate();
+          } catch (err) {
+            unsub();
+            throw err;
+          }
           return unsub;
         },
       }
@@ -291,8 +303,11 @@ export function resolve<T>(fn: () => T, scope?: ReactiveScope): Promise<T> {
     }
 
     if (sc.mode === 'ssr') {
+      unregScope = registerScopeCleanup(sc, () => {
+        finish(false, new Error('Scope disposed'));
+      });
       const runSsr = (): void => {
-        if (settled) return;
+        if (settled || sc.disposed) return;
         try {
           finish(true, runUntracked(sc, fn));
         } catch (err) {
@@ -333,7 +348,7 @@ export function resolve<T>(fn: () => T, scope?: ReactiveScope): Promise<T> {
     unregScope = registerScopeCleanup(sc, () => {
       finish(false, new Error('Scope disposed'));
     });
-    stop = effect(run, { scope: sc });
+    stop = runDetached(sc, () => effect(run, { scope: sc }));
     if (settled) cleanup();
   });
 }

@@ -20,7 +20,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     thread::{self, ThreadId},
 };
-use zwire_core::internal::{SyncCommitEvent, SyncVal};
+use zwire_core::internal::{SyncCommitEvent, SyncVal, sync_publish_external_versioned};
 use zwire_core::{
     ErrorSource, NodeId, SyncAtom, SyncCleanupFn, SyncHookGuard, SyncScope, SyncSignal,
 };
@@ -55,7 +55,7 @@ fn apply(scope: &SyncScope, values: &[(NodeId, SyncVal)]) {
                 changes.push(change);
             }
         }
-        if matches!(scope.publish_atoms(&changes, &[], true), Ok(None)) {
+        if !matches!(scope.publish_atoms(&changes, &[], true), Ok(Some(_))) {
             return;
         }
     }
@@ -74,7 +74,9 @@ pub fn register_sync_hydratable<T: WireCodec + Send + Sync + 'static>(
         if scope.register_atom_key(atom, key.clone()).is_err() {
             return;
         }
-        state.codecs.retain(|id, _| scope.contains_node(*id));
+        if state.codecs.len() >= 64 {
+            state.codecs.retain(|id, _| scope.contains_node(*id));
+        }
         state.codecs.insert(
             atom.id(),
             Codec {
@@ -162,6 +164,10 @@ pub fn sync_dehydrate_json(scope: &SyncScope) -> String {
 
 /// Applies registered keys in one atomic commit, buffering unknown keys until registration.
 pub fn sync_hydrate(scope: &SyncScope, state: HydratedState) {
+    sync_hydrate_ordered(scope, state.into_iter().collect());
+}
+
+fn sync_hydrate_ordered(scope: &SyncScope, state: Vec<(String, WireValue)>) {
     let reg = registry(scope);
     let entries: Vec<_> = {
         let mut registry = lock(&reg);
@@ -169,8 +175,9 @@ pub fn sync_hydrate(scope: &SyncScope, state: HydratedState) {
             .into_iter()
             .filter_map(|(key, wire)| {
                 if let Some(id) = scope.keyed_atom(&key)
-                    && let Some(codec) = registry.codecs.get(&id)
+                    && let Some(codec) = registry.codecs.get(&id).copied()
                 {
+                    registry.pending.remove(&key);
                     Some((key, id, wire, codec.decode))
                 } else {
                     registry.pending.insert(key, wire);
@@ -235,13 +242,23 @@ pub fn from_sync_external_source<T: PartialEq + Send + Sync + 'static, S: SyncEx
     let atom = scope.atom(source.get_snapshot());
     let weak = scope.downgrade();
     let pull_source = Arc::downgrade(&source);
-    let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+    let seq = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(AtomicU64::new(0));
+    let refresh: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |quiet| {
         if let (Some(scope), Some(source)) = (weak.upgrade(), pull_source.upgrade()) {
-            scope.update(atom, |_| source.get_snapshot());
+            let ver = seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let _ = sync_publish_external_versioned(
+                &scope,
+                atom,
+                &gate,
+                ver,
+                source.get_snapshot(),
+                quiet,
+            );
         }
     });
     let poll = Arc::clone(&refresh);
-    scope.set_external_poller(atom, move || poll());
+    scope.set_external_poller(atom, move || poll(true));
     scope
         .on_watched(atom, move || {
             let active = Arc::new(AtomicBool::new(true));
@@ -253,10 +270,10 @@ pub fn from_sync_external_source<T: PartialEq + Send + Sync + 'static, S: SyncEx
             };
             lease.cleanup = Some(source.subscribe(Arc::new(move || {
                 if gate.load(Ordering::Acquire) {
-                    notify();
+                    notify(false);
                 }
             })));
-            refresh();
+            refresh(true);
             Some(Box::new(move || drop(lease)))
         })
         .detach();
@@ -275,7 +292,7 @@ pub trait ThreadSyncAdapter: Send + Sync + 'static {
 struct History {
     sent: VecDeque<String>,
     received: VecDeque<String>,
-    inbound: VecDeque<(BTreeSet<String>, HydratedState)>,
+    inbound: VecDeque<(BTreeSet<String>, Vec<(String, WireValue)>)>,
     applying: bool,
 }
 
@@ -447,7 +464,7 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
                 let mut state = lock(&history);
                 let History { sent, received, .. } = &mut *state;
                 let accepted = accept_transactions(received, sent, patches);
-                let writes: HydratedState = patches
+                let writes: Vec<(String, WireValue)> = patches
                     .iter()
                     .filter(|p| accepted.contains(&p.tx_id))
                     .map(|p| (p.key.clone(), p.value.clone()))
@@ -477,7 +494,7 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
                 }
                 if let Err(payload) =
                     std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                        sync_hydrate(&sc, batch);
+                        sync_hydrate_ordered(&sc, batch);
                     }))
                 {
                     lock(&history).received.retain(|id| !accepted.contains(id));

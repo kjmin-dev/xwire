@@ -69,10 +69,16 @@ impl Serializer for WireSerializer {
     }
 
     fn serialize_f32(self, v: f32) -> Result<WireValue, SerdeWireError> {
+        if !v.is_finite() {
+            return Err(ser::Error::custom("non-finite float cannot be serialized"));
+        }
         Ok(v.to_wire())
     }
 
     fn serialize_f64(self, v: f64) -> Result<WireValue, SerdeWireError> {
+        if !v.is_finite() {
+            return Err(ser::Error::custom("non-finite float cannot be serialized"));
+        }
         Ok(v.to_wire())
     }
 

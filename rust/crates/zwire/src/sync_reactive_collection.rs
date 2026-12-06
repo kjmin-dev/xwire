@@ -392,20 +392,22 @@ where
                 + 1;
             (out, rev, collect_dirty_watched(&mut state))
         };
-        for (view, version, rows) in dirty {
-            view.publish(&self.scope, version, rows, false);
-        }
-        let clock = &self.inner.clock;
-        let observed = self.scope.has_commit_observers();
-        if observed || clock.watchers.load(AtomicOrdering::SeqCst) > 0 {
-            let advanced = clock.publish(&self.scope, rev, false);
-            if observed && !advanced {
-                // A racing writer already published a newer revision, which also invalidates
-                // every window for this write. Re-commit that revision unchanged so commit
-                // observers still receive exactly one revision event per write.
-                self.scope.update(self.inner.rev, |current| *current);
+        self.scope.batch(|| {
+            for (view, version, rows) in dirty {
+                view.publish(&self.scope, version, rows, false);
             }
-        }
+            let clock = &self.inner.clock;
+            let observed = self.scope.has_commit_observers();
+            if observed || clock.watchers.load(AtomicOrdering::SeqCst) > 0 {
+                let advanced = clock.publish(&self.scope, rev, false);
+                if observed && !advanced {
+                    // A racing writer already published a newer revision, which also invalidates
+                    // every window for this write. Re-commit that revision unchanged so commit
+                    // observers still receive exactly one revision event per write.
+                    self.scope.update(self.inner.rev, |current| *current);
+                }
+            }
+        });
         Some(out)
     }
 }

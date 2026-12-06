@@ -42,6 +42,7 @@ All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime 
 | `createScope` | `createScope(options?: ScopeOptions): ReactiveScope` | Creates an isolated reactive graph (`mode: 'client' \| 'ssr'`, optional `scheduler`). In `'ssr'` mode, subscriptions and effects are silent no-ops and never retain listeners. |
 | `createChildScope` | `createChildScope(parent, options?): ReactiveScope` | Creates an isolated graph that inherits the parent mode and scheduler by default. Disposing the parent disposes all descendants. Disposing a child early detaches it from its parent. |
 | `disposeScope` | `disposeScope(scope: ReactiveScope): void` | Disposes `scope`, tears down all active subscriptions, effects, owners, and registered cleanups, and marks `scope.disposed = true`. |
+| `onScopeDispose` | `onScopeDispose(fn: CleanupFn, scope?: ReactiveScope): Unsubscribe` | Registers a LIFO teardown callback on `scope` (runs immediately if already disposed). Returns an unsubscribe handle to detach early. |
 | `flush` | `flush(scope?: ReactiveScope): void` | Synchronously drains pending scheduled effects and flush hooks on `scope` (defaults to `defaultScope`). |
 | `defaultScope` | `const defaultScope: ReactiveScope` | Ambient client-mode scope used by top-level helpers when no `scope` option is provided. |
 
@@ -126,7 +127,7 @@ Generalized 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deter
 | `col.topK` | `col.topK(k: number, options?: TopKOptions<T>): Computed<readonly T[]>` | Returns a first-class reactive `Computed<readonly T[]>` signal updated once per batch (`F_EXTERNAL`-aware, safe inside `computed()` and `createDraft()`). |
 | `col.getTopK` / `col.subscribeTopK` | `getTopK(k, opts?)` / `subscribeTopK(k, listener, opts?)` | Imperative snapshot read and direct subscription helper. |
 | `createQueryCollection` | `createQueryCollection(options): QueryCollection<T, K>` | Extends the incremental index with reactive `range(offset, limit)`, snapshot `getRange(offset, limit)`, sorted iteration, `sizeSignal`, `indexedSizeSignal`, and `O(1)` per-key `getSignal(id)` and `hasSignal(id)`. |
-| `createTransactionalCollection` | `createTransactionalCollection(options): TransactionalCollection<T, K>` | Provides `get`, `size`, `range`, `getRange` and row mutations. Pass an optimistic layer as the last argument of `upsert`, `update` or `delete` to record replayable edits. Ordinary mutations inside `draft.run` stay isolated until commit. |
+| `createTransactionalCollection` | `createTransactionalCollection(options): TransactionalCollection<T, K>` | Full query parity (`get`, `has`, `size`, `indexedSize`, `topK`, `getTopK`, `range`, `getRange`, `getSignal`, `hasSignal`, `sizeSignal`, `indexedSizeSignal`, `setFilter`, `setCompare`) plus transactional mutations (`upsert`, `upsertMany`, `update`, `delete`, `clear`). Pass an optimistic layer as the last argument to record replayable edits; mutations inside `draft.run` stay isolated until commit. |
 
 Queries apply the collection filter and optional per-window filter before counting the offset.
 `setFilter(predicate?)` and `setCompare(compare)` on a query collection rebuild its index and refresh live queries.
@@ -264,7 +265,7 @@ Each adapter's `/tx` subpath imports `@zwire/core/tx`, so the hooks take no fact
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `useOptimisticLayer` | `useOptimisticLayer(options?): { active, update, settle, revert }` | One component-held optimistic layer. The first `update(signal, updater)` opens it and `active` stays true until `settle(serverUpdate?)` or `revert()`; the next `update` opens a new layer. With no layer open, `settle(serverUpdate)` still runs `serverUpdate` in a batch. Unmounting reverts an open layer, after which `update` throws. The handle can be passed as the layer argument of `TransactionalCollection` mutations. |
-| `useOptimisticAction` | `useOptimisticAction(fn: (tx, ...args) => Promise<R> \| R, options?): { run, runAsync, pending, error, reset }` | Wraps `runOptimistic`: one layer per call, reverted on rejection or abort and settled atomically with `options.settle(result)` on success. `run(...args)` never throws and reports failures through `error`; `runAsync(...args)` returns the promise. `options.concurrency` is `'parallel'` (default, independent layers rebased in creation order), `'latest'` (a new call aborts those in flight) or `'drop'` (calls made while one is in flight join it). Calls keep running after unmount unless `options.abortOnUnmount` is set; disposing the scope always aborts. Aborts are not recorded as `error`. |
+| `useOptimisticAction` | `useOptimisticAction(fn: (tx, ...args) => Promise<R> \| R, options?): { run, runAsync, pending, pendingCount, error, abort, reset }` | Wraps `runOptimistic`: one layer per call, reverted on rejection or abort and settled atomically with `options.settle(result)` on success. `run(...args)` never throws and reports failures through `error`; `runAsync(...args)` returns the promise; `abort()` cancels all in-flight calls and `pendingCount` tracks active count. `options.concurrency` is `'parallel'` (default, independent layers rebased in creation order), `'latest'` (a new call aborts those in flight) or `'drop'` (calls made while one is in flight join it). Calls keep running after unmount unless `options.abortOnUnmount` is set; disposing the scope always aborts. Aborts are not recorded as `error`. |
 | `useDraft` | `useDraft(options?: { base?, scope? }): { open, get, set, run, commit, discard }` | One component-held STM draft. `set` and `run` open it; `get(signal)` reads the draft while one is open and the live value otherwise, and is reactive to draft changes. `commit(options?)` and `discard()` close it, and unmounting discards an open draft. |
 
 ### 7.6 Collection hooks (`@zwire/<fw>/collections`)
@@ -273,10 +274,12 @@ Parameters are structural, so the hooks accept any collection exposing the match
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `useCollectionTopK` | `useCollectionTopK(collection, k, options?: { filter?, scope? })` | The first `k` rows in sort order (`Collection`, `QueryCollection`). |
+| `useCollectionTopK` | `useCollectionTopK(collection, k, options?: { filter?, scope? })` | The first `k` rows in sort order (`Collection`, `QueryCollection`, `TransactionalCollection`). |
 | `useCollectionRange` | `useCollectionRange(collection, offset, limit, options?: { filter?, scope? })` | The window of `limit` rows starting at `offset` (`QueryCollection`, `TransactionalCollection`). |
-| `useCollectionItem` | `useCollectionItem(collection, id, options?)` | One row by id, updating only when that row changes (`QueryCollection`). |
-| `useCollectionSize` | `useCollectionSize(collection, options?)` | The number of rows (`QueryCollection`). |
+| `useCollectionItem` | `useCollectionItem(collection, id, options?)` | One row by id, updating only when that row changes (`QueryCollection`, `TransactionalCollection`). |
+| `useCollectionHas` | `useCollectionHas(collection, id, options?)` | Whether a row with `id` exists (`QueryCollection`, `TransactionalCollection`). |
+| `useCollectionSize` | `useCollectionSize(collection, options?)` | The number of rows (`QueryCollection`, `TransactionalCollection`). |
+| `useCollectionIndexedSize` | `useCollectionIndexedSize(collection, options?)` | The number of rows matching the collection's index filter (`QueryCollection`, `TransactionalCollection`). |
 
 ### 7.7 Resource hooks (`@zwire/<fw>/resource`)
 
@@ -291,7 +294,7 @@ The hooks read an existing `Resource<T>`; create it in a `scoped()` definition o
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `useHydrate` | `useHydrate(state: HydratedState \| undefined, options?): void` | Applies `hydrate(scope, state)` synchronously, before descendants read, and at most once per `(scope, state object)` pair. React applies the state present on the first render during that render and a later `state` object after commit. Vue accepts a ref or getter and Solid an accessor to apply later snapshots as they arrive. |
+| `useHydrate` | `useHydrate(state: HydratedState \| undefined, options?): void` | Applies `hydrate(scope, state)` synchronously, before descendants read, and at most once per `(scope, state object)` pair. React applies the state present on the first render during that render and a later `state` object after commit. Vue accepts a ref or getter, Solid an accessor, and Svelte a value or getter. |
 | `HydrationBoundary` | `<HydrationBoundary state={state}>{children}</HydrationBoundary>` | React, Vue and Solid. Hydrates the scope provided by the enclosing `ScopeProvider`, for use when the provider and the hydration call share a component. In Svelte call `useHydrate(state, { scope: provideScope() })` instead. |
 
 ---
@@ -369,6 +372,7 @@ With the facade's `sync` and `collections` features, `SyncReactiveCollection::ne
 - **`PureReactiveCollection<T, K, S, IdFn, SkFn, Flt = AcceptAll>`:** High-frequency reactive collection backed directly by `KeyedCollection` for pure non-reentrant `id`, `sort_key`, and `filter` closures (`new`, `with_filter`, `from_parts`, `upsert`, `upsert_many`, `delete`, `clear`, `get`, `contains_key`, `len`, `is_empty`, `indexed_len`, `get_top_k`, `top_k_signal`, `dispose_top_k_signal`), releasing internal borrows before notifying `Scope`.
 - **Stores & Projections (`zwire::store`, `#[derive(ReactiveStore)]` under `derive` feature):** `#[derive(ReactiveStore)]` generates per-field `Atom<Field>` store structs (`new`, `snapshot`, `patch`, supporting `#[store(crate = ...)]`); `MapStore<K, V>` provides lazy per-key `Atom<Option<V>>` with `on_unwatched` pruning; `projection(&scope, initial, |cx, draft| ...)` provides mutable-draft incremental derived signals.
 - **Executor-Agnostic `#![no_std]` Async Resources (`zwire::resource`):** `Resource<T, E, K>` and `ResourceState<T, E>` (`Pending`, `Refreshing(T)`, `Ready(T)`, `Error { error, previous }`, `Disposed`) with monotonic generation stale-response rejection (`refetch`, `mutate`, `latest`, `is_pending`, `load`, `drive`).
+- **Optional WASM Bridge (`bridges/wasm`, `zwire-wasm`):** `WireScope::connect(&scope, peer)` exposes `snapshot()`, `apply_patches` (`applyPatches`), `take_patch_batch` (`takePatchBatch`), `peek_patch_batch` (`peekPatchBatch`), `drop_patch_batch` (`dropPatchBatch`), and `disconnect()` over `wasm-bindgen`.
 - **`zwire::prelude::*`:** Ergonomic re-export of all enabled crates' primary types and functions.
 
 ---
