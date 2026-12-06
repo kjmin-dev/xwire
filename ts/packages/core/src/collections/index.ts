@@ -373,10 +373,17 @@ function populateBulk<T, K>(col: CollectionImpl<T, K>, items: Iterable<T>): void
   buildBulkIndex(col, indexed);
 }
 
-function replaceSameId<T, K>(col: CollectionImpl<T, K>, id: K, prev: T, next: T): void {
-  const fl = col._fl;
-  const oldIn = fl === undefined || fl(prev);
-  const newIn = fl === undefined || fl(next);
+const UNSET = /* @__PURE__ */ Symbol();
+type BatchOp<T, K> = [K, T | typeof UNSET, T | typeof UNSET, boolean, boolean];
+
+function replaceSameIdRaw<T, K>(
+  col: CollectionImpl<T, K>,
+  id: K,
+  prev: T,
+  next: T,
+  oldIn: boolean,
+  newIn: boolean,
+): void {
   if (oldIn && newIn) {
     let bi = findBlock(col, prev);
     const block = col._bs[bi]!;
@@ -403,7 +410,66 @@ function replaceSameId<T, K>(col: CollectionImpl<T, K>, id: K, prev: T, next: T)
     indexInsert(col, next);
   }
   col._by.set(id, next);
-  col._publish(false, prev, next, oldIn, newIn);
+}
+
+function applyBatch<T, K>(
+  col: CollectionImpl<T, K>,
+  items: readonly T[],
+  revision: number,
+  removeId: K | typeof UNSET = UNSET,
+): void {
+  const by = col._by;
+  const fl = col._fl;
+  const prep: [K, T, boolean][] = [];
+  for (const item of items) prep.push([col._gid(item), item, fl === undefined || fl(item)]);
+  if (col._ver !== revision) throw new Error('Collection changed');
+  const log: BatchOp<T, K>[] = [];
+  try {
+    if (removeId !== UNSET && by.has(removeId)) {
+      const prev = by.get(removeId) as T;
+      const oldIn = fl === undefined || fl(prev);
+      if (oldIn) indexRemove(col, prev);
+      by.delete(removeId);
+      log.push([removeId, prev, UNSET, oldIn, false]);
+    }
+    for (const [id, item, newIn] of prep) {
+      const has = by.has(id);
+      const prev = has ? (by.get(id) as T) : UNSET;
+      if (has && Object.is(prev, item)) continue;
+      const oldIn = has && (fl === undefined || fl(prev as T));
+      if (!has) {
+        if (newIn) indexInsert(col, item);
+        by.set(id, item);
+      } else {
+        replaceSameIdRaw(col, id, prev as T, item, oldIn, newIn);
+      }
+      log.push([id, prev, item, oldIn, newIn]);
+    }
+  } catch (err) {
+    for (let i = log.length - 1; i >= 0; i--) {
+      const [id, prev, next, oldIn, newIn] = log[i]!;
+      if (prev === UNSET) {
+        if (newIn) indexRemove(col, next as T);
+        by.delete(id);
+      } else if (next === UNSET) {
+        if (oldIn) indexInsert(col, prev);
+        by.set(id, prev);
+      } else {
+        replaceSameIdRaw(col, id, next, prev, newIn, oldIn);
+      }
+    }
+    throw err;
+  }
+  if (removeId !== UNSET && col._ko !== undefined) col._ko.delete(removeId);
+  if (log.length > 0) col._publishBatch(log);
+}
+
+function replaceSameId<T, K>(col: CollectionImpl<T, K>, id: K, prev: T, next: T): void {
+  const fl = col._fl;
+  const oldIn = fl === undefined || fl(prev);
+  const newIn = fl === undefined || fl(next);
+  replaceSameIdRaw(col, id, prev, next, oldIn, newIn);
+  col._publish(false, prev, next, oldIn, newIn, id);
 }
 
 class TopKSignal<T, K> extends AtomNode<readonly T[]> {
@@ -499,10 +565,28 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     }
   }
 
-  _publish(all: boolean, old?: T, next?: T, oldIn = false, newIn = false): void {
+  _publish(all: boolean, old?: T, next?: T, oldIn = false, newIn = false, _key?: K): void {
     this._ver++;
     if (all) notifyAll(this);
     else if ((oldIn || newIn) && this._wv.size > 0) notifyDelta(this, old, next, oldIn, newIn);
+  }
+
+  _publishBatch(deltas: readonly BatchOp<T, K>[]): void {
+    this._ver++;
+    if (this._wv.size === 0) return;
+    this._sc.batch(() => {
+      for (const [, old, next, oldIn, newIn] of deltas) {
+        if (oldIn || newIn) {
+          notifyDelta(
+            this,
+            old === UNSET ? undefined : old,
+            next === UNSET ? undefined : next,
+            oldIn,
+            newIn,
+          );
+        }
+      }
+    });
   }
 
   get size(): number {
@@ -534,7 +618,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       const newIn = fl === undefined || fl(item);
       if (newIn) indexInsert(this, item);
       by.set(id, item);
-      this._publish(false, undefined, item, false, newIn);
+      this._publish(false, undefined, item, false, newIn, id);
       return;
     }
     if (Object.is(prev, item)) return;
@@ -553,32 +637,23 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       this.upsert(arr[0]!);
       return;
     }
-    const stage = this.stageIndex();
     const revision = this._ver;
-    if (stage._by.size === 0) {
+    const by = this._by;
+    if (by.size === 0 || (len > 32 && len * 4 > by.size)) {
+      const stage = new CollectionImpl<T, K>({
+        scope: this._sc,
+        getId: this._gid,
+        compare: this._cmp,
+        filter: this._fl,
+      });
+      if (by.size > 0) stage._by = new Map(by);
+      stage._ko = this._ko && new Map(this._ko);
+      stage._ks = this._ks;
       populateBulk(stage, arr);
-    } else {
-      for (const item of arr) stage.upsert(item);
-      if (!stage._ver) return;
+      this.commitIndex(stage, revision);
+      return;
     }
-    this.commitIndex(stage, revision);
-  }
-
-  /** Stage multi-step changes so user callbacks cannot leave the live map and index out of sync. */
-  private stageIndex(): CollectionImpl<T, K> {
-    const stage = new CollectionImpl<T, K>({
-      scope: this._sc,
-      getId: this._gid,
-      compare: this._cmp,
-      filter: this._fl,
-    });
-    stage._by = new Map(this._by);
-    stage._bs = this._bs.map((block) => block.slice());
-    stage._hs = this._hs.slice();
-    stage._in = this._in;
-    stage._ko = this._ko && new Map(this._ko);
-    stage._ks = this._ks;
-    return stage;
+    applyBatch(this, arr, revision);
   }
 
   protected commitIndex(stage: CollectionImpl<T, K>, revision: number): void {
@@ -606,10 +681,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     if (Object.is(id, nextId)) {
       replaceSameId(this, id, prev, next);
     } else {
-      const stage = this.stageIndex();
-      stage.delete(id);
-      stage.upsert(next);
-      this.commitIndex(stage, revision);
+      applyBatch(this, [next], revision, id);
     }
     return true;
   }
@@ -621,7 +693,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     const oldIn = this._fl === undefined || this._fl(prev);
     if (oldIn) indexRemove(this, prev);
     by.delete(id);
-    this._publish(false, prev, undefined, oldIn, false);
+    this._publish(false, prev, undefined, oldIn, false, id);
     if (this._ko !== undefined) this._ko.delete(id);
     return true;
   }
@@ -697,18 +769,81 @@ export function createCollection<T, K = number>(
 
 class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCollection<T, K> {
   declare _revision?: AtomNode<number>;
+  declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
   private sizeView?: Computed<number>;
   private indexedSizeView?: Computed<number>;
 
-  override _publish(all: boolean, old?: T, next?: T, oldIn = false, newIn = false): void {
+  private _keyAtom(id: K): AtomNode<number> {
+    let map = this._ksMap;
+    const hit = map?.get(id)?.deref();
+    if (hit !== undefined) return hit;
+    if (map === undefined) {
+      map = new Map();
+      this._ksMap = map;
+    } else if (map.size >= 128) {
+      for (const [k, ref] of map) {
+        if (ref.deref() === undefined) map.delete(k);
+      }
+    }
+    const atom = this._sc.atom(0);
+    map.set(id, new WeakRef(atom));
+    return atom;
+  }
+
+  private _bumpKey(id: K): void {
+    const map = this._ksMap;
+    if (map === undefined) return;
+    const ref = map.get(id);
+    if (ref === undefined) return;
+    const atom = ref.deref();
+    if (atom !== undefined) emitAtom(atom, atom._val + 1);
+    else map.delete(id);
+  }
+
+  private _bumpAllKeys(): void {
+    const map = this._ksMap;
+    if (map === undefined || map.size === 0) return;
+    for (const [k, ref] of map) {
+      const atom = ref.deref();
+      if (atom !== undefined) emitAtom(atom, atom._val + 1);
+      else map.delete(k);
+    }
+  }
+
+  override _publish(all: boolean, old?: T, next?: T, oldIn = false, newIn = false, key?: K): void {
     const revision = this._revision;
-    if (!revision) {
-      super._publish(all, old, next, oldIn, newIn);
+    const hasKeys = this._ksMap !== undefined && this._ksMap.size > 0;
+    if (!revision && !hasKeys) {
+      super._publish(all, old, next, oldIn, newIn, key);
       return;
     }
     this._sc.batch(() => {
-      emitAtom(revision, this._ver + 1);
-      super._publish(all, old, next, oldIn, newIn);
+      if (revision) emitAtom(revision, this._ver + 1);
+      if (hasKeys) {
+        if (all) this._bumpAllKeys();
+        else if (key !== undefined) this._bumpKey(key);
+        else {
+          if (old !== undefined) this._bumpKey(this._gid(old));
+          if (next !== undefined) this._bumpKey(this._gid(next));
+        }
+      }
+      super._publish(all, old, next, oldIn, newIn, key);
+    });
+  }
+
+  override _publishBatch(deltas: readonly BatchOp<T, K>[]): void {
+    const revision = this._revision;
+    const hasKeys = this._ksMap !== undefined && this._ksMap.size > 0;
+    if (!revision && !hasKeys) {
+      super._publishBatch(deltas);
+      return;
+    }
+    this._sc.batch(() => {
+      if (revision) emitAtom(revision, this._ver + 1);
+      if (hasKeys) {
+        for (const [id] of deltas) this._bumpKey(id);
+      }
+      super._publishBatch(deltas);
     });
   }
 
@@ -732,11 +867,17 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   }
 
   getSignal(id: K): Computed<T | undefined> {
-    return this.query(() => this.get(id));
+    return this._sc.computed(() => {
+      this._keyAtom(id).get();
+      return this.get(id);
+    });
   }
 
   hasSignal(id: K): Computed<boolean> {
-    return this.query(() => this.has(id));
+    return this._sc.computed(() => {
+      this._keyAtom(id).get();
+      return this.has(id);
+    });
   }
 
   range(offset: number, limit: number, options?: TopKOptions<T>): Computed<readonly T[]> {

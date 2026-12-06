@@ -429,7 +429,7 @@ impl SyncScope {
             effective: Arc::clone(&a.val),
             version: n.version,
             overlay: a.overlay.clone(),
-            eq: Arc::clone(&a.eq),
+            eq: a.eq.clone(),
         })
     }
 

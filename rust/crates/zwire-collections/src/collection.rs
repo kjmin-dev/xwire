@@ -235,9 +235,30 @@ where
                 if order == Ordering::Equal {
                     self.replace_entry_value(slot, item);
                 } else {
-                    self.index_remove(slot);
+                    let bi = self.find_block(slot);
+                    let old_pos = self.lower_bound(&self.blocks[bi], slot);
                     self.replace_entry_value(slot, item);
-                    self.index_insert(slot);
+                    let fits_left = bi == 0
+                        || self.total_cmp_slots(
+                            *self.blocks[bi - 1].last().expect("non-empty block"),
+                            slot,
+                        ) == Ordering::Less;
+                    let fits_right = bi + 1 == self.blocks.len()
+                        || self.total_cmp_slots(slot, self.heads[bi + 1]) == Ordering::Less;
+                    if fits_left && fits_right {
+                        if order == Ordering::Greater {
+                            let new_pos = self.lower_bound(&self.blocks[bi][..old_pos], slot);
+                            self.blocks[bi][new_pos..=old_pos].rotate_right(1);
+                        } else {
+                            let rel = self.lower_bound(&self.blocks[bi][old_pos + 1..], slot);
+                            let new_pos = old_pos + rel;
+                            self.blocks[bi][old_pos..=new_pos].rotate_left(1);
+                        }
+                        self.heads[bi] = self.blocks[bi][0];
+                    } else {
+                        self.remove_at(bi, old_pos);
+                        self.index_insert(slot);
+                    }
                 }
             } else if old_in {
                 self.index_remove(slot);
@@ -314,7 +335,7 @@ where
             return;
         }
 
-        let mut idx_changed = false;
+        let mut all_dirty = self.views.iter().flatten().all(|v| v.dirty || v.k == 0);
         for item in core::iter::once(first)
             .chain(core::iter::once(second))
             .chain(iter)
@@ -323,22 +344,36 @@ where
             if let Some(&slot) = self.by_id.get(&id) {
                 let old_in = self.filter.matches(&self.entry(slot).value);
                 let new_in = self.filter.matches(&item);
-                let same_order = old_in
-                    && new_in
-                    && (self.cmp)(&self.entry(slot).value, &item) == Ordering::Equal;
-                if same_order {
-                    self.replace_entry_value(slot, item);
-                    idx_changed = true;
+                let order = if old_in && new_in {
+                    (self.cmp)(&self.entry(slot).value, &item)
+                } else {
+                    Ordering::Equal
+                };
+                if !all_dirty && old_in {
+                    self.mark_views_before(slot, true);
+                }
+                if old_in && new_in {
+                    if order == Ordering::Equal {
+                        self.replace_entry_value(slot, item);
+                    } else {
+                        self.index_remove(slot);
+                        self.replace_entry_value(slot, item);
+                        self.index_insert(slot);
+                    }
                 } else {
                     if old_in {
                         self.index_remove(slot);
-                        idx_changed = true;
                     }
                     self.replace_entry_value(slot, item);
                     if new_in {
                         self.index_insert(slot);
-                        idx_changed = true;
                     }
+                }
+                if !all_dirty && new_in {
+                    self.mark_views_after(slot, true);
+                    all_dirty = self.views.iter().flatten().all(|v| v.dirty || v.k == 0);
+                } else if !all_dirty && old_in {
+                    all_dirty = self.views.iter().flatten().all(|v| v.dirty || v.k == 0);
                 }
             } else {
                 let new_in = self.filter.matches(&item);
@@ -346,15 +381,15 @@ where
                 self.by_id.insert(id, slot);
                 if new_in {
                     self.index_insert(slot);
-                    idx_changed = true;
+                    if !all_dirty {
+                        self.mark_views_after(slot, true);
+                        all_dirty = self.views.iter().flatten().all(|v| v.dirty || v.k == 0);
+                    }
                 }
             }
         }
 
         self.version += 1;
-        if idx_changed {
-            self.mark_all_views_dirty();
-        }
     }
 
     /// Updates an existing item by computing a replacement value from `&T`.
@@ -924,7 +959,10 @@ where
         if pos >= self.blocks[bi].len() || self.blocks[bi][pos] != slot {
             return;
         }
+        self.remove_at(bi, pos);
+    }
 
+    fn remove_at(&mut self, bi: usize, pos: usize) {
         self.blocks[bi].remove(pos);
         self.indexed_len -= 1;
 

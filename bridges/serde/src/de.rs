@@ -3,19 +3,20 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::slice;
+use serde::Deserialize;
 use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
-    VariantAccess, Visitor,
+    self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
 };
 use zwire_protocol::{WireCodec, WireError, WireValue};
 
 use crate::SerdeWireError;
 
-/// Deserializes a [`WireValue`] into any [`serde::de::DeserializeOwned`] type.
+/// Deserializes a [`WireValue`] into any [`serde::Deserialize`] type, supporting zero-copy
+/// borrowed `&str` and `Cow<str>` fields from `value`.
 ///
 /// Decodes base-10 integer strings produced for `i64` / `u64` values outside `±(2^53 - 1)`
 /// and enforces target integer and floating-point bounds via [`WireCodec::from_wire`].
-pub fn from_wire<T: DeserializeOwned>(value: &WireValue) -> Result<T, SerdeWireError> {
+pub fn from_wire<'de, T: Deserialize<'de>>(value: &'de WireValue) -> Result<T, SerdeWireError> {
     T::deserialize(WireDeserializer(value))
 }
 
@@ -294,8 +295,7 @@ impl<'de> MapAccess<'de> for WireMapAccess<'de> {
             return Ok(None);
         };
         self.pending_value = Some(value);
-        seed.deserialize(de::value::BorrowedStrDeserializer::new(key.as_str()))
-            .map(Some)
+        seed.deserialize(MapKeyDeserializer(key.as_str())).map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(
@@ -307,6 +307,119 @@ impl<'de> MapAccess<'de> for WireMapAccess<'de> {
             .take()
             .ok_or_else(|| SerdeWireError::custom("next_value_seed called without pending key"))?;
         seed.deserialize(WireDeserializer(value))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MapKeyDeserializer<'de>(&'de str);
+
+impl<'de> Deserializer<'de> for MapKeyDeserializer<'de> {
+    type Error = SerdeWireError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_borrowed_str(self.0)
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        match self.0 {
+            "true" => visitor.visit_bool(true),
+            "false" => visitor.visit_bool(false),
+            _ => Err(SerdeWireError::from(WireError::TypeMismatch {
+                expected: "bool map key",
+            })),
+        }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_i8(self.0.parse::<i8>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_i16(self.0.parse::<i16>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_i32(self.0.parse::<i32>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_i64(self.0.parse::<i64>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_u8(self.0.parse::<u8>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_u16(self.0.parse::<u16>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_u32(self.0.parse::<u32>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_u64(self.0.parse::<u64>().map_err(|_| WireError::OutOfRange)?)
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        let mut chars = self.0.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => visitor.visit_char(c),
+            _ => Err(SerdeWireError::from(WireError::TypeMismatch {
+                expected: "single-character string",
+            })),
+        }
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_borrowed_str(self.0)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_borrowed_str(self.0)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_borrowed_str(self.0)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_enum(WireEnumAccess {
+            variant: self.0,
+            value: None,
+        })
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, SerdeWireError> {
+        visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+        f32 f64 bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
     }
 }
 

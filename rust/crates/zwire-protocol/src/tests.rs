@@ -82,6 +82,20 @@ fn wire_value_json_roundtrip_and_unicode_escapes() {
     );
     let roundtrip = WireValue::from_json(&parsed.to_json()).expect("roundtrip JSON");
     assert_eq!(parsed, roundtrip);
+
+    // Span-copy edge cases: empty string, long unescaped UTF-8, mixed UTF-8 + escapes + control chars.
+    let edge = WireValue::object([
+        ("ctrl", WireValue::from("a\x00\x08\x0c\n\r\t\x1fb")),
+        ("empty", WireValue::from("")),
+        ("mixed", WireValue::from("한글\"중간\\경로\nΩ🚀끝")),
+        ("plain", WireValue::from("plain-ascii-and-한글-Ω-🚀")),
+    ]);
+    let encoded = edge.to_json();
+    assert!(encoded.contains(r"\u0000"));
+    assert!(encoded.contains(r"\u001f"));
+    assert_eq!(WireValue::from_json(&encoded).unwrap(), edge);
+    assert!(WireValue::from_json("\"bad\x01ctrl\"").is_err());
+    assert!(WireValue::from_json("\"unterminated").is_err());
 }
 
 #[test]

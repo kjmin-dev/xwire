@@ -2681,14 +2681,14 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       id: 'zwire_collections',
       label: '@zwire/core/collections { createCollection }',
       exportExpr: `export { createCollection } from './packages/core/src/collections/index.ts';`,
-      budgetGzipBytes: 2509,
+      budgetGzipBytes: 2790,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_collections_full',
       label: '@zwire/core/collections (export *)',
       exportExpr: `export * from './packages/core/src/collections/index.ts';`,
-      budgetGzipBytes: 3200,
+      budgetGzipBytes: 3600,
       budgetKind: 'delta',
     },
     {

@@ -80,7 +80,7 @@ Library signals implement `peek(): T`. It reads the current value, including any
 
 ### Async reads with `@zwire/core/resource`
 
-`resource(load, { scope })` starts a request immediately. Signals read synchronously by `load(signal)` select its dependencies. A dependency change aborts the previous request and starts a new load. The first pending `read()` throws a promise for Suspense. Subsequent refreshes return the last successful value. A failed request makes `read()` throw its error. Subscribe to `state` to observe `pending`, `ready`, `refreshing`, `error`, and `disposed`. Calling `dispose()` or disposing the owning scope aborts active work. SSR scopes load once.
+`resource(load, options?)` (`ResourceOptions<T>`: `{ scope?, initialValue? }`) starts a request immediately. Signals read synchronously by `load(signal)` select its dependencies. A dependency change aborts the previous request and starts a new load. When `initialValue` is supplied, the resource starts in `refreshing` without throwing a Suspense promise; otherwise the first pending `read()` throws a promise for Suspense. Subsequent refreshes return the last successful value, and a failed request makes `read()` throw its error. Call `refetch()` to abort any in-flight request and re-run `load` while preserving reactive dependencies, or `mutate(next)` to locally update the resolved value immediately (aborting in-flight work). Subscribe to `state` to observe `pending`, `ready`, `refreshing`, `error`, and `disposed`. Calling `dispose()` or disposing the owning scope aborts active work. SSR scopes load once (unless `refetch()` is called explicitly).
 
 ```ts
 import { createScope } from '@zwire/core';
@@ -121,7 +121,7 @@ Generalized 2-level Chunked Sorted Block Index (`BLOCK_TARGET = 128`) with deter
 | `createCollection` | `createCollection<T, K = number>(options: CollectionOptions<T, K>): Collection<T, K>` | Creates an incrementally maintained filtered + sorted collection (`get`, `has`, `insert`, `insertMany`, `upsert`, `upsertMany`, `update`, `delete`, `clear`, `size`, `indexedSize`). |
 | `col.topK` | `col.topK(k: number, options?: TopKOptions<T>): Computed<readonly T[]>` | Returns a first-class reactive `Computed<readonly T[]>` signal updated once per batch (`F_EXTERNAL`-aware, safe inside `computed()` and `createDraft()`). |
 | `col.getTopK` / `col.subscribeTopK` | `getTopK(k, opts?)` / `subscribeTopK(k, listener, opts?)` | Imperative snapshot read and direct subscription helper. |
-| `createQueryCollection` | `createQueryCollection(options): QueryCollection<T, K>` | Extends the incremental index with reactive `range(offset, limit)`, snapshot `getRange(offset, limit)`, sorted iteration, `sizeSignal`, `indexedSizeSignal`, `getSignal(id)` and `hasSignal(id)`. |
+| `createQueryCollection` | `createQueryCollection(options): QueryCollection<T, K>` | Extends the incremental index with reactive `range(offset, limit)`, snapshot `getRange(offset, limit)`, sorted iteration, `sizeSignal`, `indexedSizeSignal`, and `O(1)` per-key `getSignal(id)` and `hasSignal(id)`. |
 | `createTransactionalCollection` | `createTransactionalCollection(options): TransactionalCollection<T, K>` | Provides `get`, `size`, `range`, `getRange` and row mutations. Pass an optimistic layer as the last argument of `upsert`, `update` or `delete` to record replayable edits. Ordinary mutations inside `draft.run` stay isolated until commit. |
 
 Queries apply the collection filter and optional per-window filter before counting the offset.
@@ -294,7 +294,7 @@ With the facade's `sync` and `collections` features, `SyncReactiveCollection::ne
 ### Bridge crates (`bridges/`)
 
 - **`zwire-wasm` (`bridges/wasm`):** Wraps a Rust `Scope` in `WireScope` (`WireScope::connect(&scope, peer)`, `snapshot()`, `applyPatches(json)` / `apply_patches`, `takePatchBatch()` / `take_patch_batch`), connecting to `connectWasm(scope, peer)` from `@zwire/core/protocol/wasm`. [React order book example](../examples/wasm-orderbook/README.md)
-- **`zwire-serde` (`bridges/serde`):** Optional `no_std + alloc` `serde` bridge exporting `to_wire`, `from_wire`, `SerdeWire<T>` (`WireCodec`), `SerdeWireError`, and `#[serde(with)]` modules `wire_value` and `state_patch` without adding `serde` to the core `zwire` workspace. [Serde bridge guide](../bridges/serde/README.md)
+- **`zwire-serde` (`bridges/serde`):** Optional `no_std + alloc` `serde` bridge exporting `to_wire`, zero-copy borrowed `from_wire<'de>`, `to_wire_json`, `from_wire_json`, `SerdeWire<T>` (`WireCodec`, plus fallible `try_to_wire`), `SerdeWireError`, integer/boolean map keys, and `#[serde(with)]` modules `wire_value` and `state_patch` without adding `serde` to the core `zwire` workspace. [Serde bridge guide](../bridges/serde/README.md)
 
 ## 11. `zwire-protocol`
 

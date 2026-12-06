@@ -61,6 +61,45 @@ export function testCollectionQueries(): void {
   assert.equal(has.get(), false);
   stop();
 
+  // Verify upsertMany preserves O(1) Top-K boundary pruning and per-key O(1) getSignal/hasSignal isolation.
+  const fineCol = createQueryCollection<Row, number>({
+    scope,
+    getId: (r) => r.id,
+    compare: (a, b) => a.rank - b.rank,
+    initial: Array.from({ length: 200 }, (_, i) => ({ id: i, rank: i })),
+  });
+  let topCalls = 0;
+  const top5 = fineCol.topK(5);
+  const stopTop = top5.subscribe(() => {
+    topCalls++;
+  });
+  let k1Evals = 0;
+  const k1Sig = fineCol.getSignal(1);
+  const k1Derived = scope.computed(() => {
+    k1Evals++;
+    return k1Sig.get()?.rank;
+  });
+  const stopK1 = k1Derived.subscribe(() => {});
+  assert.equal(k1Derived.get(), 1);
+  assert.equal(k1Evals, 1);
+
+  // Small upsertMany strictly outside Top-5 and unrelated to key 1 -> 0 Top-K & 0 key-1 notifications.
+  fineCol.upsertMany([
+    { id: 150, rank: 155 },
+    { id: 160, rank: 165 },
+    { id: 250, rank: 250 },
+  ]);
+  assert.equal(topCalls, 0);
+  assert.equal(k1Evals, 1);
+
+  // Mutating key 1 triggers only key 1 (and Top-5 since rank 1 is inside Top-5).
+  fineCol.upsert({ id: 1, rank: 2 });
+  assert.equal(k1Derived.get(), 2);
+  assert.equal(k1Evals, 2);
+  assert.equal(topCalls, 1);
+  stopK1();
+  stopTop();
+
   const rows = createTransactionalCollection({ ...options, initial: [{ id: 1, rank: 4 }] });
   const optimistic = createOptimisticLayer(scope);
   rows.update(1, (r) => ({ ...r, rank: r.rank + 5 }), optimistic);
