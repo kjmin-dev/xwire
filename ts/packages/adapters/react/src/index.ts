@@ -16,6 +16,7 @@ import {
 import {
   defaultScope,
   type EqualityFn,
+  type FieldSubscribable,
   type ReactiveScope,
   type ReadableSignal,
   type WritableSignal,
@@ -23,6 +24,10 @@ import {
 import { SelectorStabilizer } from './stabilizer.ts';
 
 export { SelectorStabilizer };
+
+function isFieldSubscribable<T>(s: ReadableSignal<T>): s is FieldSubscribable<T> {
+  return typeof (s as Partial<FieldSubscribable<T>>).subscribeField === 'function';
+}
 
 export interface ScopeProviderProps {
   scope: ReactiveScope;
@@ -79,21 +84,34 @@ export function useSelector<T, S>(
 ): S {
   const activeScope = useStoreScope(scope);
   const eq = equals ?? Object.is;
+  const isField = isFieldSubscribable(source);
+  const fieldSelector = isField ? selector : undefined;
+  const fieldEq = isField ? eq : undefined;
   const [stabilizer] = useState(() => new SelectorStabilizer<T, S>(eq));
   const notifyRef = useRef<(() => void) | undefined>(undefined);
 
   const sub = useCallback(
     (onStoreChange: () => void) => {
       notifyRef.current = onStoreChange;
-      const unsub = activeScope.subscribe(source, (nextVal) => {
-        if (stabilizer.shouldNotify(nextVal)) onStoreChange();
-      });
+      const unsub =
+        isField && fieldSelector !== undefined
+          ? source.subscribeField(
+              fieldSelector,
+              (nextSel) => {
+                const snap = source.peek !== undefined ? source.peek() : source.get();
+                if (stabilizer.shouldNotifySelected(snap, nextSel)) onStoreChange();
+              },
+              { equals: fieldEq },
+            )
+          : activeScope.subscribe(source, (nextVal) => {
+              if (stabilizer.shouldNotify(nextVal)) onStoreChange();
+            });
       return () => {
         if (notifyRef.current === onStoreChange) notifyRef.current = undefined;
         unsub();
       };
     },
-    [activeScope, source, stabilizer],
+    [activeScope, source, stabilizer, isField, fieldSelector, fieldEq],
   );
 
   const get = useCallback(

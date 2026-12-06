@@ -1,0 +1,160 @@
+import { resolveScope, runUntracked } from '../core/internal.ts';
+import { onCleanup } from '../core/owner.ts';
+import type {
+  FieldSubscribable,
+  ReactiveScope,
+  ReadableSignal,
+  Subscriber,
+  Unsubscribe,
+} from '../core/types.ts';
+import { createObjectStore, type SubscribeFieldOptions } from './object.ts';
+
+const noop = (): void => {};
+const hasOwn = Object.hasOwn;
+
+export function createProjection<T extends Record<string, any>>(
+  fn: (draft: T) => void,
+  initial: T,
+  scope?: ReactiveScope,
+): ReadableSignal<T> & FieldSubscribable<T> {
+  const sc = resolveScope(scope);
+  const store = createObjectStore<T>({ ...initial }, sc);
+  let runVer = 0;
+
+  const runner = sc.computed<number>(() => {
+    const base = runUntracked(sc, () => store.peek());
+    const writes = new Map<string | symbol, unknown>();
+    const deletes = new Set<string | symbol>();
+
+    const draft = new Proxy(base, {
+      get(_t, prop) {
+        if (deletes.has(prop)) return undefined;
+        if (writes.has(prop)) return writes.get(prop);
+        return (base as any)[prop];
+      },
+      set(_t, prop, value) {
+        deletes.delete(prop);
+        writes.set(prop, value);
+        return true;
+      },
+      deleteProperty(_t, prop) {
+        writes.delete(prop);
+        deletes.add(prop);
+        return true;
+      },
+      has(_t, prop) {
+        if (deletes.has(prop)) return false;
+        if (writes.has(prop)) return true;
+        return prop in base;
+      },
+      ownKeys() {
+        const keys: (string | symbol)[] = [];
+        for (const k of Reflect.ownKeys(base)) {
+          if (!deletes.has(k)) keys.push(k);
+        }
+        for (const k of writes.keys()) {
+          if (!hasOwn(base, k) || deletes.has(k)) keys.push(k);
+        }
+        return keys;
+      },
+      getOwnPropertyDescriptor(_t, prop) {
+        if (deletes.has(prop)) return undefined;
+        if (writes.has(prop)) {
+          return {
+            value: writes.get(prop),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          };
+        }
+        const desc = Reflect.getOwnPropertyDescriptor(base, prop);
+        if (desc === undefined) return undefined;
+        return { ...desc, configurable: true };
+      },
+    });
+
+    fn(draft);
+
+    if (writes.size > 0 || deletes.size > 0) {
+      runUntracked(sc, () => {
+        sc.batch(() => {
+          for (const [k, v] of writes) {
+            if (!hasOwn(base, k) || !Object.is((base as any)[k], v)) {
+              store.setKey(k as keyof T, v as T[keyof T]);
+            }
+          }
+          for (const k of deletes) {
+            if (hasOwn(base, k)) {
+              store.deleteKey(k as keyof T);
+            }
+          }
+        });
+      });
+    }
+
+    return ++runVer;
+  });
+
+  let activeSubs = 0;
+  let stopRunner: Unsubscribe | undefined;
+
+  const retain = (): void => {
+    if (++activeSubs === 1) {
+      const prevOwner = sc._owner;
+      sc._owner = undefined;
+      try {
+        stopRunner = runner.subscribe(noop);
+      } finally {
+        sc._owner = prevOwner;
+      }
+    }
+  };
+
+  const release = (): void => {
+    if (--activeSubs === 0 && stopRunner !== undefined) {
+      const s = stopRunner;
+      stopRunner = undefined;
+      s();
+    }
+  };
+
+  return {
+    get(): T {
+      runner.get();
+      return store.get();
+    },
+    peek(): T {
+      return runUntracked(sc, () => {
+        runner.get();
+        return store.peek();
+      });
+    },
+    subscribeField<R>(
+      selector: (state: T) => R,
+      listener: Subscriber<R>,
+      options?: SubscribeFieldOptions<R>,
+    ): Unsubscribe {
+      retain();
+      const prevOwner = sc._owner;
+      sc._owner = undefined;
+      let unsub: Unsubscribe;
+      try {
+        unsub = store.subscribeField(selector, listener, options);
+      } catch (err) {
+        sc._owner = prevOwner;
+        release();
+        throw err;
+      }
+      sc._owner = prevOwner;
+      let disposed = false;
+      const stop = (): void => {
+        if (disposed) return;
+        disposed = true;
+        unsub();
+        release();
+      };
+      if (sc._owner !== undefined) onCleanup(stop, sc);
+      return stop;
+    },
+  };
+}

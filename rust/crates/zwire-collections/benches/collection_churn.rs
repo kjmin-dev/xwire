@@ -2,7 +2,7 @@
 use core::hint::black_box;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
-use zwire_collections::Collection;
+use zwire_collections::{Collection, KeyedCollection};
 
 fn workload(n: u32, round: u32, edits: u32) -> Vec<(u32, u32)> {
     let mut seed = round;
@@ -26,9 +26,12 @@ fn main() {
     };
     for &n in sizes {
         let mut block = Vec::new();
+        let mut keyed = Vec::new();
+        let mut btree_keyed = Vec::new();
         let mut tree = Vec::new();
         for round in 1..=rounds {
             let changes = workload(n, round, edits);
+
             let mut index = Collection::new(|r: &(u32, u32)| r.0, |a, b| a.1.cmp(&b.1));
             index.upsert_many((0..n).map(|id| (id, id)));
             let started = Instant::now();
@@ -37,6 +40,26 @@ fn main() {
             }
             block.push(started.elapsed().as_millis());
             black_box(index.top_k(8));
+
+            let mut sort_key_index =
+                Collection::with_sort_key(|r: &(u32, u32)| r.0, |r: &(u32, u32)| r.1);
+            sort_key_index.upsert_many((0..n).map(|id| (id, id)));
+            let started = Instant::now();
+            for &row in &changes {
+                sort_key_index.upsert(row);
+            }
+            keyed.push(started.elapsed().as_millis());
+            black_box(sort_key_index.top_k(8));
+
+            let mut btree_index = KeyedCollection::new(|r: &(u32, u32)| r.0, |r: &(u32, u32)| r.1);
+            btree_index.upsert_many((0..n).map(|id| (id, id)));
+            let started = Instant::now();
+            for &row in &changes {
+                btree_index.upsert(row);
+            }
+            btree_keyed.push(started.elapsed().as_millis());
+            black_box(btree_index.top_k(8));
+
             let mut rows: BTreeMap<u32, u32> = (0..n).map(|id| (id, id)).collect();
             let mut sorted: BTreeSet<(u32, u32)> = (0..n).map(|id| (id, id)).collect();
             let started = Instant::now();
@@ -46,17 +69,18 @@ fn main() {
                 sorted.insert((rank, id));
             }
             tree.push(started.elapsed().as_millis());
-            assert_eq!(
-                index.top_k(8),
-                sorted
-                    .iter()
-                    .take(8)
-                    .map(|&(v, k)| (k, v))
-                    .collect::<Vec<_>>()
-            );
+
+            let expected: Vec<_> = sorted.iter().take(8).map(|&(v, k)| (k, v)).collect();
+            assert_eq!(index.top_k(8), expected);
+            assert_eq!(sort_key_index.top_k(8), expected);
+            assert_eq!(btree_index.top_k(8), expected);
         }
         block.sort_unstable();
+        keyed.sort_unstable();
+        btree_keyed.sort_unstable();
         tree.sort_unstable();
-        println!("{n} rows, chunks {block:?}, BTreeSet {tree:?} ms");
+        println!(
+            "{n} rows, chunks {block:?}, chunks_sort_key {keyed:?}, btree_keyed {btree_keyed:?}, raw_BTreeSet {tree:?} ms"
+        );
     }
 }

@@ -491,18 +491,31 @@ where
         self.try_upsert(item);
     }
 
+    #[inline]
+    fn needs_delta(&self) -> bool {
+        !self.filtered_views.borrow().is_empty() || !self.key_revisions.borrow().is_empty()
+    }
+
     /// Returns false if a reentrant policy callback changed the index during this edit.
     pub fn try_upsert(&self, item: T) -> bool {
         let version = self.inner.data.borrow().version();
-        let Some((delta, rebuilt)) = self.inner.put(item, None, version) else {
+        let need_delta = self.needs_delta();
+        let Some((delta, rebuilt)) = self.inner.put(item, None, version, need_delta) else {
             return false;
         };
-        if rebuilt {
+        if let Some(delta) = &delta {
+            if rebuilt {
+                self.mark_all_filtered_dirty();
+            } else {
+                self.mark_filtered_delta(delta);
+            }
+            self.notify_views_delta(core::slice::from_ref(delta));
+        } else if self.needs_delta() {
             self.mark_all_filtered_dirty();
+            self.notify_views_all();
         } else {
-            self.mark_filtered_delta(&delta);
+            self.notify_views_no_key_deltas();
         }
-        self.notify_views_delta(core::slice::from_ref(&delta));
         true
     }
 
@@ -572,13 +585,21 @@ where
             }
             collection.version()
         };
-        if let Some((delta, rebuilt)) = self.inner.put(next, Some(id), version) {
-            if rebuilt {
+        let need_delta = self.needs_delta();
+        if let Some((delta, rebuilt)) = self.inner.put(next, Some(id), version, need_delta) {
+            if let Some(delta) = &delta {
+                if rebuilt {
+                    self.mark_all_filtered_dirty();
+                } else {
+                    self.mark_filtered_delta(delta);
+                }
+                self.notify_views_delta(core::slice::from_ref(delta));
+            } else if self.needs_delta() {
                 self.mark_all_filtered_dirty();
+                self.notify_views_all();
             } else {
-                self.mark_filtered_delta(&delta);
+                self.notify_views_no_key_deltas();
             }
-            self.notify_views_delta(core::slice::from_ref(&delta));
             true
         } else {
             false
@@ -676,6 +697,18 @@ where
             }
         }
         out
+    }
+
+    fn notify_views_no_key_deltas(&self) {
+        let Some(rev) = self.query_revision.get() else {
+            self.notify_top_k();
+            return;
+        };
+        let version = self.inner.data.borrow().version();
+        self.scope.batch(|| {
+            self.scope.set(rev, version);
+            self.notify_top_k();
+        });
     }
 
     fn notify_views_delta(&self, deltas: &[RowDelta<T, K>]) {

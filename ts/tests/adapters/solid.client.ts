@@ -323,6 +323,36 @@ try {
   assert.strictEqual(subLinkCount((tearStore as unknown as { _dep: unknown })._dep), 0);
   assert.strictEqual(subLinkCount((deepStore as unknown as { _dep: unknown })._dep), 0);
 
+  // useSelector with ObjectStore uses subscribeField (unrelated keys do not trigger re-eval)
+  {
+    const fScope = createScope();
+    const fStore = createObjectStore({ a: 1, b: 'init' }, fScope);
+    let selCalls = 0;
+    const fView = mount(() => {
+      const a = useSelector(
+        fStore,
+        (s) => {
+          selCalls++;
+          return s.a;
+        },
+        undefined,
+        fScope,
+      );
+      return text(() => String(a()));
+    });
+    assert.strictEqual(fView.el.textContent, '1');
+    const baseSelCalls = selCalls;
+    fStore.setKey('b', 'changed');
+    flush();
+    assert.strictEqual(selCalls, baseSelCalls);
+    fStore.setKey('a', 5);
+    flush();
+    assert.strictEqual(fView.el.textContent, '5');
+    assert.ok(selCalls > baseSelCalls);
+    fView.dispose();
+    fScope.dispose();
+  }
+
   // Solid's development build must not have reported any diagnostic (owned write, strict read, ...)
   assert.deepStrictEqual(diagnostics.messages, []);
 } finally {

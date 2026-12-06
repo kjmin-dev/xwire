@@ -3,10 +3,12 @@ import {
   AtomNode,
   emitAtom,
   endBatch,
+  getCommittedVersion,
   linkDep,
   propagate,
   resolveScope,
   scheduleFlushHook,
+  type DraftStoreTarget,
   type ScopeImpl,
 } from '../core/internal.ts';
 import type {
@@ -67,6 +69,8 @@ export interface QueryCollection<T, K = number> extends Collection<T, K> {
 const BLOCK_TARGET = 128;
 const BLOCK_MAX = 256;
 const BLOCK_MIN = 32;
+const FRONTIER_W = 256;
+const FRONTIER_MAX = 512;
 const MAX_TOPK_CACHE = 64;
 const EMPTY: readonly never[] = /* @__PURE__ */ Object.freeze([]);
 
@@ -134,7 +138,8 @@ function indexInsert<T, K>(col: CollectionImpl<T, K>, item: T): void {
   if (bs.length === 0) {
     bs.push([item]);
     hs.push(item);
-    col._in++;
+    if (col._fm) col._fi++;
+    else col._in++;
     return;
   }
   const bi = findBlock(col, item);
@@ -143,7 +148,8 @@ function indexInsert<T, K>(col: CollectionImpl<T, K>, item: T): void {
   if (pos === blk.length) blk.push(item);
   else blk.splice(pos, 0, item);
   if (pos === 0) hs[bi] = item;
-  col._in++;
+  if (col._fm) col._fi++;
+  else col._in++;
   if (blk.length > BLOCK_MAX) {
     const right = blk.splice(blk.length >>> 1);
     bs.splice(bi + 1, 0, right);
@@ -166,7 +172,8 @@ function removeAt<T, K>(col: CollectionImpl<T, K>, bi: number, pos: number): voi
   const hs = col._hs;
   const blk = bs[bi]!;
   blk.splice(pos, 1);
-  col._in--;
+  if (col._fm) col._fi--;
+  else col._in--;
   if (blk.length === 0) {
     bs.splice(bi, 1);
     hs.splice(bi, 1);
@@ -194,7 +201,72 @@ function removeAt<T, K>(col: CollectionImpl<T, K>, bi: number, pos: number): voi
   }
 }
 
-function buildBulkIndex<T, K>(col: CollectionImpl<T, K>, items: T[]): void {
+function lastFrontierItem<T, K>(col: CollectionImpl<T, K>): T {
+  const bs = col._bs;
+  const last = bs[bs.length - 1]!;
+  return last[last.length - 1]!;
+}
+
+function trimFrontierTail<T, K>(col: CollectionImpl<T, K>): void {
+  const bs = col._bs;
+  const bi = bs.length - 1;
+  const blk = bs[bi]!;
+  removeAt(col, bi, blk.length - 1);
+  col._fw = lastFrontierItem(col);
+}
+
+function quickselectTopW<T, K>(col: CollectionImpl<T, K>, arr: T[], k: number): void {
+  let lo = 0;
+  let hi = arr.length - 1;
+  let maxDepth = 64;
+  while (lo < hi) {
+    if (maxDepth-- <= 0) {
+      const slice = arr.slice(lo, hi + 1);
+      slice.sort((a, b) => totalCmp(col, a, b));
+      for (let i = 0; i < slice.length; i++) arr[lo + i] = slice[i]!;
+      return;
+    }
+    const mid = (lo + hi) >>> 1;
+    if (totalCmp(col, arr[mid]!, arr[lo]!) < 0) {
+      const t = arr[lo]!;
+      arr[lo] = arr[mid]!;
+      arr[mid] = t;
+    }
+    if (totalCmp(col, arr[hi]!, arr[lo]!) < 0) {
+      const t = arr[lo]!;
+      arr[lo] = arr[hi]!;
+      arr[hi] = t;
+    }
+    if (totalCmp(col, arr[hi]!, arr[mid]!) < 0) {
+      const t = arr[mid]!;
+      arr[mid] = arr[hi]!;
+      arr[hi] = t;
+    }
+    if (hi - lo <= 2) return;
+    const pivot = arr[mid]!;
+    arr[mid] = arr[hi - 1]!;
+    arr[hi - 1] = pivot;
+
+    let i = lo;
+    let j = hi - 1;
+    for (;;) {
+      while (totalCmp(col, arr[++i]!, pivot) < 0) {}
+      while (totalCmp(col, arr[--j]!, pivot) > 0) {}
+      if (i >= j) break;
+      const tmp = arr[i]!;
+      arr[i] = arr[j]!;
+      arr[j] = tmp;
+    }
+    arr[hi - 1] = arr[i]!;
+    arr[i] = pivot;
+
+    if (i === k) return;
+    if (i < k) lo = i + 1;
+    else hi = i - 1;
+  }
+}
+
+function buildFullIndex<T, K>(col: CollectionImpl<T, K>, items: T[]): void {
   const cmp = col._cmp;
   const gid = col._gid;
   items.sort((a, b) => {
@@ -211,6 +283,108 @@ function buildBulkIndex<T, K>(col: CollectionImpl<T, K>, items: T[]): void {
     hs.push(blk[0]!);
   }
   col._in = items.length;
+  col._fi = items.length;
+  col._fm = false;
+  col._fw = undefined;
+}
+
+function buildBulkIndex<T, K>(col: CollectionImpl<T, K>, items: T[], frontierW = FRONTIER_W): void {
+  if (items.length <= frontierW) {
+    buildFullIndex(col, items);
+    return;
+  }
+  quickselectTopW(col, items, frontierW);
+  const top = items.slice(0, frontierW);
+  const cmp = col._cmp;
+  const gid = col._gid;
+  top.sort((a, b) => {
+    const d = cmp(a, b);
+    if (d < 0) return -1;
+    if (d > 0) return 1;
+    return cmpKeys(col, gid(a), gid(b));
+  });
+  const bs = col._bs;
+  const hs = col._hs;
+  for (let i = 0; i < top.length; i += BLOCK_TARGET) {
+    const blk = top.slice(i, i + BLOCK_TARGET);
+    bs.push(blk);
+    hs.push(blk[0]!);
+  }
+  col._in = items.length;
+  col._fi = frontierW;
+  col._fm = true;
+  col._fw = top[frontierW - 1]!;
+}
+
+function collectActiveItems<T, K>(col: CollectionImpl<T, K>): T[] {
+  const fl = col._fl;
+  const indexed: T[] = [];
+  const dense = col._dense;
+  if (dense !== undefined) {
+    for (let i = 0; i < dense.length; i++) {
+      const item = dense[i];
+      if (item !== undefined && (fl === undefined || fl(item))) indexed.push(item);
+    }
+  } else {
+    for (const item of col._by.values()) {
+      if (fl === undefined || fl(item)) indexed.push(item);
+    }
+  }
+  return indexed;
+}
+
+function refillFrontier<T, K>(col: CollectionImpl<T, K>, targetW = FRONTIER_W): void {
+  col._bs.length = 0;
+  col._hs.length = 0;
+  col._fm = false;
+  col._fw = undefined;
+  col._fi = 0;
+  const indexed = collectActiveItems(col);
+  buildBulkIndex(col, indexed, targetW);
+}
+
+function promoteToFullIndex<T, K>(col: CollectionImpl<T, K>): void {
+  if (!col._fm) return;
+  col._bs.length = 0;
+  col._hs.length = 0;
+  col._fm = false;
+  col._fw = undefined;
+  col._fi = 0;
+  const indexed = collectActiveItems(col);
+  buildFullIndex(col, indexed);
+}
+
+function migrateDenseToMap<T, K>(col: CollectionImpl<T, K>): Map<K, T> {
+  const dense = col._dense!;
+  const by = col._by;
+  for (let i = 0; i < dense.length; i++) {
+    const item = dense[i];
+    if (item !== undefined) by.set(i as unknown as K, item);
+  }
+  col._dense = undefined;
+  col._denseSize = 0;
+  return by;
+}
+
+function storeSet<T, K>(col: CollectionImpl<T, K>, id: K, item: T): void {
+  const dense = col._dense;
+  if (dense !== undefined) {
+    if (item !== undefined && typeof id === 'number' && id >= 0 && (id | 0) === id) {
+      if (id < dense.length) {
+        if (dense[id] === undefined) col._denseSize++;
+        dense[id] = item;
+        return;
+      }
+      if (id === dense.length) {
+        dense.push(item);
+        col._denseSize++;
+        return;
+      }
+    }
+    migrateDenseToMap(col).set(id, item);
+    return;
+  }
+  col._by.set(id, item);
 }
 
 function normK(k: number): number {
@@ -232,6 +406,14 @@ function extractRange<T, K>(
   filter?: (item: T) => boolean,
 ): readonly T[] {
   if (limit === 0 || offset >= col._in) return EMPTY;
+  if (col._fm && !filter && offset + limit > col._fi) {
+    if (offset === 0 && limit <= FRONTIER_W) {
+      refillFrontier(col, FRONTIER_W);
+    } else {
+      promoteToFullIndex(col);
+    }
+  }
+  const origOffset = offset;
   const out: T[] = [];
   for (const block of col._bs) {
     if (!filter && offset >= block.length) {
@@ -250,6 +432,10 @@ function extractRange<T, K>(
       out.push(item);
       if (out.length === limit) return out;
     }
+  }
+  if (col._fm && filter && out.length < limit && col._fi < col._in) {
+    promoteToFullIndex(col);
+    return extractRange(col, origOffset, limit, filter);
   }
   return out.length === 0 ? EMPTY : out;
 }
@@ -365,10 +551,43 @@ function notifyAll<T, K>(col: CollectionImpl<T, K>): void {
 }
 
 function populateBulk<T, K>(col: CollectionImpl<T, K>, items: Iterable<T>): void {
+  const fl = col._fl;
+  if (col._by.size === 0 && col._dense === undefined && Array.isArray(items)) {
+    const n = items.length;
+    if (n > 0) {
+      const gid = col._gid;
+      let isDense = true;
+      for (let i = 0; i < n; i++) {
+        const item = items[i]!;
+        if (item === undefined || gid(item) !== (i as unknown as K)) {
+          isDense = false;
+          break;
+        }
+      }
+      if (isDense) {
+        const dense = items.slice();
+        col._dense = dense;
+        col._denseSize = n;
+        let indexed: T[];
+        if (!fl) {
+          indexed = dense.slice();
+        } else {
+          indexed = [];
+          for (let i = 0; i < n; i++) {
+            const item = dense[i]!;
+            if (fl(item)) indexed.push(item);
+          }
+        }
+        buildBulkIndex(col, indexed);
+        return;
+      }
+    }
+  }
+  if (col._dense !== undefined) migrateDenseToMap(col);
   for (const item of items) col._by.set(col._gid(item), item);
   const indexed: T[] = [];
   for (const item of col._by.values()) {
-    if (!col._fl || col._fl(item)) indexed.push(item);
+    if (!fl || fl(item)) indexed.push(item);
   }
   buildBulkIndex(col, indexed);
 }
@@ -384,6 +603,52 @@ function replaceSameIdRaw<T, K>(
   oldIn: boolean,
   newIn: boolean,
 ): void {
+  if (col._fm) {
+    const fw = col._fw!;
+    const oldInF = oldIn && totalCmp(col, prev, fw) <= 0;
+    const newInF = newIn && totalCmp(col, next, fw) <= 0;
+    if (oldInF && newInF) {
+      let bi = findBlock(col, prev);
+      const block = col._bs[bi]!;
+      let pos = lowerBound(col, block, prev);
+      if (totalCmp(col, prev, next) === 0) {
+        block[pos] = next;
+        if (pos === 0) col._hs[bi] = next;
+      } else {
+        indexInsert(col, next);
+        if (col._bs[bi] !== block) bi++;
+        const row = pos < block.length ? block[pos] : col._bs[bi + 1]![pos - block.length];
+        if (!Object.is(row, prev)) pos++;
+        if (pos >= block.length) {
+          pos -= block.length;
+          bi++;
+        }
+        removeAt(col, bi, pos);
+      }
+      if (Object.is(prev, fw)) col._fw = lastFrontierItem(col);
+    } else if (oldInF) {
+      indexRemove(col, prev);
+      if (col._fi > 0) {
+        if (Object.is(prev, fw)) col._fw = lastFrontierItem(col);
+      } else {
+        col._fw = undefined;
+      }
+    } else if (newInF) {
+      indexInsert(col, next);
+      if (col._fi > FRONTIER_MAX) trimFrontierTail(col);
+    }
+    col._in += (newIn ? 1 : 0) - (oldIn ? 1 : 0);
+    storeSet(col, id, next);
+    if (col._fi === 0) {
+      if (col._in === 0) {
+        col._fm = false;
+        col._fw = undefined;
+      } else {
+        refillFrontier(col);
+      }
+    }
+    return;
+  }
   if (oldIn && newIn) {
     let bi = findBlock(col, prev);
     const block = col._bs[bi]!;
@@ -409,7 +674,7 @@ function replaceSameIdRaw<T, K>(
   } else if (newIn) {
     indexInsert(col, next);
   }
-  col._by.set(id, next);
+  storeSet(col, id, next);
 }
 
 function applyBatch<T, K>(
@@ -418,6 +683,8 @@ function applyBatch<T, K>(
   revision: number,
   removeId: K | typeof UNSET = UNSET,
 ): void {
+  if (col._fm) promoteToFullIndex(col);
+  if (col._dense !== undefined) migrateDenseToMap(col);
   const by = col._by;
   const fl = col._fl;
   const prep: [K, T, boolean][] = [];
@@ -494,6 +761,7 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
       },
     });
     this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
+    this._scope._hasExt = true;
     this._c = col;
     this._k = k;
     this._fl = fl;
@@ -527,9 +795,14 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   declare _cmp: (a: T, b: T) => number;
   declare _fl: ((item: T) => boolean) | undefined;
   declare _by: Map<K, T>;
+  declare _dense: (T | undefined)[] | undefined;
+  declare _denseSize: number;
   declare _hs: T[];
   declare _bs: T[][];
   declare _in: number;
+  declare _fi: number;
+  declare _fm: boolean;
+  declare _fw: T | undefined;
   declare _ver: number;
   declare _ko: Map<K, number> | undefined;
   declare _ks: number;
@@ -544,9 +817,14 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     this._cmp = options.compare;
     this._fl = options.filter;
     this._by = new Map<K, T>();
+    this._dense = undefined;
+    this._denseSize = 0;
     this._hs = [];
     this._bs = [];
     this._in = 0;
+    this._fi = 0;
+    this._fm = false;
+    this._fw = undefined;
     this._ver = 0;
     this._ko = undefined;
     this._ks = 0;
@@ -590,7 +868,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   }
 
   get size(): number {
-    return this._by.size;
+    return this._dense !== undefined ? this._denseSize : this._by.size;
   }
 
   get indexedSize(): number {
@@ -598,10 +876,27 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   }
 
   get(id: K): T | undefined {
+    const dense = this._dense;
+    if (dense !== undefined) {
+      if (typeof id === 'number' && id >= 0 && id < dense.length && (id | 0) === id) {
+        return dense[id];
+      }
+      return undefined;
+    }
     return this._by.get(id);
   }
 
   has(id: K): boolean {
+    const dense = this._dense;
+    if (dense !== undefined) {
+      return (
+        typeof id === 'number' &&
+        id >= 0 &&
+        id < dense.length &&
+        (id | 0) === id &&
+        dense[id] !== undefined
+      );
+    }
     return this._by.has(id);
   }
 
@@ -611,12 +906,63 @@ class CollectionImpl<T, K> implements Collection<T, K> {
 
   upsert(item: T): void {
     const id = this._gid(item);
+    const fl = this._fl;
+    const dense = this._dense;
+    if (dense !== undefined) {
+      if (typeof id === 'number' && id >= 0 && id < dense.length && (id | 0) === id) {
+        const prev = dense[id];
+        if (prev !== undefined) {
+          if (Object.is(prev, item)) return;
+          replaceSameId(this, id, prev, item);
+          return;
+        }
+        const newIn = fl === undefined || fl(item);
+        if (newIn) {
+          if (this._fm) {
+            if (totalCmp(this, item, this._fw!) < 0) {
+              indexInsert(this, item);
+              if (this._fi > FRONTIER_MAX) trimFrontierTail(this);
+            }
+            this._in++;
+          } else {
+            indexInsert(this, item);
+          }
+        }
+        storeSet(this, id, item);
+        this._publish(false, undefined, item, false, newIn, id);
+        return;
+      }
+      const newIn = fl === undefined || fl(item);
+      if (newIn) {
+        if (this._fm) {
+          if (totalCmp(this, item, this._fw!) < 0) {
+            indexInsert(this, item);
+            if (this._fi > FRONTIER_MAX) trimFrontierTail(this);
+          }
+          this._in++;
+        } else {
+          indexInsert(this, item);
+        }
+      }
+      storeSet(this, id, item);
+      this._publish(false, undefined, item, false, newIn, id);
+      return;
+    }
     const by = this._by;
     const prev = by.get(id);
-    const fl = this._fl;
     if (prev === undefined && !by.has(id)) {
       const newIn = fl === undefined || fl(item);
-      if (newIn) indexInsert(this, item);
+      if (newIn) {
+        if (this._fm) {
+          if (totalCmp(this, item, this._fw!) < 0) {
+            indexInsert(this, item);
+            if (this._fi > FRONTIER_MAX) trimFrontierTail(this);
+          }
+          this._in++;
+        } else {
+          indexInsert(this, item);
+        }
+      }
       by.set(id, item);
       this._publish(false, undefined, item, false, newIn, id);
       return;
@@ -638,15 +984,24 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       return;
     }
     const revision = this._ver;
-    const by = this._by;
-    if (by.size === 0 || (len > 32 && len * 4 > by.size)) {
+    const curSize = this.size;
+    if (curSize === 0 || (len > 32 && len * 4 > curSize)) {
       const stage = new CollectionImpl<T, K>({
         scope: this._sc,
         getId: this._gid,
         compare: this._cmp,
         filter: this._fl,
       });
-      if (by.size > 0) stage._by = new Map(by);
+      if (curSize > 0) {
+        if (this._dense !== undefined) {
+          for (let i = 0; i < this._dense.length; i++) {
+            const it = this._dense[i];
+            if (it !== undefined) stage._by.set(i as unknown as K, it);
+          }
+        } else {
+          stage._by = new Map(this._by);
+        }
+      }
       stage._ko = this._ko && new Map(this._ko);
       stage._ks = this._ks;
       populateBulk(stage, arr);
@@ -659,9 +1014,14 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   protected commitIndex(stage: CollectionImpl<T, K>, revision: number): void {
     if (this._ver !== revision) throw new Error('Collection changed');
     this._by = stage._by;
+    this._dense = stage._dense;
+    this._denseSize = stage._denseSize;
     this._bs = stage._bs;
     this._hs = stage._hs;
     this._in = stage._in;
+    this._fi = stage._fi;
+    this._fm = stage._fm;
+    this._fw = stage._fw;
     this._ko = stage._ko;
     this._ks = stage._ks;
     this._cmp = stage._cmp;
@@ -670,9 +1030,20 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   }
 
   update(id: K, patchOrUpdater: Partial<T> | ((prev: T) => T)): boolean {
-    if (!this._by.has(id)) return false;
+    const dense = this._dense;
+    let prev: T;
+    if (dense !== undefined) {
+      if (!(typeof id === 'number' && id >= 0 && id < dense.length && (id | 0) === id)) {
+        return false;
+      }
+      const p = dense[id];
+      if (p === undefined) return false;
+      prev = p;
+    } else {
+      if (!this._by.has(id)) return false;
+      prev = this._by.get(id) as T;
+    }
     const revision = this._ver;
-    const prev = this._by.get(id) as T;
     const next =
       typeof patchOrUpdater === 'function' ? patchOrUpdater(prev) : { ...prev, ...patchOrUpdater };
     if (Object.is(prev, next)) return true;
@@ -687,24 +1058,67 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   }
 
   delete(id: K): boolean {
-    const by = this._by;
-    if (!by.has(id)) return false;
-    const prev = by.get(id) as T;
+    const dense = this._dense;
+    let prev: T;
+    if (dense !== undefined) {
+      if (!(typeof id === 'number' && id >= 0 && id < dense.length && (id | 0) === id)) {
+        return false;
+      }
+      const p = dense[id];
+      if (p === undefined) return false;
+      prev = p;
+    } else {
+      if (!this._by.has(id)) return false;
+      prev = this._by.get(id) as T;
+    }
     const oldIn = this._fl === undefined || this._fl(prev);
-    if (oldIn) indexRemove(this, prev);
-    by.delete(id);
+    if (oldIn) {
+      if (this._fm) {
+        const fw = this._fw!;
+        if (totalCmp(this, prev, fw) <= 0) {
+          indexRemove(this, prev);
+          if (this._fi > 0) {
+            if (Object.is(prev, fw)) this._fw = lastFrontierItem(this);
+          } else {
+            this._fw = undefined;
+          }
+        }
+        this._in--;
+      } else {
+        indexRemove(this, prev);
+      }
+    }
+    if (dense !== undefined) {
+      dense[id as unknown as number] = undefined;
+      this._denseSize--;
+    } else {
+      this._by.delete(id);
+    }
+    if (this._fm && this._fi === 0) {
+      if (this._in === 0) {
+        this._fm = false;
+        this._fw = undefined;
+      } else {
+        refillFrontier(this);
+      }
+    }
     this._publish(false, prev, undefined, oldIn, false, id);
     if (this._ko !== undefined) this._ko.delete(id);
     return true;
   }
 
   clear(): void {
-    if (this._by.size === 0) return;
+    if (this.size === 0) return;
     const hadIdx = this._in > 0;
     this._by.clear();
+    this._dense = undefined;
+    this._denseSize = 0;
     this._hs.length = 0;
     this._bs.length = 0;
     this._in = 0;
+    this._fi = 0;
+    this._fm = false;
+    this._fw = undefined;
     if (this._ko !== undefined) this._ko.clear();
     for (const [k, ref] of this._vc) {
       const sig = ref.deref();
@@ -889,6 +1303,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   }
 
   *values(): IterableIterator<T> {
+    if (this._fm) promoteToFullIndex(this);
     for (const block of this._bs) yield* block;
   }
 
@@ -910,9 +1325,21 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
     const index = new CollectionImpl<T, K>({ getId: this._gid, compare, filter, scope: this._sc });
     index._ko = this._ko && new Map(this._ko);
     index._ks = this._ks;
-    const sorted = Array.from(this._by.values()).filter((item) => !filter || filter(item));
+    const sorted: T[] = [];
+    if (this._dense !== undefined) {
+      for (let i = 0; i < this._dense.length; i++) {
+        const item = this._dense[i];
+        if (item !== undefined && (!filter || filter(item))) sorted.push(item);
+      }
+    } else {
+      for (const item of this._by.values()) {
+        if (!filter || filter(item)) sorted.push(item);
+      }
+    }
     buildBulkIndex(index, sorted);
     index._by = this._by;
+    index._dense = this._dense;
+    index._denseSize = this._denseSize;
     this.commitIndex(index, revision);
   }
 }
@@ -940,64 +1367,266 @@ export interface TransactionalCollection<T, K> {
   delete(id: K, layer?: IntentWriter): void;
 }
 
-/** A copy-on-write row snapshot for speculative edits, atomic drafts, and authoritative rebases. */
+const TOMBSTONE = /* @__PURE__ */ Symbol();
+type OverlayEntry<T> = T | typeof TOMBSTONE;
+
+interface OverlayState<T, K> {
+  readonly rev: number;
+  readonly delta: ReadonlyMap<K, OverlayEntry<T>>;
+}
+
+/** An incremental base-plus-overlay collection for speculative edits, atomic drafts, and authoritative rebases. */
 export function createTransactionalCollection<T, K = number>(
   options: CollectionOptions<T, K>,
 ): TransactionalCollection<T, K> {
   const { getId, compare, filter } = options;
   const scope = resolveScope(options.scope);
-  const initial = new Map<K, T>();
-  for (const item of options.initial ?? []) initial.set(getId(item), item);
-  const rows = scope.atom<ReadonlyMap<K, T>>(initial);
-  const index = scope.computed(() =>
-    createQueryCollection({ scope, getId, compare, filter, initial: rows.get().values() }),
-  );
-  function write(
-    change: (prev: ReadonlyMap<K, T>) => ReadonlyMap<K, T>,
-    layer?: IntentWriter,
-  ): void {
-    if (layer) layer.update(rows, change);
-    else rows.set(change);
+  const base = new QueryCollectionImpl<T, K>({
+    scope,
+    getId,
+    compare,
+    filter,
+    initial: options.initial,
+  });
+  const EMPTY_DELTA: ReadonlyMap<K, OverlayEntry<T>> = new Map();
+  const overlay = scope.atom<OverlayState<T, K>>({ rev: base._ver, delta: EMPTY_DELTA });
+  let activeUndo: Map<K, OverlayEntry<T>> | undefined;
+
+  function captureUndo(keys: readonly K[]): void {
+    const onStoreWrite = scope._inst?.onStoreWrite;
+    if (onStoreWrite === undefined) return;
+    const first = activeUndo === undefined;
+    if (first) {
+      activeUndo = new Map<K, OverlayEntry<T>>();
+      scheduleFlushHook(scope, () => {
+        activeUndo = undefined;
+      });
+    }
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (!activeUndo!.has(k)) {
+        activeUndo!.set(k, base.has(k) ? (base.get(k) as T) : TOMBSTONE);
+      }
+    }
+    if (first) {
+      onStoreWrite(draftTarget, activeUndo, activeUndo);
+    }
   }
+
+  const draftTarget: DraftStoreTarget<ReadonlyMap<K, OverlayEntry<T>>> = {
+    _dep: overlay as unknown as AtomNode<number>,
+    _draftRead(mode) {
+      return mode === 'effective' ? overlay._val.delta : EMPTY_DELTA;
+    },
+    _draftVersion(mode) {
+      return mode === 'effective' ? overlay._version : getCommittedVersion(overlay);
+    },
+    _draftCommit(delta) {
+      if (delta === activeUndo) {
+        activeUndo = undefined;
+      } else if (delta.size > 0 && scope._inst?.onStoreWrite !== undefined) {
+        captureUndo(Array.from(delta.keys()));
+      }
+      if (delta.size === 0) return;
+      scope.batch(() => {
+        const prevVer = base._ver;
+        for (const [k, entry] of delta) {
+          if (entry === TOMBSTONE) {
+            base.delete(k);
+          } else {
+            base.upsert(entry);
+          }
+        }
+        if (base._ver !== prevVer) {
+          overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+        }
+      });
+    },
+  };
+
+  function currentDelta(): ReadonlyMap<K, OverlayEntry<T>> {
+    const draft = scope._draft;
+    if (draft !== undefined) {
+      return draft.readStore(draftTarget);
+    }
+    return overlay.get().delta;
+  }
+
+  function lookupInDelta(delta: ReadonlyMap<K, OverlayEntry<T>>, id: K): OverlayEntry<T> {
+    if (delta.size > 0 && delta.has(id)) {
+      return delta.get(id)!;
+    }
+    return base.has(id) ? (base.get(id) as T) : TOMBSTONE;
+  }
+
+  function getRangeWithDelta(
+    offset: number,
+    limit: number,
+    delta: ReadonlyMap<K, OverlayEntry<T>>,
+  ): readonly T[] {
+    if (limit === 0) return EMPTY;
+    if (delta.size === 0) {
+      return base.getRange(offset, limit);
+    }
+    const need = offset + limit;
+    const baseSlice = base.getRange(0, need + delta.size);
+    const merged: T[] = [];
+    for (let i = 0; i < baseSlice.length; i++) {
+      const row = baseSlice[i]!;
+      if (!delta.has(getId(row))) merged.push(row);
+    }
+    for (const entry of delta.values()) {
+      if (entry !== TOMBSTONE && (filter === undefined || filter(entry))) {
+        merged.push(entry);
+      }
+    }
+    merged.sort((a, b) => totalCmp(base, a, b));
+    if (offset >= merged.length) return EMPTY;
+    return merged.slice(offset, need);
+  }
+
   return {
     get(id) {
-      return rows.get().get(id);
+      const delta = currentDelta();
+      if (delta.size > 0 && delta.has(id)) {
+        const entry = delta.get(id)!;
+        return entry === TOMBSTONE ? undefined : entry;
+      }
+      return base.get(id);
     },
     get size() {
-      return rows.get().size;
+      const delta = currentDelta();
+      let sz = base.size;
+      if (delta.size > 0) {
+        for (const [k, entry] of delta) {
+          const inBase = base.has(k);
+          if (entry === TOMBSTONE) {
+            if (inBase) sz--;
+          } else if (!inBase) {
+            sz++;
+          }
+        }
+      }
+      return sz;
     },
     getRange(offset, limit) {
-      return index.get().getRange(offset, limit);
+      return getRangeWithDelta(normK(offset), normK(limit), currentDelta());
     },
     range(offset, limit) {
-      return scope.computed(() => index.get().getRange(offset, limit), {
-        equals: (a, b) => a.length === b.length && a.every((row, i) => Object.is(row, b[i])),
-      });
+      const no = normK(offset);
+      const nl = normK(limit);
+      const baseView = no === 0 ? base.topK(nl) : base.range(no, nl);
+      return scope.computed(
+        () => {
+          const draft = scope._draft;
+          if (draft !== undefined) {
+            return getRangeWithDelta(no, nl, draft.readStore(draftTarget));
+          }
+          const ov = overlay.get();
+          if (ov.delta.size === 0) {
+            return baseView.get();
+          }
+          return getRangeWithDelta(no, nl, ov.delta);
+        },
+        { equals: arrEq },
+      );
     },
     upsert(item, layer) {
       const id = getId(item);
-      write(
-        (prev) =>
-          prev.has(id) && Object.is(prev.get(id), item) ? prev : new Map(prev).set(id, item),
-        layer,
-      );
+      if (layer !== undefined) {
+        layer.update(overlay, (prev) => {
+          const cur = lookupInDelta(prev.delta, id);
+          if (cur !== TOMBSTONE && Object.is(cur, item)) return prev;
+          const nextDelta = new Map(prev.delta);
+          nextDelta.set(id, item);
+          return { rev: prev.rev, delta: nextDelta };
+        });
+        return;
+      }
+      const draft = scope._draft;
+      if (draft !== undefined) {
+        const prev = draft.readStore(draftTarget);
+        const cur = lookupInDelta(prev, id);
+        if (cur !== TOMBSTONE && Object.is(cur, item)) return;
+        const nextDelta = new Map(prev);
+        nextDelta.set(id, item);
+        draft.writeStore(draftTarget, nextDelta, true);
+        return;
+      }
+      if (base.has(id) && Object.is(base.get(id), item)) return;
+      captureUndo([id]);
+      scope.batch(() => {
+        base.upsert(item);
+        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      });
     },
     update(id, change, layer) {
-      write((prev) => {
-        if (!prev.has(id)) return prev;
-        const row = change(prev.get(id)!);
-        const next = new Map(prev);
-        next.delete(id);
-        return next.set(getId(row), row);
-      }, layer);
+      if (layer !== undefined) {
+        layer.update(overlay, (prev) => {
+          const cur = lookupInDelta(prev.delta, id);
+          if (cur === TOMBSTONE) return prev;
+          const row = change(cur);
+          const nextId = getId(row);
+          if (Object.is(id, nextId) && Object.is(cur, row)) return prev;
+          const nextDelta = new Map(prev.delta);
+          if (!Object.is(id, nextId)) nextDelta.set(id, TOMBSTONE);
+          nextDelta.set(nextId, row);
+          return { rev: prev.rev, delta: nextDelta };
+        });
+        return;
+      }
+      const draft = scope._draft;
+      if (draft !== undefined) {
+        const prev = draft.readStore(draftTarget);
+        const cur = lookupInDelta(prev, id);
+        if (cur === TOMBSTONE) return;
+        const row = change(cur);
+        const nextId = getId(row);
+        if (Object.is(id, nextId) && Object.is(cur, row)) return;
+        const nextDelta = new Map(prev);
+        if (!Object.is(id, nextId)) nextDelta.set(id, TOMBSTONE);
+        nextDelta.set(nextId, row);
+        draft.writeStore(draftTarget, nextDelta, true);
+        return;
+      }
+      if (!base.has(id)) return;
+      const prev = base.get(id) as T;
+      const row = change(prev);
+      const nextId = getId(row);
+      if (Object.is(id, nextId) && Object.is(prev, row)) return;
+      captureUndo(Object.is(id, nextId) ? [id] : [id, nextId]);
+      scope.batch(() => {
+        base.update(id, () => row);
+        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      });
     },
     delete(id, layer) {
-      write((prev) => {
-        if (!prev.has(id)) return prev;
-        const next = new Map(prev);
-        next.delete(id);
-        return next;
-      }, layer);
+      if (layer !== undefined) {
+        layer.update(overlay, (prev) => {
+          const cur = lookupInDelta(prev.delta, id);
+          if (cur === TOMBSTONE) return prev;
+          const nextDelta = new Map(prev.delta);
+          nextDelta.set(id, TOMBSTONE);
+          return { rev: prev.rev, delta: nextDelta };
+        });
+        return;
+      }
+      const draft = scope._draft;
+      if (draft !== undefined) {
+        const prev = draft.readStore(draftTarget);
+        const cur = lookupInDelta(prev, id);
+        if (cur === TOMBSTONE) return;
+        const nextDelta = new Map(prev);
+        nextDelta.set(id, TOMBSTONE);
+        draft.writeStore(draftTarget, nextDelta, true);
+        return;
+      }
+      if (!base.has(id)) return;
+      captureUndo([id]);
+      scope.batch(() => {
+        base.delete(id);
+        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      });
     },
   };
 }

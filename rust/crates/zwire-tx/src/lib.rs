@@ -25,9 +25,10 @@ use core::mem::DropGuard;
 use zwire_core::internal::{
     AnyVal, DraftInterceptor, LayerIntentRecord, alloc_token, emit_captured_write,
     eval_computed_for_draft, get_committed_val, get_committed_ver, get_effective_val_and_ver,
-    has_atom_ext, is_external_node, poll_external_if_needed, pop_write_capture, push_layer_intent,
-    push_write_capture, recompute_atom_effective_value, restore_atom_snapshot,
-    should_forward_captured_write, strip_layer_intents, with_draft, write_atom_base_raw,
+    has_atom_ext, has_write_listeners, is_external_node, poll_external_if_needed,
+    pop_write_capture, push_layer_intent, push_write_capture, recompute_atom_effective_value,
+    restore_atom_snapshot, snapshot_and_strip_layer, strip_layer_intents, with_draft,
+    write_atom_base_raw,
 };
 use zwire_core::{Atom, CoreError, NodeId, Scope, Signal};
 
@@ -111,15 +112,17 @@ pub struct OptimisticLayer {
     scope: Scope,
     seq: u64,
     active: bool,
-    touched: Vec<NodeId>,
+    first_touched: Option<NodeId>,
+    extra_touched: Vec<NodeId>,
 }
 
 impl fmt::Debug for OptimisticLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = usize::from(self.first_touched.is_some()) + self.extra_touched.len();
         f.debug_struct("OptimisticLayer")
             .field("seq", &self.seq)
             .field("active", &self.active)
-            .field("touched_count", &self.touched.len())
+            .field("touched_count", &count)
             .finish_non_exhaustive()
     }
 }
@@ -132,7 +135,8 @@ impl OptimisticLayer {
             scope: scope.clone(),
             seq,
             active: true,
-            touched: Vec::new(),
+            first_touched: None,
+            extra_touched: Vec::new(),
         }
     }
 
@@ -169,12 +173,23 @@ impl OptimisticLayer {
             layer_seq: self.seq,
             updater: erased,
         };
-        let was_touched = self.touched.contains(&id);
-        if !was_touched {
-            self.touched.push(id);
-        }
+        let (was_touched, inserted_first) = if self.first_touched == Some(id) {
+            (true, false)
+        } else if self.first_touched.is_none() {
+            self.first_touched = Some(id);
+            (false, true)
+        } else if self.extra_touched.contains(&id) {
+            (true, false)
+        } else {
+            self.extra_touched.push(id);
+            (false, false)
+        };
         if push_layer_intent(&self.scope, id, rec).is_err() && !was_touched {
-            self.touched.pop();
+            if inserted_first {
+                self.first_touched = None;
+            } else {
+                self.extra_touched.pop();
+            }
         }
     }
 
@@ -185,14 +200,16 @@ impl OptimisticLayer {
             return;
         }
         self.active = false;
-        if self.touched.is_empty() {
+        let Some(first) = self.first_touched.take() else {
             return;
-        }
-        let touched = core::mem::take(&mut self.touched);
+        };
+        let extra = core::mem::take(&mut self.extra_touched);
         let seq = self.seq;
         let sc = self.scope.clone();
         sc.batch(|| {
-            for id in touched {
+            strip_layer_intents(&sc, first, seq);
+            let _ = recompute_atom_effective_value(&sc, first);
+            for id in extra {
                 strip_layer_intents(&sc, id, seq);
                 let _ = recompute_atom_effective_value(&sc, id);
             }
@@ -233,8 +250,20 @@ impl OptimisticLayer {
             return atomic_writes(&self.scope, &[], None, server_update);
         }
         self.active = false;
-        let touched = core::mem::take(&mut self.touched);
-        atomic_writes(&self.scope, &touched, Some(self.seq), server_update)
+        let first = self.first_touched.take();
+        if self.extra_touched.is_empty() {
+            match first {
+                Some(id) => atomic_writes(&self.scope, &[id], Some(self.seq), server_update),
+                None => atomic_writes(&self.scope, &[], Some(self.seq), server_update),
+            }
+        } else {
+            let mut touched = Vec::with_capacity(1 + self.extra_touched.len());
+            if let Some(id) = first {
+                touched.push(id);
+            }
+            touched.extend(core::mem::take(&mut self.extra_touched));
+            atomic_writes(&self.scope, &touched, Some(self.seq), server_update)
+        }
     }
 }
 
@@ -247,14 +276,10 @@ fn atomic_writes<R, E>(
     write: impl FnOnce() -> Result<R, E>,
 ) -> Result<R, E> {
     sc.batch(|| {
-        let undo: Rc<RefCell<BTreeMap<NodeId, UndoEntry>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        let mut initial_undo: Vec<(NodeId, UndoEntry, bool)> = Vec::with_capacity(touched.len());
         for &id in touched {
-            if let (Ok(pb), Ok(pbv), Ok((pe, pev))) = (
-                get_committed_val(sc, id),
-                get_committed_ver(sc, id),
-                get_effective_val_and_ver(sc, id),
-            ) {
-                undo.borrow_mut().insert(
+            if let Some((pb, pbv, pe, pev)) = snapshot_and_strip_layer(sc, id, remove_layer) {
+                initial_undo.push((
                     id,
                     UndoEntry {
                         base_val: pb,
@@ -262,17 +287,20 @@ fn atomic_writes<R, E>(
                         eff_val: pe,
                         eff_ver: pev,
                     },
-                );
-            }
-            if let Some(seq) = remove_layer {
-                strip_layer_intents(sc, id, seq);
+                    false,
+                ));
             }
         }
 
-        let buffered: Rc<RefCell<Vec<WriteRecord>>> = Rc::new(RefCell::new(Vec::new()));
+        let undo: Rc<RefCell<Vec<(NodeId, UndoEntry, bool)>>> = Rc::new(RefCell::new(initial_undo));
         let cap_token = alloc_token(sc);
+        let buffered: Option<Rc<RefCell<Vec<WriteRecord>>>> = if has_write_listeners(sc) {
+            Some(Rc::new(RefCell::new(Vec::new())))
+        } else {
+            None
+        };
         let undo_cap = Rc::clone(&undo);
-        let buf_cap = Rc::clone(&buffered);
+        let buf_cap = buffered.as_ref().map(Rc::clone);
         let sc_cap = sc.downgrade();
         push_write_capture(
             sc,
@@ -282,24 +310,30 @@ fn atomic_writes<R, E>(
                     return;
                 };
                 {
-                    let mut map = undo_cap.borrow_mut();
-                    map.entry(id).or_insert_with(|| {
+                    let mut list = undo_cap.borrow_mut();
+                    if let Some(slot) = list.iter_mut().find(|(nid, _, _)| *nid == id) {
+                        slot.2 = true;
+                    } else {
                         let (pe, pev) = if has_atom_ext(&sc_cap, id) {
                             get_effective_val_and_ver(&sc_cap, id)
                                 .unwrap_or_else(|_| (Rc::clone(prev_base), prev_base_ver))
                         } else {
                             (Rc::clone(prev_base), prev_base_ver)
                         };
-                        UndoEntry {
-                            base_val: Rc::clone(prev_base),
-                            base_ver: prev_base_ver,
-                            eff_val: pe,
-                            eff_ver: pev,
-                        }
-                    });
+                        list.push((
+                            id,
+                            UndoEntry {
+                                base_val: Rc::clone(prev_base),
+                                base_ver: prev_base_ver,
+                                eff_val: pe,
+                                eff_ver: pev,
+                            },
+                            true,
+                        ));
+                    }
                 }
-                if should_forward_captured_write(&sc_cap) {
-                    buf_cap.borrow_mut().push(WriteRecord {
+                if let Some(buf) = &buf_cap {
+                    buf.borrow_mut().push(WriteRecord {
                         id,
                         prev_base: Rc::clone(prev_base),
                         next_base: Rc::clone(next_base),
@@ -313,7 +347,7 @@ fn atomic_writes<R, E>(
         let guard = DropGuard::new((sc.clone(), cap_token, Rc::clone(&undo)), |(s, tok, u)| {
             pop_write_capture(&s, tok);
             let entries = core::mem::take(&mut *u.borrow_mut());
-            for (id, entry) in entries {
+            for (id, entry, _) in entries {
                 restore_atom_snapshot(
                     &s,
                     id,
@@ -331,13 +365,18 @@ fn atomic_writes<R, E>(
                 let (s, tok, _u) = DropGuard::dismiss(guard);
                 pop_write_capture(&s, tok);
 
-                let writes = core::mem::take(&mut *buffered.borrow_mut());
-                for w in writes {
-                    emit_captured_write(sc, w.id, &w.prev_base, &w.next_base, w.prev_base_ver);
+                if let Some(buffered) = buffered {
+                    let writes = core::mem::take(&mut *buffered.borrow_mut());
+                    for w in writes {
+                        emit_captured_write(sc, w.id, &w.prev_base, &w.next_base, w.prev_base_ver);
+                    }
                 }
                 if remove_layer.is_some() {
-                    for &id in touched {
-                        let _ = recompute_atom_effective_value(sc, id);
+                    let entries = undo.borrow();
+                    for &(id, _, written) in entries.iter() {
+                        if !written {
+                            let _ = recompute_atom_effective_value(sc, id);
+                        }
                     }
                 }
                 Ok(val)

@@ -11,8 +11,12 @@
 extern crate alloc;
 
 mod collection;
+mod keyed_collection;
 
-pub use collection::{AcceptAll, Collection, ItemFilter, TopKViewId};
+pub use collection::{
+    AcceptAll, BySortKey, CachedSortKey, Collection, ItemFilter, NoSortKey, SortKey, TopKViewId,
+};
+pub use keyed_collection::KeyedCollection;
 
 #[cfg(test)]
 mod tests;

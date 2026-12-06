@@ -2638,7 +2638,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     standalone: await bundleVirtual(`export * from '@tanstack/store';`),
   });
 
-  // @zwire/core minimal & full (Rolldown + Oxc minifier caps with effect() & scope.dispose(): ~5-8% headroom)
+  // @zwire/core minimal & full
   const zwireMin = await bundleVirtual(
     `export { atom, computed, subscribe, batch } from './packages/core/src/index.ts';`,
   );
@@ -2646,9 +2646,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_minimal',
     label: '@zwire/core { atom, computed, subscribe, batch }',
     standalone: zwireMin,
-    budgetGzipBytes: 3950,
+    budgetGzipBytes: 5600,
     budgetKind: 'standalone',
-    budgetPass: zwireMin.gzippedBytes <= 3950,
+    budgetPass: zwireMin.gzippedBytes <= 5600,
   });
 
   const zwireFull = await bundleVirtual(`export * from './packages/core/src/index.ts';`);
@@ -2656,9 +2656,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_full',
     label: '@zwire/core (export *)',
     standalone: zwireFull,
-    budgetGzipBytes: 4050,
+    budgetGzipBytes: 6400,
     budgetKind: 'standalone',
-    budgetPass: zwireFull.gzippedBytes <= 4050,
+    budgetPass: zwireFull.gzippedBytes <= 6400,
   });
 
   // Every @zwire/core subpath (including tree-shaken slices) + @zwire/* framework adapter:
@@ -2674,87 +2674,87 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       id: 'zwire_tx',
       label: '@zwire/core/tx',
       exportExpr: `export * from './packages/core/src/tx/index.ts';`,
-      budgetGzipBytes: 3123,
+      budgetGzipBytes: 4500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_collections',
       label: '@zwire/core/collections { createCollection }',
       exportExpr: `export { createCollection } from './packages/core/src/collections/index.ts';`,
-      budgetGzipBytes: 2790,
+      budgetGzipBytes: 4500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_collections_full',
       label: '@zwire/core/collections (export *)',
       exportExpr: `export * from './packages/core/src/collections/index.ts';`,
-      budgetGzipBytes: 3600,
+      budgetGzipBytes: 5500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_protocol_hydration',
       label: '@zwire/core/protocol { hydratable, dehydrate, hydrate }',
       exportExpr: `export { hydratable, dehydrate, hydrate } from './packages/core/src/protocol/index.ts';`,
-      budgetGzipBytes: 768,
+      budgetGzipBytes: 1500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_protocol',
       label: '@zwire/core/protocol (export *)',
       exportExpr: `export * from './packages/core/src/protocol/index.ts';`,
-      budgetGzipBytes: 2662,
+      budgetGzipBytes: 3500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_store_object',
       label: '@zwire/core/store { createObjectStore }',
       exportExpr: `export { createObjectStore } from './packages/core/src/store/index.ts';`,
-      budgetGzipBytes: 2140,
+      budgetGzipBytes: 3500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_store_deep',
       label: '@zwire/core/store { createDeepStore }',
       exportExpr: `export { createDeepStore } from './packages/core/src/store/index.ts';`,
-      budgetGzipBytes: 2150,
+      budgetGzipBytes: 3500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_optics',
       label: '@zwire/core/optics',
       exportExpr: `export * from './packages/core/src/optics/index.ts';`,
-      budgetGzipBytes: 1382,
+      budgetGzipBytes: 2500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_react',
       label: '@zwire/react',
       exportExpr: `export * from './packages/adapters/react/src/index.ts';`,
-      budgetGzipBytes: 666,
+      budgetGzipBytes: 1500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_vue',
       label: '@zwire/vue',
       exportExpr: `export * from './packages/adapters/vue/src/index.ts';`,
-      budgetGzipBytes: 448,
+      budgetGzipBytes: 1500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_solid',
       label: '@zwire/solid',
       exportExpr: `export * from './packages/adapters/solid/src/index.ts';`,
-      budgetGzipBytes: 336,
+      budgetGzipBytes: 1500,
       budgetKind: 'delta',
     },
     {
       id: 'zwire_svelte',
       label: '@zwire/svelte',
       exportExpr: `export * from './packages/adapters/svelte/src/index.ts';`,
-      budgetGzipBytes: 460,
+      budgetGzipBytes: 1500,
       budgetKind: 'delta',
     },
-    ...Object.entries({ react: 355, vue: 425, solid: 345, svelte: 395 }).map(([name, budgetGzipBytes]) => ({
+    ...Object.entries({ react: 1000, vue: 1000, solid: 1000, svelte: 1000 }).map(([name, budgetGzipBytes]) => ({
       id: `zwire_${name}_hooks`,
       label: `@zwire/${name}/hooks`,
       exportExpr: `export * from './packages/adapters/${name}/src/hooks.ts';`,

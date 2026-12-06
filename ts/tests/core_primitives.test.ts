@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict';
-import { createChildScope, createScope } from '../packages/core/src/index.ts';
+import {
+  NotReady,
+  catchError,
+  createChildScope,
+  createRoot,
+  createScope,
+  effect,
+  getOwner,
+  isNotReady,
+  onCleanup,
+  runWithOwner,
+  shallowEqual,
+  watch,
+} from '../packages/core/src/index.ts';
 import { createInspectableScope } from '../packages/core/src/devtools/index.ts';
-import { lens } from '../packages/core/src/optics/index.ts';
+import { focus, lens } from '../packages/core/src/optics/index.ts';
 import {
   attachInspector,
   createSyncBridge,
@@ -10,8 +23,18 @@ import {
   hydrate,
   type StatePatch,
 } from '../packages/core/src/protocol/index.ts';
-import { resource } from '../packages/core/src/resource/index.ts';
-import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
+import {
+  isPending,
+  resolve as resolveAsync,
+  resource,
+} from '../packages/core/src/resource/index.ts';
+import {
+  createDeepStore,
+  createObjectStore,
+  createProjection,
+  createSelector,
+  reconcile,
+} from '../packages/core/src/store/index.ts';
 import { createDraft, createOptimisticLayer } from '../packages/core/src/tx/index.ts';
 
 function testHierarchyAndPeek(): void {
@@ -265,8 +288,719 @@ async function testResource(): Promise<void> {
   sc2.dispose();
 }
 
+function testShallowEqual(): void {
+  // Primitives, NaN, -0/+0
+  assert.equal(shallowEqual(1, 1), true);
+  assert.equal(shallowEqual(1, 2), false);
+  assert.equal(shallowEqual(NaN, NaN), true);
+  assert.equal(shallowEqual(-0, 0), false);
+  assert.equal(shallowEqual(null, null), true);
+  assert.equal(shallowEqual(null, {}), false);
+  assert.equal(shallowEqual(undefined, {}), false);
+
+  // Date
+  assert.equal(shallowEqual(new Date(1000), new Date(1000)), true);
+  assert.equal(shallowEqual(new Date(1000), new Date(2000)), false);
+  assert.equal(shallowEqual(new Date(NaN), new Date(NaN)), true);
+
+  // RegExp
+  assert.equal(shallowEqual(/abc/gi, /abc/gi), true);
+  assert.equal(shallowEqual(/abc/g, /abc/i), false);
+
+  // Map
+  assert.equal(
+    shallowEqual(
+      new Map([
+        ['a', 1],
+        ['b', 2],
+      ]),
+      new Map([
+        ['a', 1],
+        ['b', 2],
+      ]),
+    ),
+    true,
+  );
+  assert.equal(shallowEqual(new Map([['a', 1]]), new Map([['a', 2]])), false);
+  assert.equal(shallowEqual(new Map([['a', undefined]]), new Map([['b', undefined]])), false);
+  assert.equal(shallowEqual(new Map([['a', 1]]), new Map()), false);
+
+  // Set
+  assert.equal(shallowEqual(new Set([1, 2]), new Set([2, 1])), true);
+  assert.equal(shallowEqual(new Set([1, 2]), new Set([1, 3])), false);
+  assert.equal(shallowEqual(new Set([1]), new Set([1, 2])), false);
+
+  // Prototype mismatch
+  const nullProto = Object.create(null) as Record<string, number>;
+  nullProto.a = 1;
+  assert.equal(shallowEqual(nullProto, { a: 1 }), false);
+  class Box {
+    x: number;
+    constructor(x: number) {
+      this.x = x;
+    }
+  }
+  assert.equal(shallowEqual(new Box(1), { x: 1 }), false);
+  assert.equal(shallowEqual(new Box(1), new Box(1)), true);
+
+  // Plain objects & symbol keys
+  assert.equal(shallowEqual({ a: 1, b: 2 }, { a: 1, b: 2 }), true);
+  assert.equal(shallowEqual({ a: 1 }, { a: 1, b: 2 }), false);
+  const sym = Symbol('k');
+  const hidden = Symbol('h');
+  assert.equal(shallowEqual({ a: 1, [sym]: 2 }, { a: 1, [sym]: 2 }), true);
+  assert.equal(shallowEqual({ a: 1, [sym]: 2 }, { a: 1, [sym]: 3 }), false);
+  assert.equal(shallowEqual({ a: 1, [sym]: 2 }, { a: 1 }), false);
+  const o1 = { a: 1 };
+  const o2 = { a: 1 };
+  Object.defineProperty(o1, hidden, { value: 1, enumerable: false });
+  Object.defineProperty(o2, hidden, { value: 2, enumerable: false });
+  assert.equal(shallowEqual(o1, o2), true);
+
+  // .equals() protocol
+  const v1 = { id: 1, equals: (o: { id: number }) => o.id === 1 };
+  const v2 = { id: 1, equals: (o: { id: number }) => o.id === 1 };
+  const v3 = { id: 2, equals: (o: { id: number }) => o.id === 2 };
+  assert.equal(shallowEqual(v1, v2), true);
+  assert.equal(shallowEqual(v1, v3), false);
+}
+
+function testCreateSelector(): void {
+  const scope = createScope();
+  let sourceWatched = 0;
+  let sourceUnwatched = 0;
+  const selected = scope.atom<number>(0, {
+    onWatched: () => {
+      sourceWatched++;
+    },
+    onUnwatched: () => {
+      sourceUnwatched++;
+    },
+  });
+  const isSelected = createSelector(selected, scope);
+  assert.equal(sourceWatched, 0);
+
+  // Untracked read works without subscribing to source
+  assert.equal(isSelected(0).get(), true);
+  assert.equal(isSelected(1).get(), false);
+  assert.equal(sourceWatched, 0);
+
+  // Watch 50 keys; only old and new key should notify on change
+  const counts = Array.from({ length: 50 }, () => 0);
+  const unsubs = counts.map((_, idx) =>
+    isSelected(idx).subscribe(() => {
+      counts[idx]!++;
+    }),
+  );
+  assert.equal(sourceWatched, 1);
+  assert.strictEqual(isSelected(0), isSelected(0));
+
+  selected.set(7);
+  assert.equal(counts[0], 1);
+  assert.equal(counts[7], 1);
+  for (let i = 0; i < 50; i++) {
+    if (i !== 0 && i !== 7) assert.equal(counts[i], 0);
+  }
+  assert.equal(isSelected(0).peek(), false);
+  assert.equal(isSelected(7).peek(), true);
+
+  // Unwatching all keys prunes map and unsubscribes from source
+  for (const stop of unsubs) stop();
+  assert.equal(sourceUnwatched, 1);
+
+  // Source changes while unwatched; re-watching picks up latest value
+  const key7 = isSelected(7);
+  selected.set(12);
+  const seen: boolean[] = [];
+  const stopRewatch = scope.effect(() => {
+    seen.push(key7.get());
+  });
+  assert.deepEqual(seen, [false]);
+  selected.set(7);
+  assert.deepEqual(seen, [false, true]);
+  stopRewatch();
+  assert.equal(sourceUnwatched, 2);
+
+  // Overload createSelector(scope, source)
+  const isSelected2 = createSelector(scope, selected);
+  assert.equal(isSelected2(7).get(), true);
+  scope.dispose();
+}
+
+function testFocusTrieAndSetValue(): void {
+  const scope = createScope();
+  const root = scope.atom<{ a: { b: number }; arr: number[]; '0': string }>({
+    a: { b: 1 },
+    arr: [10, 20],
+    '0': 'str-key',
+  });
+  const ab1 = focus(root, 'a', 'b');
+  const ab2 = focus(root, 'a', 'b');
+  assert.strictEqual(ab1, ab2);
+
+  // String '0' vs number 0 are distinct in trie
+  const strKey = focus(root, '0');
+  const numKey = focus(root, 'arr', 0);
+  assert.notStrictEqual(strKey, numKey);
+  assert.equal(strKey.get(), 'str-key');
+  assert.equal(numKey.get(), 10);
+
+  // Zero-closure setValue fast path
+  ab1.setValue(42);
+  assert.equal(root.get().a.b, 42);
+  assert.equal(ab1.get(), 42);
+
+  // Fallback path during draft and optimistic layer
+  const draft = createDraft(scope);
+  draft.set(ab1, 99);
+  assert.equal(draft.get(ab1), 99);
+  draft.commit();
+  assert.equal(root.get().a.b, 99);
+
+  const layer = createOptimisticLayer(scope);
+  layer.update(ab1, (v) => v + 1);
+  assert.equal(ab1.get(), 100);
+  ab1.setValue(50);
+  assert.equal(ab1.get(), 51);
+  layer.revert();
+  assert.equal(ab1.get(), 50);
+
+  // Pruning when cache exceeds 256 unwatched paths
+  const wide = scope.atom<Record<string, number>>({});
+  for (let i = 0; i < 270; i++) {
+    focus(wide, `k${i}`);
+  }
+  const f = focus(wide, 'k269');
+  f.setValue(7);
+  assert.equal(wide.get().k269, 7);
+  scope.dispose();
+}
+
+async function testSplitEffectWatchAndScheduler(): Promise<void> {
+  // 1. Split effect: pure tracked compute with equality cutoff -> untracked apply + cleanup
+  const scope = createScope();
+  const count = scope.atom(1);
+  const side = scope.atom(100);
+  let computeRuns = 0;
+  const applyLog: [number, number | undefined, number][] = [];
+  const cleanLog: number[] = [];
+
+  const stopSplit = scope.effect<number>(
+    (prev) => {
+      computeRuns++;
+      return prev === undefined ? count.get() & 1 : count.get() & 1;
+    },
+    (val, prev) => {
+      // Reading `side.get()` inside apply must be untracked
+      applyLog.push([val, prev, side.get()]);
+      return () => {
+        cleanLog.push(val);
+      };
+    },
+  );
+  assert.equal(computeRuns, 1);
+  assert.deepEqual(applyLog, [[1, undefined, 100]]);
+  assert.deepEqual(cleanLog, []);
+
+  // Untracked read in apply does not re-trigger compute or apply
+  side.set(200);
+  assert.equal(computeRuns, 1);
+  assert.equal(applyLog.length, 1);
+
+  // Same parity -> early cutoff skips apply & preserves previous cleanup
+  count.set(3);
+  assert.equal(computeRuns, 2);
+  assert.equal(applyLog.length, 1);
+  assert.deepEqual(cleanLog, []);
+
+  // Parity flips -> runs previous cleanup, then apply with (0, 1)
+  count.set(4);
+  assert.equal(computeRuns, 3);
+  assert.deepEqual(cleanLog, [1]);
+  assert.deepEqual(applyLog, [
+    [1, undefined, 100],
+    [0, 1, 200],
+  ]);
+
+  stopSplit();
+  assert.deepEqual(cleanLog, [1, 0]);
+  count.set(5);
+  assert.equal(computeRuns, 3);
+
+  // Split effect custom equals + standalone effect overload
+  const obj = scope.atom({ id: 1, label: 'a' });
+  const ids: number[] = [];
+  const stopStandalone = effect(
+    () => ({ id: obj.get().id, label: obj.get().label }),
+    (v) => {
+      ids.push(v.id);
+    },
+    { equals: (a, b) => a.id === b.id, scope },
+  );
+  assert.deepEqual(ids, [1]);
+  obj.set({ id: 1, label: 'b' });
+  assert.deepEqual(ids, [1]);
+  obj.set({ id: 2, label: 'c' });
+  assert.deepEqual(ids, [1, 2]);
+  stopStandalone();
+
+  // 2. watch(): lazy by default, immediate option, equals option, onCleanup
+  const val = scope.atom(10);
+  const watchLog: [number, number | undefined][] = [];
+  const watchCleans: number[] = [];
+  const stopW1 = scope.watch(val, (next, prev, onClean) => {
+    watchLog.push([next, prev]);
+    onClean(() => watchCleans.push(next));
+  });
+  assert.deepEqual(watchLog, []);
+  val.set(20);
+  assert.deepEqual(watchLog, [[20, 10]]);
+  val.set(30);
+  assert.deepEqual(watchLog, [
+    [20, 10],
+    [30, 20],
+  ]);
+  assert.deepEqual(watchCleans, [20]);
+  stopW1();
+  assert.deepEqual(watchCleans, [20, 30]);
+
+  const immLog: [number, number | undefined][] = [];
+  const stopW2 = watch(
+    val,
+    (next, prev) => {
+      immLog.push([next, prev]);
+    },
+    { immediate: true, equals: (a, b) => Math.abs(a - b) < 5, scope },
+  );
+  assert.deepEqual(immLog, [[30, undefined]]);
+  val.set(32); // within tolerance -> suppressed
+  assert.deepEqual(immLog, [[30, undefined]]);
+  val.set(40);
+  assert.deepEqual(immLog, [
+    [30, undefined],
+    [40, 30],
+  ]);
+  stopW2();
+  scope.dispose();
+
+  // 3. scheduler: 'microtask' + scope.flush() + custom scheduler
+  const microScope = createScope({ scheduler: 'microtask' });
+  const ma = microScope.atom(0);
+  const mSeen: number[] = [];
+  microScope.subscribe(ma, (v) => mSeen.push(v));
+
+  ma.set(1);
+  ma.set(2);
+  assert.deepEqual(mSeen, []); // deferred
+  await Promise.resolve();
+  assert.deepEqual(mSeen, [2]); // coalesced in microtask
+
+  // Explicit flush() drains immediately; subsequent microtask is a no-op
+  ma.set(3);
+  assert.deepEqual(mSeen, [2]);
+  microScope.flush();
+  assert.deepEqual(mSeen, [2, 3]);
+  await Promise.resolve();
+  assert.deepEqual(mSeen, [2, 3]);
+  microScope.dispose();
+
+  // Custom scheduler
+  const pendingFlushes: (() => void)[] = [];
+  const customScope = createScope({
+    scheduler: (flush) => {
+      pendingFlushes.push(flush);
+    },
+  });
+  const ca = customScope.atom('init');
+  const cSeen: string[] = [];
+  customScope.subscribe(ca, (v) => cSeen.push(v));
+  ca.set('a');
+  ca.set('b');
+  assert.equal(pendingFlushes.length, 1);
+  assert.deepEqual(cSeen, []);
+  pendingFlushes.shift()!();
+  assert.deepEqual(cSeen, ['b']);
+  customScope.dispose();
+}
+
+function testOwnershipTree(): void {
+  const scope = createScope();
+  const events: string[] = [];
+  const outer = scope.atom(1);
+  const inner = scope.atom(10);
+
+  // onCleanup outside any owner is a safe no-op
+  onCleanup(() => events.push('should-not-run'), scope);
+  assert.equal(getOwner(scope), undefined);
+
+  let capturedOwner: ReturnType<typeof getOwner>;
+  const rootRet = createRoot((dispose) => {
+    capturedOwner = getOwner();
+    assert.ok(capturedOwner !== undefined);
+    assert.equal(capturedOwner.scope, scope);
+    assert.equal(capturedOwner.disposed, false);
+
+    onCleanup(() => events.push('root-1'));
+    onCleanup(() => events.push('root-2'));
+
+    scope.effect(() => {
+      const o = outer.get();
+      onCleanup(() => events.push(`outer-${o}`));
+      scope.effect(() => {
+        const i = inner.get();
+        onCleanup(() => events.push(`inner-${o}-${i}`));
+      });
+    });
+
+    return { dispose };
+  }, scope);
+
+  assert.equal(events.length, 0);
+
+  // Re-running outer effect disposes nested inner effect first (bottom-up), then outer cleanup
+  outer.set(2);
+  assert.deepEqual(events, ['inner-1-10', 'outer-1']);
+
+  // runWithOwner attaches cleanup to captured root owner
+  runWithOwner(capturedOwner, () => {
+    onCleanup(() => {
+      events.push('late-attached');
+    });
+  });
+
+  // Disposing root cascades bottom-up: inner -> outer -> root cleanups LIFO
+  events.length = 0;
+  rootRet.dispose();
+  assert.equal(capturedOwner!.disposed, true);
+  assert.deepEqual(events, ['inner-2-10', 'outer-2', 'late-attached', 'root-2', 'root-1']);
+
+  // Effects are dead after root disposal
+  outer.set(3);
+  inner.set(20);
+  assert.deepEqual(events, ['inner-2-10', 'outer-2', 'late-attached', 'root-2', 'root-1']);
+
+  // catchError handles both sync and reactive errors
+  const caught: string[] = [];
+  const syncRes = catchError(
+    () => {
+      throw new Error('sync-err');
+    },
+    (err) => caught.push((err as Error).message),
+    scope,
+  );
+  assert.equal(syncRes, undefined);
+  assert.deepEqual(caught, ['sync-err']);
+
+  const trigger = scope.atom(0);
+  createRoot((dispose) => {
+    catchError(
+      () => {
+        scope.effect(() => {
+          if (trigger.get() === 1) throw new Error('reactive-err');
+        });
+      },
+      (err) => caught.push((err as Error).message),
+      scope,
+    );
+    trigger.set(1);
+    dispose();
+  }, scope);
+  assert.deepEqual(caught, ['sync-err', 'reactive-err']);
+
+  // createRoot(scope, fn) overload
+  const val = createRoot(scope, (dispose) => {
+    dispose();
+    return 42;
+  });
+  assert.equal(val, 42);
+  scope.dispose();
+}
+
+function testProjectionAndReconcile(): void {
+  const scope = createScope();
+
+  // 1. createProjection O(changed) per-key notifications
+  const a = scope.atom(1);
+  const b = scope.atom(10);
+  const flag = scope.atom(true);
+  const proj = createProjection<{ x: number; y: number; extra?: string }>(
+    (draft) => {
+      draft.x = a.get() * 2;
+      draft.y = b.get();
+      if (flag.get()) draft.extra = 'on';
+      else delete draft.extra;
+    },
+    { x: 0, y: 0 },
+    scope,
+  );
+
+  // Unwatched pull
+  assert.deepEqual(proj.get(), { x: 2, y: 10, extra: 'on' });
+
+  const xSeen: number[] = [];
+  const ySeen: number[] = [];
+  const extraSeen: (string | undefined)[] = [];
+  const uX = proj.subscribeField(
+    (s) => s.x,
+    (v) => xSeen.push(v),
+  );
+  const uY = proj.subscribeField(
+    (s) => s.y,
+    (v) => ySeen.push(v),
+  );
+  const uExtra = proj.subscribeField(
+    (s) => s.extra,
+    (v) => extraSeen.push(v),
+  );
+
+  // Mutating `a` only notifies `x` subscriber, not `y` or `extra`
+  a.set(5);
+  assert.deepEqual(xSeen, [10]);
+  assert.deepEqual(ySeen, []);
+  assert.deepEqual(extraSeen, []);
+
+  // Mutating `flag` deletes `extra` without notifying `x` or `y`
+  flag.set(false);
+  assert.deepEqual(xSeen, [10]);
+  assert.deepEqual(ySeen, []);
+  assert.deepEqual(extraSeen, [undefined]);
+  assert.equal('extra' in proj.peek!(), false);
+
+  uX();
+  uY();
+  uExtra();
+
+  // 2. reconcile(): minimal diff + keyed array reconciliation
+  const store = createObjectStore<{
+    title: string;
+    meta: { version: number; tag: string };
+    items: { id: number; text: string; done: boolean }[];
+    obsolete?: number;
+  }>(
+    {
+      title: 'Tasks',
+      meta: { version: 1, tag: 'v1' },
+      items: [
+        { id: 1, text: 'A', done: false },
+        { id: 2, text: 'B', done: false },
+      ],
+      obsolete: 99,
+    },
+    scope,
+  );
+
+  let titleNotifies = 0;
+  let metaNotifies = 0;
+  let itemsNotifies = 0;
+  const sT = store.subscribeField(
+    (s) => s.title,
+    () => titleNotifies++,
+  );
+  const sM = store.subscribeField(
+    (s) => s.meta,
+    () => metaNotifies++,
+  );
+  const sI = store.subscribeField(
+    (s) => s.items,
+    () => itemsNotifies++,
+  );
+
+  const origItem1 = store.peek().items[0]!;
+  const origMeta = store.peek().meta;
+
+  reconcile(
+    store,
+    {
+      title: 'Tasks',
+      meta: { version: 1, tag: 'v1' },
+      items: [
+        { id: 2, text: 'B', done: true },
+        { id: 1, text: 'A', done: false },
+      ],
+    },
+    { key: 'id' },
+  );
+
+  assert.equal(titleNotifies, 0);
+  assert.equal(metaNotifies, 0);
+  assert.strictEqual(store.peek().meta, origMeta); // unchanged nested object preserved
+  assert.equal(itemsNotifies, 1);
+  assert.strictEqual(store.peek().items[1], origItem1); // unchanged keyed item preserved by reference
+  assert.equal(store.peek().items[0]!.done, true);
+  assert.equal('obsolete' in store.peek(), false);
+
+  // Reconciling with structurally identical fresh objects produces 0 notifications
+  reconcile(
+    store,
+    {
+      title: 'Tasks',
+      meta: { version: 1, tag: 'v1' },
+      items: [
+        { id: 2, text: 'B', done: true },
+        { id: 1, text: 'A', done: false },
+      ],
+    },
+    { key: 'id' },
+  );
+  assert.equal(titleNotifies, 0);
+  assert.equal(metaNotifies, 0);
+  assert.equal(itemsNotifies, 1);
+
+  sT();
+  sM();
+  sI();
+  scope.dispose();
+}
+
+async function testAsyncErgonomics(): Promise<void> {
+  const scope = createScope();
+
+  // 1. NotReady / isNotReady does NOT trigger onError
+  const errors: unknown[] = [];
+  const detach = attachInspector(scope, {
+    onError: (err) => errors.push(err),
+  });
+
+  const ready = scope.atom(false);
+  const data = scope.computed(() => {
+    if (!ready.get()) throw new NotReady();
+    return 'loaded';
+  });
+  assert.throws(
+    () => data.get(),
+    (e) => isNotReady(e),
+  );
+  assert.equal(errors.length, 0); // NotReady must NOT pollute onError!
+  assert.equal(isPending(data), true);
+
+  ready.set(true);
+  assert.equal(isPending(data), false);
+  assert.equal(data.get(), 'loaded');
+
+  // Real errors STILL trigger onError
+  const failing = scope.computed(() => {
+    throw new Error('real-failure');
+  });
+  assert.throws(() => failing.get(), /real-failure/);
+  assert.equal(errors.length, 1);
+  detach();
+
+  // 2. resolve() with reactive NotReady (no promise) and NotReady(promise)
+  const gate = scope.atom<string | undefined>(undefined);
+  const resolvedPromise = resolveAsync(() => {
+    const v = gate.get();
+    if (v === undefined) throw new NotReady();
+    return v.toUpperCase();
+  }, scope);
+  gate.set('hello');
+  assert.equal(await resolvedPromise, 'HELLO');
+
+  // resolve() with NotReady(promise)
+  let done = false;
+  let wake!: () => void;
+  const p = new Promise<void>((r) => {
+    wake = () => {
+      done = true;
+      r();
+    };
+  });
+  const pRes = resolveAsync(() => {
+    if (!done) throw new NotReady(p);
+    return 123;
+  }, scope);
+  wake();
+  assert.equal(await pRes, 123);
+
+  // resolve() rejects on real errors
+  await assert.rejects(
+    () =>
+      resolveAsync(() => {
+        throw new Error('resolve-boom');
+      }, scope),
+    /resolve-boom/,
+  );
+
+  // 3. Lazy resource defers load() until first read / state.get / state.subscribe / refetch
+  let lazyLoads = 0;
+  const lazy1 = resource(
+    () => {
+      lazyLoads++;
+      return Promise.resolve('lazy-read');
+    },
+    { scope, lazy: true },
+  );
+  assert.equal(lazyLoads, 0);
+  assert.equal(await resolveAsync(() => lazy1.read(), scope), 'lazy-read');
+  assert.equal(lazyLoads, 1);
+
+  let lazy2Loads = 0;
+  const lazy2 = resource(
+    () => {
+      lazy2Loads++;
+      return Promise.resolve('lazy-sub');
+    },
+    { scope, lazy: true },
+  );
+  assert.equal(lazy2Loads, 0);
+  const stopLazy2 = lazy2.state.subscribe(() => {});
+  assert.equal(lazy2Loads, 1);
+  await Promise.resolve();
+  assert.equal(lazy2.read(), 'lazy-sub');
+  stopLazy2();
+
+  let lazy3Loads = 0;
+  const lazy3 = resource(
+    () => {
+      lazy3Loads++;
+      return Promise.resolve('lazy-refetch');
+    },
+    { scope, lazy: true },
+  );
+  assert.equal(lazy3Loads, 0);
+  lazy3.refetch();
+  assert.equal(lazy3Loads, 1);
+  await Promise.resolve();
+  assert.equal(lazy3.read(), 'lazy-refetch');
+
+  // 4. Resource 'pending' ordering hazard: reactive deps captured even when subscriber reacts synchronously
+  const query = scope.atom('q1');
+  const seenQueries: string[] = [];
+  const resOrd = resource(
+    () => {
+      seenQueries.push(query.get());
+      return new Promise<string>(() => {});
+    },
+    { scope, lazy: true },
+  );
+  let mutatedOnce = false;
+  const stopOrd = resOrd.state.subscribe((st) => {
+    if (st.status === 'pending' && !mutatedOnce) {
+      mutatedOnce = true;
+      // Reacting synchronously to 'pending' via mutate() aborts the initial load
+      resOrd.mutate('local-override');
+    }
+  });
+  assert.equal(mutatedOnce, true);
+  assert.deepEqual(seenQueries, ['q1']);
+  assert.equal(isPending(resOrd), false);
+  // Reactive dep `query` must still be tracked!
+  query.set('q2');
+  assert.deepEqual(seenQueries, ['q1', 'q2']);
+  assert.equal(isPending(resOrd), true);
+  stopOrd();
+
+  scope.dispose();
+}
+
 export async function testCorePrimitives(): Promise<void> {
   testHierarchyAndPeek();
   testLensAndGraph();
+  testShallowEqual();
+  testCreateSelector();
+  testFocusTrieAndSetValue();
   await testResource();
+  await testSplitEffectWatchAndScheduler();
+  testOwnershipTree();
+  testProjectionAndReconcile();
+  await testAsyncErgonomics();
 }

@@ -153,6 +153,7 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
     this._lv = false;
     this._in = false;
     this.flags = (this.flags & ~F_MUTABLE) | F_EXTERNAL;
+    this._scope._hasExt = true;
   }
 
   _sync(snap: TView, emit?: boolean): void {

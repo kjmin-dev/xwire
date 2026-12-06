@@ -2,7 +2,7 @@
 //! generation and revision under the arena lock before installing any value.
 use super::{
     Arc, BTreeMap, CoreError, NodeId, SyncEqFn, SyncHookGuard, SyncNodeKind, SyncScope, SyncVal,
-    TypeId, Vec, sync_values_equal, thread,
+    SyncValSlot, TypeId, Vec, sync_values_equal, thread,
 };
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -32,6 +32,7 @@ pub struct SyncAtomSnapshot {
     id: NodeId,
     effective: SyncVal,
     version: u64,
+    base_ver: u64,
     overlay: Option<Arc<SyncOverlay>>,
     eq: SyncEqFn,
 }
@@ -98,17 +99,13 @@ impl SyncAtomSnapshot {
         &self.effective
     }
 
-    pub(super) const fn effective_version(&self) -> u64 {
-        self.version
-    }
-
     /// Monotonic committed version, excluding optimistic-only changes.
-    pub fn base_version(&self) -> u64 {
-        self.overlay.as_ref().map_or(self.version, |o| o.version)
+    pub const fn base_version(&self) -> u64 {
+        self.base_ver
     }
 
     /// Captures either the committed or visible version for an STM read set.
-    pub fn read_version(&self, effective: bool) -> SyncReadVersion {
+    pub const fn read_version(&self, effective: bool) -> SyncReadVersion {
         SyncReadVersion {
             id: self.id,
             effective,
@@ -213,12 +210,16 @@ impl SyncAtomSnapshot {
             if (*value).type_id() != (**new_base).type_id() {
                 return Err(CoreError::TypeMismatch);
             }
-            let overlay = Arc::new(SyncOverlay {
-                base: Arc::clone(new_base),
-                version: self.base_version() + u64::from(committed.is_some()),
-                intents,
-            });
-            (Some(overlay), value)
+            if intents.is_empty() {
+                (None, value)
+            } else {
+                let overlay = Arc::new(SyncOverlay {
+                    base: Arc::clone(new_base),
+                    version: self.base_version() + u64::from(committed.is_some()),
+                    intents,
+                });
+                (Some(overlay), value)
+            }
         } else {
             (None, Arc::clone(new_base))
         };
@@ -257,7 +258,7 @@ impl SyncScope {
     /// with only one result retained by the scope.
     pub fn extension<E: Send + Sync + 'static>(&self, init: impl FnOnce() -> E) -> Arc<E> {
         let key = TypeId::of::<E>();
-        if let Some(value) = self.lock().extensions.get(&key).cloned() {
+        if let Some(value) = self.read_lock().extensions.get(&key).cloned() {
             return value.downcast::<E>().expect("extension type");
         }
         let fresh: SyncVal = Arc::new(init());
@@ -285,12 +286,12 @@ impl SyncScope {
 
     /// Returns the currently registered atom for a key.
     pub fn keyed_atom(&self, key: &str) -> Option<NodeId> {
-        self.lock().keys.get(key).copied()
+        self.read_lock().keys.get(key).copied()
     }
 
     /// Looks up the current key for a sync atom.
     pub fn atom_key(&self, id: NodeId) -> Option<String> {
-        self.lock()
+        self.read_lock()
             .keys
             .iter()
             .find_map(|(key, registered)| (*registered == id).then(|| key.clone()))
@@ -298,7 +299,7 @@ impl SyncScope {
 
     /// Looks up the base revision only while the given registration is still current.
     pub fn keyed_base_version(&self, key: &str, id: NodeId) -> Option<u64> {
-        let inner = self.lock();
+        let inner = self.read_lock();
         if inner.keys.get(key) != Some(&id) {
             return None;
         }
@@ -306,17 +307,17 @@ impl SyncScope {
         let SyncNodeKind::Atom(a) = &n.kind else {
             return None;
         };
-        Some(a.overlay.as_ref().map_or(n.version, |o| o.version))
+        Some(a.base_ver)
     }
 
     /// Whether a generational node handle still belongs to this arena.
     pub fn contains_node(&self, id: NodeId) -> bool {
-        self.lock().node(id).is_some()
+        self.read_lock().node(id).is_some()
     }
 
     /// Returns all registered keys in deterministic order.
     pub fn atom_keys(&self) -> BTreeMap<String, NodeId> {
-        self.lock().keys.clone()
+        self.read_lock().keys.clone()
     }
 
     /// Installs an unwatched source refresh callback. It runs unlocked before direct and
@@ -337,7 +338,7 @@ impl SyncScope {
 
     /// Refreshes an unwatched external atom from its source without holding the arena lock.
     pub fn refresh_external(&self, id: NodeId) {
-        let poll = self.lock().unwatched_poller(id);
+        let poll = self.read_lock().unwatched_poller(id);
         if let Some(poll) = poll {
             poll();
         }
@@ -350,7 +351,7 @@ impl SyncScope {
 
     /// Captures committed values of every keyed atom under a single arena lock.
     pub fn keyed_committed_values(&self) -> Vec<(String, NodeId, SyncVal)> {
-        let inner = self.lock();
+        let inner = self.read_lock();
         inner
             .keys
             .iter()
@@ -359,8 +360,11 @@ impl SyncScope {
                 let SyncNodeKind::Atom(a) = &node.kind else {
                     return None;
                 };
-                let value = a.overlay.as_ref().map_or(&a.val, |o| &o.base);
-                Some((key.clone(), *id, Arc::clone(value)))
+                let value = match &a.overlay {
+                    Some(o) => Arc::clone(&o.base),
+                    None => a.val.to_sync_val(),
+                };
+                Some((key.clone(), *id, value))
             })
             .collect()
     }
@@ -388,7 +392,7 @@ impl SyncScope {
         active: &RefCell<super::BTreeSet<NodeId>>,
     ) -> Result<SyncVal, CoreError> {
         let (compute, previous) = {
-            let inner = self.lock();
+            let inner = self.read_lock();
             match &inner.node(id).ok_or(CoreError::Disposed)?.kind {
                 SyncNodeKind::Atom(_) => {
                     drop(inner);
@@ -411,23 +415,22 @@ impl SyncScope {
             recorded: None,
             overlay: Some(&next),
         };
-        Ok(compute(
-            &cx,
-            previous.as_deref().map(|value| -> &dyn Any { value }),
-        ))
+        let prev_any = previous.as_ref().map(SyncValSlot::as_any);
+        Ok(compute(&cx, prev_any).to_sync_val())
     }
 
     /// Takes a zero-copy immutable snapshot of a live atom.
     pub fn atom_snapshot(&self, id: NodeId) -> Result<SyncAtomSnapshot, CoreError> {
-        let inner = self.lock();
+        let inner = self.read_lock();
         let n = inner.node(id).ok_or(CoreError::Disposed)?;
         let SyncNodeKind::Atom(a) = &n.kind else {
             return Err(CoreError::TypeMismatch);
         };
         Ok(SyncAtomSnapshot {
             id,
-            effective: Arc::clone(&a.val),
+            effective: a.val.to_sync_val(),
             version: n.version,
+            base_ver: a.base_ver,
             overlay: a.overlay.clone(),
             eq: a.eq.clone(),
         })
@@ -441,7 +444,6 @@ impl SyncScope {
         reads: &[SyncReadVersion],
         remote: bool,
     ) -> Result<Option<NodeId>, CoreError> {
-        let tid = thread::current().id();
         let (events, observers, claimed) = {
             let mut inner = self.lock();
             for read in reads {
@@ -452,7 +454,7 @@ impl SyncScope {
                 let version = if read.effective {
                     n.version
                 } else {
-                    a.overlay.as_ref().map_or(n.version, |o| o.version)
+                    a.base_ver
                 };
                 if read.version != version {
                     return Ok(Some(read.id));
@@ -469,6 +471,7 @@ impl SyncScope {
                     return Err(CoreError::TypeMismatch);
                 }
                 if n.version != snapshot.version
+                    || a.base_ver != snapshot.base_ver
                     || !match (&a.overlay, &snapshot.overlay) {
                         (None, None) => true,
                         (Some(l), Some(r)) => Arc::ptr_eq(l, r),
@@ -487,13 +490,16 @@ impl SyncScope {
                     unreachable!("validated atom")
                 };
                 a.overlay.clone_from(&c.overlay);
+                if c.committed.is_some() {
+                    a.base_ver += 1;
+                }
                 if c.changed {
-                    a.val = Arc::clone(&c.effective);
+                    a.val = SyncValSlot::from_sync_val(Arc::clone(&c.effective));
                     n.version += 1;
                     let head = n.subs_head;
                     inner.write_epoch += 1;
                     if let Some(head) = head {
-                        inner.propagate(id, head, tid);
+                        inner.propagate(id, head, None);
                     }
                 }
                 if interested && let Some(next) = &c.committed {
@@ -511,7 +517,7 @@ impl SyncScope {
             } else {
                 inner.observers.values().cloned().collect()
             };
-            let claimed = inner.claim_flush_for(tid);
+            let claimed = inner.claim_flush_for(None);
             (events, observers, claimed)
         };
         let mut panics = super::CallbackPanics::default();
@@ -595,6 +601,10 @@ impl SyncScope {
 
     /// Runs a deduplicated callback at the current thread's outermost batch boundary.
     pub fn after_batch(&self, token: u64, callback: Arc<dyn Fn() + Send + Sync>) {
+        if !self.has_active_batches() {
+            callback();
+            return;
+        }
         let mut inner = self.lock();
         if let Some(batch) = inner.thread_batches.get_mut(&thread::current().id()) {
             let retired = batch.after_batch.insert(token, callback);

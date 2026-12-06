@@ -118,6 +118,17 @@ const COMPONENTS = {
 </script>
 <span>{a.current}|{b.current}|{c.current}|{d.current}</span>
 `,
+  FieldSelectorView: `
+<script>
+  import { useSelector } from '$ADAPTER';
+  let { store, selector, scope, onread = () => {} } = $props();
+  const val = useSelector(store, selector, undefined, scope);
+  $effect(() => {
+    onread(val.current);
+  });
+</script>
+<span>{val.current}</span>
+`,
   Profile: `
 <script>
   import { toReadable, useAtom, useAtomValue, useSelector, useSignal, useStoreScope } from '$ADAPTER';

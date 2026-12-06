@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod changes;
+mod derive;
 mod flags;
 pub mod internal;
 mod owner;
@@ -19,15 +20,15 @@ mod types;
 
 pub use changes::Changes;
 pub use owner::Owner;
-pub use scope::{EvalContext, Scope, WeakScope};
+pub use scope::{BatchGuard, EvalContext, Scope, WeakScope};
 #[cfg(feature = "sync")]
 pub use sync::{
-    SyncAtom, SyncAtomOptions, SyncCleanupFn, SyncComputed, SyncComputedOptions, SyncEvalContext,
-    SyncHookGuard, SyncScope, SyncSignal, SyncSubscription, WeakSyncScope,
+    SyncAtom, SyncAtomOptions, SyncBatchGuard, SyncCleanupFn, SyncComputed, SyncComputedOptions,
+    SyncEvalContext, SyncHookGuard, SyncScope, SyncSignal, SyncSubscription, WeakSyncScope,
 };
 pub use types::{
     Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
-    NodeId, ScopeMode, Signal, Subscription,
+    NodeId, OwnerId, ScopeMode, Signal, Subscription, WatchOptions,
 };
 #[cfg(feature = "sync")]
 pub use {changes::SyncChanges, owner::SyncOwner};

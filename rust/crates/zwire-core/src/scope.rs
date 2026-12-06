@@ -17,26 +17,274 @@ use crate::internal::{
 };
 use crate::types::{
     Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
-    NodeId, ScopeMode, Signal, Subscription, TypedEqFn, UnwatchedCallback, WatchedCallback,
+    NodeId, OwnerId, ScopeMode, Signal, Subscription, TypedEqFn, UnwatchedCallback, WatchOptions,
+    WatchedCallback,
 };
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone)]
+enum ValSlot {
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    I32(i32),
+    U32(u32),
+    Usize(usize),
+    Bool(bool),
+    Unit,
+    Boxed(AnyVal),
+}
+
+impl ValSlot {
+    #[inline]
+    fn from_value<T: 'static>(value: T) -> Self {
+        let tid = core::any::TypeId::of::<T>();
+        let any: &dyn Any = &value;
+        if tid == core::any::TypeId::of::<i64>() {
+            Self::I64(*any.downcast_ref::<i64>().expect("i64"))
+        } else if tid == core::any::TypeId::of::<u64>() {
+            Self::U64(*any.downcast_ref::<u64>().expect("u64"))
+        } else if tid == core::any::TypeId::of::<f64>() {
+            Self::F64(*any.downcast_ref::<f64>().expect("f64"))
+        } else if tid == core::any::TypeId::of::<i32>() {
+            Self::I32(*any.downcast_ref::<i32>().expect("i32"))
+        } else if tid == core::any::TypeId::of::<u32>() {
+            Self::U32(*any.downcast_ref::<u32>().expect("u32"))
+        } else if tid == core::any::TypeId::of::<usize>() {
+            Self::Usize(*any.downcast_ref::<usize>().expect("usize"))
+        } else if tid == core::any::TypeId::of::<bool>() {
+            Self::Bool(*any.downcast_ref::<bool>().expect("bool"))
+        } else if tid == core::any::TypeId::of::<()>() {
+            Self::Unit
+        } else {
+            Self::Boxed(Rc::new(value))
+        }
+    }
+
+    #[inline]
+    fn from_any(val: AnyVal) -> Self {
+        if let Some(&v) = val.downcast_ref::<i64>() {
+            Self::I64(v)
+        } else if let Some(&v) = val.downcast_ref::<u64>() {
+            Self::U64(v)
+        } else if let Some(&v) = val.downcast_ref::<f64>() {
+            Self::F64(v)
+        } else if let Some(&v) = val.downcast_ref::<i32>() {
+            Self::I32(v)
+        } else if let Some(&v) = val.downcast_ref::<u32>() {
+            Self::U32(v)
+        } else if let Some(&v) = val.downcast_ref::<usize>() {
+            Self::Usize(v)
+        } else if let Some(&v) = val.downcast_ref::<bool>() {
+            Self::Bool(v)
+        } else if val.is::<()>() {
+            Self::Unit
+        } else {
+            Self::Boxed(val)
+        }
+    }
+
+    #[inline]
+    fn is_scalar_type<T: 'static>() -> bool {
+        let tid = core::any::TypeId::of::<T>();
+        tid == core::any::TypeId::of::<i64>()
+            || tid == core::any::TypeId::of::<u64>()
+            || tid == core::any::TypeId::of::<f64>()
+            || tid == core::any::TypeId::of::<i32>()
+            || tid == core::any::TypeId::of::<u32>()
+            || tid == core::any::TypeId::of::<usize>()
+            || tid == core::any::TypeId::of::<bool>()
+            || tid == core::any::TypeId::of::<()>()
+    }
+
+    #[inline]
+    fn as_any(&self) -> &dyn Any {
+        match self {
+            Self::I64(v) => v,
+            Self::U64(v) => v,
+            Self::F64(v) => v,
+            Self::I32(v) => v,
+            Self::U32(v) => v,
+            Self::Usize(v) => v,
+            Self::Bool(v) => v,
+            Self::Unit => &(),
+            Self::Boxed(v) => &**v,
+        }
+    }
+
+    #[inline]
+    fn to_any_val(&self) -> AnyVal {
+        match self {
+            Self::I64(v) => Rc::new(*v),
+            Self::U64(v) => Rc::new(*v),
+            Self::F64(v) => Rc::new(*v),
+            Self::I32(v) => Rc::new(*v),
+            Self::U32(v) => Rc::new(*v),
+            Self::Usize(v) => Rc::new(*v),
+            Self::Bool(v) => Rc::new(*v),
+            Self::Unit => Rc::new(()),
+            Self::Boxed(v) => Rc::clone(v),
+        }
+    }
+
+    #[inline]
+    fn into_rc<T: 'static>(self) -> Result<Rc<T>, CoreError> {
+        match self {
+            Self::Boxed(v) => v.downcast::<T>().map_err(|_| CoreError::TypeMismatch),
+            other => other
+                .to_any_val()
+                .downcast::<T>()
+                .map_err(|_| CoreError::TypeMismatch),
+        }
+    }
+
+    #[inline]
+    fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.as_any().downcast_ref::<T>()
+    }
+
+    #[inline]
+    fn type_id(&self) -> core::any::TypeId {
+        match self {
+            Self::I64(_) => core::any::TypeId::of::<i64>(),
+            Self::U64(_) => core::any::TypeId::of::<u64>(),
+            Self::F64(_) => core::any::TypeId::of::<f64>(),
+            Self::I32(_) => core::any::TypeId::of::<i32>(),
+            Self::U32(_) => core::any::TypeId::of::<u32>(),
+            Self::Usize(_) => core::any::TypeId::of::<usize>(),
+            Self::Bool(_) => core::any::TypeId::of::<bool>(),
+            Self::Unit => core::any::TypeId::of::<()>(),
+            Self::Boxed(v) => (**v).type_id(),
+        }
+    }
+
+    #[inline]
+    fn scalar_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::I64(a), Self::I64(b)) => a == b,
+            (Self::U64(a), Self::U64(b)) => a == b,
+            (Self::F64(a), Self::F64(b)) => a == b,
+            (Self::I32(a), Self::I32(b)) => a == b,
+            (Self::U32(a), Self::U32(b)) => a == b,
+            (Self::Usize(a), Self::Usize(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Unit, Self::Unit) => true,
+            _ => false,
+        }
+    }
+}
+
+enum IntentSnapshot {
+    Inline {
+        buf: [Option<LayerIntentRecord>; 4],
+        len: usize,
+    },
+    Heap(Vec<LayerIntentRecord>),
+}
+
+impl IntentSnapshot {
+    #[inline]
+    fn from_slice(src: &[LayerIntentRecord]) -> Self {
+        if src.len() <= 4 {
+            let mut buf: [Option<LayerIntentRecord>; 4] = [None, None, None, None];
+            for (dst, item) in buf.iter_mut().zip(src.iter()) {
+                *dst = Some(item.clone());
+            }
+            Self::Inline {
+                buf,
+                len: src.len(),
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn fold(&self, init: AnyVal) -> AnyVal {
+        match self {
+            Self::Inline { buf, len } => {
+                let mut acc = init;
+                for rec in buf[..*len].iter().flatten() {
+                    acc = (rec.updater)(&*acc);
+                }
+                acc
+            }
+            Self::Heap(v) => v.iter().fold(init, |prev, rec| (rec.updater)(&*prev)),
+        }
+    }
+
+    #[inline]
+    fn matches_updaters(&self, current: &[LayerIntentRecord]) -> bool {
+        if self.len() != current.len() {
+            return false;
+        }
+        match self {
+            Self::Inline { buf, len } => buf[..*len].iter().zip(current.iter()).all(|(a, b)| {
+                a.as_ref()
+                    .is_some_and(|r| Rc::ptr_eq(&r.updater, &b.updater))
+            }),
+            Self::Heap(v) => v
+                .iter()
+                .zip(current.iter())
+                .all(|(a, b)| Rc::ptr_eq(&a.updater, &b.updater)),
+        }
+    }
+}
 
 #[derive(Clone)]
 enum EqFn {
+    PureScalar,
     Static(fn(&dyn Any, &dyn Any) -> bool),
     Custom(Rc<dyn Fn(&dyn Any, &dyn Any) -> bool>),
 }
-type ErasedComputeFn = Rc<dyn Fn(&EvalContext<'_>, Option<&dyn Any>) -> AnyVal>;
+type ErasedComputeFn = Rc<dyn Fn(&EvalContext<'_>, Option<&dyn Any>) -> ValSlot>;
 type ErasedEffectFn = Rc<dyn Fn(&dyn Any)>;
 type ExternalPollFn = Rc<dyn Fn(&Scope)>;
 
 struct Link {
-    dep: NodeId,
-    sub: NodeId,
+    dep_idx: u32,
+    dep_gen: u32,
+    sub_idx: u32,
+    sub_gen: u32,
     ver: u64,
-    prev_dep: Option<u32>,
-    next_dep: Option<u32>,
-    prev_sub: Option<u32>,
-    next_sub: Option<u32>,
+    prev_dep: u32,
+    next_dep: u32,
+    prev_sub: u32,
+    next_sub: u32,
+}
+
+impl Link {
+    #[inline]
+    const fn dep_id(&self, scope_id: usize) -> NodeId {
+        NodeId {
+            scope_id,
+            index: self.dep_idx,
+            generation: self.dep_gen,
+        }
+    }
+
+    #[inline]
+    const fn sub_id(&self, scope_id: usize) -> NodeId {
+        NodeId {
+            scope_id,
+            index: self.sub_idx,
+            generation: self.sub_gen,
+        }
+    }
+
+    #[inline]
+    const fn dep_matches(&self, id: NodeId) -> bool {
+        self.dep_idx == id.index && self.dep_gen == id.generation
+    }
 }
 
 struct HookEntry {
@@ -59,18 +307,31 @@ fn run_unwatch_callback(callback: impl FnOnce()) {
 }
 
 struct AtomData {
-    val: AnyVal,
+    val: ValSlot,
     eq: EqFn,
-    ext: Option<AtomExt>,
+    base_ver: u64,
+    ext: Option<Box<AtomExt>>,
     external_poll: Option<ExternalPollFn>,
 }
 
+impl AtomData {
+    #[inline]
+    fn maybe_prune_ext(&mut self) {
+        if let Some(ext) = &self.ext
+            && ext.intents.is_empty()
+            && ext.key.is_none()
+        {
+            self.ext = None;
+        }
+    }
+}
+
 struct ComputedData {
-    val: Option<AnyVal>,
+    val: Option<ValSlot>,
     eq: EqFn,
     compute_fn: ErasedComputeFn,
-    deps: Option<u32>,
-    cursor: Option<u32>,
+    deps: u32,
+    cursor: u32,
     cycle: u64,
     root_dep: Option<NodeId>,
     root_ver: u64,
@@ -79,8 +340,8 @@ struct ComputedData {
 
 struct EffectData {
     listener: Option<ErasedEffectFn>,
-    dep_link: Option<u32>,
-    next_queued: Option<u32>,
+    dep_link: u32,
+    next_queued: u32,
 }
 
 enum NodeKind {
@@ -93,8 +354,8 @@ struct Node {
     flags: u16,
     version: u64,
     mark: u64,
-    subs_head: Option<u32>,
-    subs_tail: Option<u32>,
+    subs_head: u32,
+    subs_tail: u32,
     kind: NodeKind,
 }
 
@@ -108,9 +369,24 @@ struct InstEntry {
     hooks: ScopeInstrumentation,
 }
 
+struct OwnerNode {
+    parent: Option<OwnerId>,
+    children: Vec<OwnerId>,
+    nodes: Vec<NodeId>,
+    subs: Vec<Subscription>,
+    cleanups: Vec<CleanupFn>,
+    disposed: bool,
+}
+
+struct OwnerSlot {
+    generation: u32,
+    owner: Option<OwnerNode>,
+}
+
 pub(crate) struct ScopeInner {
     scope_id: usize,
     mode: ScopeMode,
+    disposed: bool,
     batch_depth: i32,
     cycle: u64,
     next_token: u64,
@@ -122,7 +398,10 @@ pub(crate) struct ScopeInner {
     free_nodes: Vec<u32>,
     links: Vec<Option<Link>>,
     free_links: Vec<u32>,
+    owners: Vec<OwnerSlot>,
+    free_owners: Vec<u32>,
     stk: Vec<u32>,
+    check_stk: Vec<u32>,
     qh: Option<NodeId>,
     qt: Option<NodeId>,
     hooks: BTreeMap<NodeId, HookEntry>,
@@ -141,6 +420,7 @@ impl ScopeInner {
         Self {
             scope_id: crate::types::next_scope_id(),
             mode,
+            disposed: false,
             batch_depth: if mode == ScopeMode::Ssr {
                 -(1 << 29)
             } else {
@@ -156,7 +436,10 @@ impl ScopeInner {
             free_nodes: Vec::new(),
             links: Vec::new(),
             free_links: Vec::new(),
+            owners: Vec::new(),
+            free_owners: Vec::new(),
             stk: Vec::new(),
+            check_stk: Vec::new(),
             qh: None,
             qt: None,
             hooks: BTreeMap::new(),
@@ -168,6 +451,49 @@ impl ScopeInner {
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
             extensions: None,
+        }
+    }
+
+    #[inline]
+    fn owner(&self, id: OwnerId) -> Option<&OwnerNode> {
+        let slot = self.owners.get(id.index as usize)?;
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
+            slot.owner.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn owner_mut(&mut self, id: OwnerId) -> Option<&mut OwnerNode> {
+        let slot = self.owners.get_mut(id.index as usize)?;
+        if id.scope_id == self.scope_id && slot.generation == id.generation {
+            slot.owner.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn alloc_owner_node(&mut self, owner: OwnerNode) -> OwnerId {
+        if let Some(index) = self.free_owners.pop() {
+            let slot = &mut self.owners[index as usize];
+            slot.owner = Some(owner);
+            OwnerId {
+                scope_id: self.scope_id,
+                index,
+                generation: slot.generation,
+            }
+        } else {
+            let index = self.owners.len() as u32;
+            self.owners.push(OwnerSlot {
+                generation: 1,
+                owner: Some(owner),
+            });
+            OwnerId {
+                scope_id: self.scope_id,
+                index,
+                generation: 1,
+            }
         }
     }
 
@@ -278,11 +604,12 @@ impl ScopeInner {
     }
 
     fn link_sub_collect(&mut self, link_idx: u32, pending_hooks: &mut Vec<(NodeId, bool)>) {
-        let dep = self.link(link_idx).dep;
+        let sid = self.scope_id;
+        let dep = self.link(link_idx).dep_id(sid);
         let Some(dep_node) = self.node(dep) else {
             return;
         };
-        let had_subs = dep_node.subs_head.is_some();
+        let had_subs = dep_node.subs_head != NONE;
         let df = dep_node.flags;
 
         if !had_subs && (df & F_WATCHING) == 0 {
@@ -296,14 +623,14 @@ impl ScopeInner {
                 // Lazily promote forward-only computed dependency links to bidirectional watched links
                 let mut cur_link = match &self.node(dep).expect("dep alive").kind {
                     NodeKind::Computed(c) => c.deps,
-                    _ => None,
+                    _ => NONE,
                 };
-                while let Some(l_idx) = cur_link {
+                while cur_link != NONE {
                     let (ldep, lver, next) = {
-                        let l = self.link(l_idx);
-                        (l.dep, l.ver, l.next_dep)
+                        let l = self.link(cur_link);
+                        (l.dep_id(sid), l.ver, l.next_dep)
                     };
-                    self.link_sub_collect(l_idx, pending_hooks);
+                    self.link_sub_collect(cur_link, pending_hooks);
                     if let Some(ldep_node) = self.node(ldep) {
                         let lv_diff = ldep_node.version != lver;
                         let lf = ldep_node.flags;
@@ -320,45 +647,46 @@ impl ScopeInner {
             }
         }
 
-        let prev_tail = self.node(dep).and_then(|n| n.subs_tail);
+        let prev_tail = self.node(dep).map_or(NONE, |n| n.subs_tail);
         {
             let l = self.link_mut(link_idx);
             l.prev_sub = prev_tail;
-            l.next_sub = None;
+            l.next_sub = NONE;
         }
         if let Some(dn) = self.node_mut(dep) {
-            dn.subs_tail = Some(link_idx);
-            if prev_tail.is_none() {
-                dn.subs_head = Some(link_idx);
+            dn.subs_tail = link_idx;
+            if prev_tail == NONE {
+                dn.subs_head = link_idx;
             }
         }
-        if let Some(pt) = prev_tail {
-            self.link_mut(pt).next_sub = Some(link_idx);
+        if prev_tail != NONE {
+            self.link_mut(prev_tail).next_sub = link_idx;
         }
     }
 
     fn unlink_sub_collect(&mut self, link_idx: u32, pending_hooks: &mut Vec<(NodeId, bool)>) {
+        let sid = self.scope_id;
         let (dep, prev, next) = {
             let l = self.link_mut(link_idx);
-            let prev = l.prev_sub.take();
-            let next = l.next_sub.take();
-            (l.dep, prev, next)
+            let prev = core::mem::replace(&mut l.prev_sub, NONE);
+            let next = core::mem::replace(&mut l.next_sub, NONE);
+            (l.dep_id(sid), prev, next)
         };
 
-        if let Some(nx) = next {
-            self.link_mut(nx).prev_sub = prev;
+        if next != NONE {
+            self.link_mut(next).prev_sub = prev;
         } else if let Some(dn) = self.node_mut(dep) {
             dn.subs_tail = prev;
         }
 
-        if let Some(pr) = prev {
-            self.link_mut(pr).next_sub = next;
+        if prev != NONE {
+            self.link_mut(prev).next_sub = next;
             return;
         }
 
         let became_empty = if let Some(dn) = self.node_mut(dep) {
             dn.subs_head = next;
-            next.is_none()
+            next == NONE
         } else {
             false
         };
@@ -375,11 +703,11 @@ impl ScopeInner {
                 }
                 let mut cur_link = match &self.node(dep).expect("dep alive").kind {
                     NodeKind::Computed(c) => c.deps,
-                    _ => None,
+                    _ => NONE,
                 };
-                while let Some(l_idx) = cur_link {
-                    let next_l = self.link(l_idx).next_dep;
-                    self.unlink_sub_collect(l_idx, pending_hooks);
+                while cur_link != NONE {
+                    let next_l = self.link(cur_link).next_dep;
+                    self.unlink_sub_collect(cur_link, pending_hooks);
                     cur_link = next_l;
                 }
             } else if let Some(dn) = self.node_mut(dep) {
@@ -392,6 +720,7 @@ impl ScopeInner {
     }
 
     fn all_deps_match_root(&self, comp_id: NodeId, root: NodeId) -> bool {
+        let sid = self.scope_id;
         let Some(root_ver) = self.node(root).map(|rn| rn.version) else {
             return false;
         };
@@ -399,9 +728,10 @@ impl ScopeInner {
             Some(NodeKind::Computed(c)) => c.deps,
             _ => return false,
         };
-        while let Some(l_idx) = cur {
-            let l = self.link(l_idx);
-            let Some(dn) = self.node(l.dep) else {
+        while cur != NONE {
+            let l = self.link(cur);
+            let ldep = l.dep_id(sid);
+            let Some(dn) = self.node(ldep) else {
                 return false;
             };
             let df = dn.flags;
@@ -409,7 +739,7 @@ impl ScopeInner {
                 return false;
             }
             if (df & F_IS_ATOM) != 0 {
-                if l.dep != root {
+                if ldep != root {
                     return false;
                 }
             } else if let NodeKind::Computed(cd) = &dn.kind {
@@ -429,20 +759,21 @@ impl ScopeInner {
     }
 
     fn sync_rollback_effects(&mut self, atom_id: NodeId, prev_eff_ver: u64) {
+        let sid = self.scope_id;
         let Some((ver, mut cur)) = self.node(atom_id).map(|n| (n.version, n.subs_head)) else {
             return;
         };
-        while let Some(l_idx) = cur {
+        while cur != NONE {
             let (sub_id, lv, nx) = {
-                let l = self.link(l_idx);
-                (l.sub, l.ver, l.next_sub)
+                let l = self.link(cur);
+                (l.sub_id(sid), l.ver, l.next_sub)
             };
             if lv == prev_eff_ver
                 && self
                     .node(sub_id)
                     .is_some_and(|sn| (sn.flags & F_IS_EFFECT) != 0)
             {
-                self.link_mut(l_idx).ver = ver;
+                self.link_mut(cur).ver = ver;
             }
             cur = nx;
         }
@@ -499,15 +830,14 @@ impl ScopeInner {
             None => return,
         };
 
-        if let Some(p_idx) = prev_idx
-            && self.link(p_idx).dep == dep
-        {
+        if prev_idx != NONE && self.link(prev_idx).dep_matches(dep) {
             return;
         }
 
-        let next_idx = match prev_idx {
-            Some(p_idx) => self.link(p_idx).next_dep,
-            None => deps_head,
+        let next_idx = if prev_idx == NONE {
+            deps_head
+        } else {
+            self.link(prev_idx).next_dep
         };
 
         let Some((dep_ver, dep_flags, dep_mark)) =
@@ -516,17 +846,15 @@ impl ScopeInner {
             return;
         };
 
-        if let Some(n_idx) = next_idx
-            && self.link(n_idx).dep == dep
-        {
-            self.link_mut(n_idx).ver = dep_ver;
+        if next_idx != NONE && self.link(next_idx).dep_matches(dep) {
+            self.link_mut(next_idx).ver = dep_ver;
             if let Some(dn) = self.node_mut(dep) {
                 dn.mark = cyc;
             }
             if let Some(sn) = self.node_mut(sub)
                 && let NodeKind::Computed(c) = &mut sn.kind
             {
-                c.cursor = Some(n_idx);
+                c.cursor = next_idx;
             }
             if (sub_flags & F_UNWATCHED) != 0 {
                 self.merge_root(dep, sub);
@@ -544,9 +872,9 @@ impl ScopeInner {
                 return;
             }
             let mut scan = prev_idx;
-            while let Some(s_idx) = scan {
-                let l = self.link(s_idx);
-                if l.dep == dep {
+            while scan != NONE {
+                let l = self.link(scan);
+                if l.dep_matches(dep) {
                     if let Some(dn) = self.node_mut(dep) {
                         dn.mark = cyc;
                     }
@@ -560,29 +888,31 @@ impl ScopeInner {
             dn.mark = cyc;
         }
         let new_idx = self.alloc_link(Link {
-            dep,
-            sub,
+            dep_idx: dep.index,
+            dep_gen: dep.generation,
+            sub_idx: sub.index,
+            sub_gen: sub.generation,
             ver: dep_ver,
             prev_dep: prev_idx,
             next_dep: next_idx,
-            prev_sub: None,
-            next_sub: None,
+            prev_sub: NONE,
+            next_sub: NONE,
         });
 
-        if let Some(p_idx) = prev_idx {
-            self.link_mut(p_idx).next_dep = Some(new_idx);
+        if prev_idx != NONE {
+            self.link_mut(prev_idx).next_dep = new_idx;
         } else if let Some(sn) = self.node_mut(sub)
             && let NodeKind::Computed(c) = &mut sn.kind
         {
-            c.deps = Some(new_idx);
+            c.deps = new_idx;
         }
-        if let Some(n_idx) = next_idx {
-            self.link_mut(n_idx).prev_dep = Some(new_idx);
+        if next_idx != NONE {
+            self.link_mut(next_idx).prev_dep = new_idx;
         }
         if let Some(sn) = self.node_mut(sub)
             && let NodeKind::Computed(c) = &mut sn.kind
         {
-            c.cursor = Some(new_idx);
+            c.cursor = new_idx;
         }
 
         if (sub_flags & F_UNWATCHED) != 0 {
@@ -598,14 +928,15 @@ impl ScopeInner {
     }
 
     fn propagate(&mut self, source: NodeId, first_edge: u32) {
+        let sid = self.scope_id;
         let base = self.stk.len();
         let mut e_idx = first_edge;
         let mut err_stamp = 0u64;
 
         loop {
-            let (e_dep, sub, e_next_sub) = {
+            let (is_source, sub, e_next_sub) = {
                 let l = self.link(e_idx);
-                (l.dep, l.sub, l.next_sub)
+                (l.dep_matches(source), l.sub_id(sid), l.next_sub)
             };
 
             if let Some(sub_node) = self.node(sub) {
@@ -620,7 +951,7 @@ impl ScopeInner {
                             if let Some(qn) = self.node_mut(qt)
                                 && let NodeKind::Effect(ef) = &mut qn.kind
                             {
-                                ef.next_queued = Some(sub.index);
+                                ef.next_queued = sub.index;
                             }
                         } else {
                             self.qh = Some(sub);
@@ -632,7 +963,7 @@ impl ScopeInner {
                         self.cycle += 1;
                         err_stamp = self.cycle;
                     }
-                    let flag = if e_dep == source { F_DIRTY } else { F_PENDING };
+                    let flag = if is_source { F_DIRTY } else { F_PENDING };
                     let force_visit = err_stamp != 0 && sub_mark != err_stamp;
                     let clean = (f & (F_DIRTY | F_PENDING)) == 0 || force_visit;
                     let update_flags = clean || flag < (f & F_PENDING);
@@ -648,20 +979,20 @@ impl ScopeInner {
                         }
                     }
                     if clean {
-                        let child = self.node(sub).and_then(|n| n.subs_head);
-                        if let Some(ch) = child {
-                            if let Some(nx) = e_next_sub {
-                                self.stk.push(nx);
+                        let child = self.node(sub).map_or(NONE, |n| n.subs_head);
+                        if child != NONE {
+                            if e_next_sub != NONE {
+                                self.stk.push(e_next_sub);
                             }
-                            e_idx = ch;
+                            e_idx = child;
                             continue;
                         }
                     }
                 }
             }
 
-            if let Some(nx) = e_next_sub {
-                e_idx = nx;
+            if e_next_sub != NONE {
+                e_idx = e_next_sub;
             } else if self.stk.len() > base {
                 e_idx = self.stk.pop().expect("len > base");
             } else {
@@ -670,7 +1001,7 @@ impl ScopeInner {
         }
     }
 
-    fn emit_atom_inner(&mut self, id: NodeId, val: AnyVal) -> bool {
+    fn emit_atom_inner(&mut self, id: NodeId, val: ValSlot) -> bool {
         let subs_head = match self.node_mut(id) {
             Some(n) => {
                 if let NodeKind::Atom(a) = &mut n.kind {
@@ -683,8 +1014,8 @@ impl ScopeInner {
             }
             None => return false,
         };
-        if let Some(head) = subs_head {
-            self.propagate(id, head);
+        if subs_head != NONE {
+            self.propagate(id, subs_head);
         }
         self.batch_depth == 0 && self.qh.is_some()
     }
@@ -692,6 +1023,17 @@ impl ScopeInner {
 
 impl Drop for ScopeInner {
     fn drop(&mut self) {
+        let mut owners = core::mem::take(&mut self.owners);
+        while let Some(slot) = owners.pop() {
+            if let Some(mut owner) = slot.owner {
+                while let Some(mut sub) = owner.subs.pop() {
+                    run_unwatch_callback(|| sub.unsubscribe());
+                }
+                while let Some(cleanup) = owner.cleanups.pop() {
+                    run_unwatch_callback(cleanup);
+                }
+            }
+        }
         let hooks = core::mem::take(&mut self.hooks);
         for (_, entry) in hooks {
             for cleanup in entry.cleanups {
@@ -727,8 +1069,11 @@ impl EvalContext<'_> {
     /// Fallible version of [`Self::get`], returning [`CoreError::Cycle`] on circular dependencies.
     #[inline]
     pub fn try_get<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, CoreError> {
-        let rc = self.try_get_rc(sig)?;
-        Ok((*rc).clone())
+        if self.tracking {
+            self.scope.try_get(sig)
+        } else {
+            self.scope.untracked(|| self.scope.try_get(sig))
+        }
     }
 
     /// Reads the current value as a zero-copy `Rc<T>`, tracking it as a dependency.
@@ -762,8 +1107,23 @@ impl EvalContext<'_> {
         sig: impl Into<Signal<T>>,
         f: impl FnOnce(&T) -> R,
     ) -> Result<R, CoreError> {
-        let rc = self.try_get_rc(sig)?;
-        Ok(f(&rc))
+        if self.tracking {
+            self.scope.try_with(sig, f)
+        } else {
+            self.scope.untracked(|| self.scope.try_with(sig, f))
+        }
+    }
+
+    /// Reads and clones the current value of `sig` without recording it as a dependency.
+    #[inline]
+    pub fn peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> T {
+        self.scope.peek(sig)
+    }
+
+    /// Fallible untracked read returning [`CoreError`] on cycles or disposed handles.
+    #[inline]
+    pub fn try_peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, CoreError> {
+        self.scope.try_peek(sig)
     }
 
     /// Runs `f` without recording any reactive dependencies.
@@ -782,6 +1142,26 @@ impl EvalContext<'_> {
     #[inline]
     pub const fn scope(&self) -> &Scope {
         self.scope
+    }
+}
+
+/// RAII batch guard returned by [`Scope::batch_guard`] that flushes queued effects on `Drop`.
+#[derive(Debug)]
+#[must_use = "dropping a BatchGuard immediately flushes the batch"]
+pub struct BatchGuard<'a> {
+    scope: &'a Scope,
+}
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        let should_flush = {
+            let mut inner = self.scope.inner.borrow_mut();
+            inner.batch_depth -= 1;
+            inner.batch_depth == 0 && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
+        };
+        if should_flush {
+            self.scope.flush_scope();
+        }
     }
 }
 
@@ -846,7 +1226,11 @@ fn typed_partial_eq<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
 }
 
 fn default_eq<T: PartialEq + 'static>() -> EqFn {
-    EqFn::Static(typed_partial_eq::<T>)
+    if ValSlot::is_scalar_type::<T>() {
+        EqFn::PureScalar
+    } else {
+        EqFn::Static(typed_partial_eq::<T>)
+    }
 }
 
 const fn ptr_only_eq() -> EqFn {
@@ -863,13 +1247,25 @@ fn wrap_typed_eq<T: 'static>(eq: TypedEqFn<T>) -> EqFn {
 }
 
 #[inline]
-fn values_equal(eq: &EqFn, a: &AnyVal, b: &AnyVal) -> bool {
-    if Rc::ptr_eq(a, b) {
-        return true;
-    }
+fn values_equal(eq: &EqFn, a: &ValSlot, b: &ValSlot) -> bool {
     match eq {
-        EqFn::Static(f) => f(&**a, &**b),
-        EqFn::Custom(f) => f(&**a, &**b),
+        EqFn::PureScalar => a.scalar_eq(b),
+        EqFn::Static(f) => {
+            if let (ValSlot::Boxed(ra), ValSlot::Boxed(rb)) = (a, b)
+                && Rc::ptr_eq(ra, rb)
+            {
+                return true;
+            }
+            f(a.as_any(), b.as_any())
+        }
+        EqFn::Custom(f) => {
+            if let (ValSlot::Boxed(ra), ValSlot::Boxed(rb)) = (a, b)
+                && Rc::ptr_eq(ra, rb)
+            {
+                return true;
+            }
+            f(a.as_any(), b.as_any())
+        }
     }
 }
 
@@ -956,28 +1352,29 @@ impl Scope {
         on_unwatched: Option<UnwatchedCallback>,
     ) -> Atom<T> {
         let mut inner = self.inner.borrow_mut();
-        let val: AnyVal = match &key {
+        let val: ValSlot = match &key {
             Some(k) => match inner.hydrated.remove(k) {
-                Some(hv) if hv.is::<T>() => hv,
+                Some(hv) if hv.is::<T>() => ValSlot::from_any(hv),
                 Some(other) => {
                     // Put back if type doesn't match (e.g. protocol WireValue handled externally)
                     inner.hydrated.insert(k.clone(), other);
-                    Rc::new(initial)
+                    ValSlot::from_value(initial)
                 }
-                None => Rc::new(initial),
+                None => ValSlot::from_value(initial),
             },
-            None => Rc::new(initial),
+            None => ValSlot::from_value(initial),
         };
 
         let id = inner.alloc_node(Node {
             flags: F_ATOM_INIT,
             version: 0,
             mark: 0,
-            subs_head: None,
-            subs_tail: None,
+            subs_head: NONE,
+            subs_tail: NONE,
             kind: NodeKind::Atom(AtomData {
                 val,
                 eq,
+                base_ver: 0,
                 ext: None,
                 external_poll: None,
             }),
@@ -1003,7 +1400,7 @@ impl Scope {
         f: impl Fn(&EvalContext<'_>) -> T + 'static,
     ) -> Computed<T> {
         self.create_computed_inner(
-            Rc::new(move |cx, _prev| Rc::new(f(cx))),
+            Rc::new(move |cx, _prev| ValSlot::from_value(f(cx))),
             default_eq::<T>(),
             None,
             None,
@@ -1018,7 +1415,7 @@ impl Scope {
         self.create_computed_inner(
             Rc::new(move |cx, prev| {
                 let typed_prev = prev.and_then(|p| p.downcast_ref::<T>());
-                Rc::new(f(cx, typed_prev))
+                ValSlot::from_value(f(cx, typed_prev))
             }),
             default_eq::<T>(),
             None,
@@ -1039,7 +1436,7 @@ impl Scope {
         self.create_computed_inner(
             Rc::new(move |cx, prev| {
                 let typed_prev = prev.and_then(|p| p.downcast_ref::<T>());
-                Rc::new(f(cx, typed_prev))
+                ValSlot::from_value(f(cx, typed_prev))
             }),
             eq,
             options.on_watched,
@@ -1059,14 +1456,14 @@ impl Scope {
             flags: F_COMP_INIT,
             version: 0,
             mark: 0,
-            subs_head: None,
-            subs_tail: None,
+            subs_head: NONE,
+            subs_tail: NONE,
             kind: NodeKind::Computed(ComputedData {
                 val: None,
                 eq,
                 compute_fn,
-                deps: None,
-                cursor: None,
+                deps: NONE,
+                cursor: NONE,
                 cycle: 0,
                 root_dep: None,
                 root_ver: 0,
@@ -1082,6 +1479,30 @@ impl Scope {
         Computed::from_id(id)
     }
 
+    /// Creates an incremental derived [`Computed<T>`] backed by a mutable draft `&mut T`.
+    ///
+    /// `f` mutates the draft in place and returns `true` if downstream subscribers should be
+    /// notified, or `false` to short-circuit propagation (early cutoff) without requiring
+    /// `T: PartialEq`.
+    pub fn projection<T: Clone + 'static>(
+        &self,
+        initial: T,
+        f: impl Fn(&EvalContext<'_>, &mut T) -> bool + 'static,
+    ) -> Computed<T> {
+        let draft = RefCell::new(initial);
+        let last_changed = Rc::new(core::cell::Cell::new(false));
+        let eq_changed = Rc::clone(&last_changed);
+        self.computed_with(
+            move |cx, _| {
+                let mut state = draft.borrow_mut();
+                let changed = f(cx, &mut state);
+                last_changed.set(changed);
+                state.clone()
+            },
+            ComputedOptions::new().equals(move |_prev, _next| !eq_changed.get()),
+        )
+    }
+
     /// Reads and clones the current value of an [`Atom<T>`], [`Computed<T>`], or [`Signal<T>`].
     #[inline]
     pub fn get<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> T {
@@ -1091,8 +1512,26 @@ impl Scope {
     /// Fallible version of [`Self::get`], returning [`CoreError`] on cycles or disposed handles.
     #[inline]
     pub fn try_get<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, CoreError> {
-        let rc = self.try_get_rc(sig)?;
-        Ok((*rc).clone())
+        let slot = self.read_raw(sig.into().id)?;
+        slot.downcast_ref::<T>()
+            .cloned()
+            .ok_or(CoreError::TypeMismatch)
+    }
+
+    /// Reads and clones the current value of `sig` without recording a dependency even when
+    /// called inside a [`Self::computed`] or [`Self::effect`].
+    #[inline]
+    pub fn peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> T {
+        self.try_peek(sig).expect("zwire: signal peek failed")
+    }
+
+    /// Fallible untracked read returning [`CoreError`] on cycles or disposed handles.
+    #[inline]
+    pub fn try_peek<T: Clone + 'static>(&self, sig: impl Into<Signal<T>>) -> Result<T, CoreError> {
+        let slot = self.read_raw_inner(sig.into().id, false)?;
+        slot.downcast_ref::<T>()
+            .cloned()
+            .ok_or(CoreError::TypeMismatch)
     }
 
     /// Zero-copy read returning a shared `Rc<T>` without requiring `T: Clone`.
@@ -1103,9 +1542,8 @@ impl Scope {
 
     /// Fallible zero-copy `Rc<T>` read.
     pub fn try_get_rc<T: 'static>(&self, sig: impl Into<Signal<T>>) -> Result<Rc<T>, CoreError> {
-        let id = sig.into().id;
-        let raw = self.read_raw(id)?;
-        raw.downcast::<T>().map_err(|_| CoreError::TypeMismatch)
+        let slot = self.read_raw(sig.into().id)?;
+        slot.into_rc::<T>()
     }
 
     /// Zero-copy borrow read without requiring `T: Clone`.
@@ -1123,16 +1561,21 @@ impl Scope {
         sig: impl Into<Signal<T>>,
         f: impl FnOnce(&T) -> R,
     ) -> Result<R, CoreError> {
-        let rc = self.try_get_rc(sig)?;
-        Ok(f(&rc))
+        let slot = self.read_raw(sig.into().id)?;
+        let typed = slot.downcast_ref::<T>().ok_or(CoreError::TypeMismatch)?;
+        Ok(f(typed))
     }
 
-    fn read_raw(&self, id: NodeId) -> Result<AnyVal, CoreError> {
+    fn read_raw(&self, id: NodeId) -> Result<ValSlot, CoreError> {
+        self.read_raw_inner(id, true)
+    }
+
+    fn read_raw_inner(&self, id: NodeId, track: bool) -> Result<ValSlot, CoreError> {
         // Single-borrow fast path for plain atoms, clean watched computeds, and valid
         // single-root unwatched computeds.
         let mut pending_hooks = Vec::new();
         let slow: Result<
-            AnyVal,
+            ValSlot,
             (
                 Option<Rc<dyn DraftInterceptor>>,
                 bool,
@@ -1153,11 +1596,13 @@ impl Scope {
             } else {
                 match &node.kind {
                     NodeKind::Atom(a) => {
-                        if let Some(poll) = a.external_poll.clone() {
+                        if ((flags & F_WATCHING) == 0 || inner.batch_depth > 0)
+                            && let Some(poll) = a.external_poll.clone()
+                        {
                             Err((None, true, flags, Some(poll)))
                         } else {
-                            let val = Rc::clone(&a.val);
-                            if let Some(sub) = inner.active_sub {
+                            let val = a.val.clone();
+                            if track && let Some(sub) = inner.active_sub {
                                 inner.link_dep_collect(id, sub, &mut pending_hooks);
                             }
                             Ok(val)
@@ -1179,7 +1624,7 @@ impl Scope {
                         };
                         if clean {
                             let val = c.val.clone().ok_or(CoreError::Disposed)?;
-                            if let Some(sub) = inner.active_sub {
+                            if track && let Some(sub) = inner.active_sub {
                                 inner.link_dep_collect(id, sub, &mut pending_hooks);
                             }
                             Ok(val)
@@ -1203,11 +1648,12 @@ impl Scope {
         };
 
         if let Some(d) = draft {
-            return if is_atom {
-                d.read_atom(self, id)
+            let any = if is_atom {
+                d.read_atom(self, id)?
             } else {
-                d.read_computed(self, id)
+                d.read_computed(self, id)?
             };
+            return Ok(ValSlot::from_any(any));
         }
 
         if is_atom {
@@ -1216,11 +1662,11 @@ impl Scope {
             }
             let val = {
                 let mut inner = self.inner.borrow_mut();
-                if let Some(sub) = inner.active_sub {
+                if track && let Some(sub) = inner.active_sub {
                     inner.link_dep_collect(id, sub, &mut pending_hooks);
                 }
                 match inner.node(id).map(|n| &n.kind) {
-                    Some(NodeKind::Atom(a)) => Rc::clone(&a.val),
+                    Some(NodeKind::Atom(a)) => a.val.clone(),
                     _ => return Err(CoreError::Disposed),
                 }
             };
@@ -1230,11 +1676,15 @@ impl Scope {
             return Ok(val);
         }
 
-        self.pull(id, flags)?;
+        if track {
+            self.pull(id, flags)?;
+        } else {
+            self.untracked(|| self.pull(id, flags))?;
+        }
 
         let val = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(sub) = inner.active_sub {
+            if track && let Some(sub) = inner.active_sub {
                 inner.link_dep_collect(id, sub, &mut pending_hooks);
             }
             match inner.node(id).map(|n| &n.kind) {
@@ -1250,7 +1700,7 @@ impl Scope {
 
     /// Writes a new value to an [`Atom<T>`].
     pub fn set<T: 'static>(&self, atom: Atom<T>, value: T) {
-        self.set_raw(atom.id, Rc::new(value));
+        self.set_raw(atom.id, ValSlot::from_value(value));
     }
 
     /// Functionally updates an [`Atom<T>`] based on its current value (executed strictly outside
@@ -1265,8 +1715,8 @@ impl Scope {
             match &node.kind {
                 NodeKind::Atom(a) => {
                     let prev = match &a.ext {
-                        Some(ext) => Rc::clone(&ext.base_val),
-                        None => Rc::clone(&a.val),
+                        Some(ext) => ValSlot::from_any(Rc::clone(&ext.base_val)),
+                        None => a.val.clone(),
                     };
                     (inner.draft.clone(), a.ext.is_some(), prev)
                 }
@@ -1289,10 +1739,10 @@ impl Scope {
         let typed_prev = prev_val
             .downcast_ref::<T>()
             .expect("zwire: atom type mismatch");
-        let next_val: AnyVal = Rc::new(updater(typed_prev));
+        let next_val = ValSlot::from_value(updater(typed_prev));
 
         if has_ext {
-            self.write_atom_ext(id, next_val);
+            self.write_atom_ext(id, &next_val.to_any_val());
         } else {
             self.set_raw(id, next_val);
         }
@@ -1307,7 +1757,55 @@ impl Scope {
         });
     }
 
-    fn set_raw(&self, id: NodeId, next_val: AnyVal) {
+    fn set_raw(&self, id: NodeId, next_val: ValSlot) {
+        // Single-borrow fast path for PureScalar atoms without draft or AtomExt.
+        {
+            let mut inner = self.inner.borrow_mut();
+            let has_draft = inner.draft.is_some();
+            if !has_draft {
+                let has_inst = !inner.inst_entries.is_empty() || !inner.write_captures.is_empty();
+                let Some(n) = inner.node_mut(id) else {
+                    return;
+                };
+                if let NodeKind::Atom(a) = &mut n.kind {
+                    if a.ext.is_none() && matches!(a.eq, EqFn::PureScalar) {
+                        if a.val.scalar_eq(&next_val) {
+                            return;
+                        }
+                        let pv = a.base_ver;
+                        let prev_any = if has_inst {
+                            Some(a.val.to_any_val())
+                        } else {
+                            None
+                        };
+                        let next_any = if has_inst {
+                            Some(next_val.to_any_val())
+                        } else {
+                            None
+                        };
+                        a.val = next_val;
+                        a.base_ver = pv + 1;
+                        n.version += 1;
+                        let subs_head = n.subs_head;
+                        if subs_head != NONE {
+                            inner.propagate(id, subs_head);
+                        }
+                        let should_flush = inner.batch_depth == 0 && inner.qh.is_some();
+                        drop(inner);
+                        if let (Some(p), Some(nx)) = (prev_any, next_any) {
+                            self.notify_write_instrumentation(id, &p, &nx, pv);
+                        }
+                        if should_flush {
+                            self.flush_scope();
+                        }
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+
         loop {
             let (draft, has_ext, prev_val, start_ver, eq) = {
                 let inner = self.inner.borrow();
@@ -1318,7 +1816,7 @@ impl Scope {
                     NodeKind::Atom(a) => (
                         inner.draft.clone(),
                         a.ext.is_some(),
-                        Rc::clone(&a.val),
+                        a.val.clone(),
                         node.version,
                         a.eq.clone(),
                     ),
@@ -1327,12 +1825,12 @@ impl Scope {
             };
 
             if let Some(d) = draft {
-                let _ = d.write_atom(self, id, next_val);
+                let _ = d.write_atom(self, id, next_val.to_any_val());
                 return;
             }
 
             if has_ext {
-                self.write_atom_ext(id, next_val);
+                self.write_atom_ext(id, &next_val.to_any_val());
                 return;
             }
 
@@ -1350,12 +1848,13 @@ impl Scope {
                         if a.ext.is_some() || n.version != start_ver {
                             None
                         } else {
-                            let pv = n.version;
-                            a.val = Rc::clone(&next_val);
-                            n.version = pv + 1;
+                            let pv = a.base_ver;
+                            a.val = next_val.clone();
+                            a.base_ver = pv + 1;
+                            n.version += 1;
                             let subs_head = n.subs_head;
-                            if let Some(head) = subs_head {
-                                inner.propagate(id, head);
+                            if subs_head != NONE {
+                                inner.propagate(id, subs_head);
                             }
                             let has_inst =
                                 !inner.inst_entries.is_empty() || !inner.write_captures.is_empty();
@@ -1371,7 +1870,12 @@ impl Scope {
             };
 
             if has_inst {
-                self.notify_write_instrumentation(id, &prev_val, &next_val, prev_ver);
+                self.notify_write_instrumentation(
+                    id,
+                    &prev_val.to_any_val(),
+                    &next_val.to_any_val(),
+                    prev_ver,
+                );
             }
             if should_flush {
                 self.flush_scope();
@@ -1380,7 +1884,8 @@ impl Scope {
         }
     }
 
-    fn write_atom_ext(&self, id: NodeId, next_base: AnyVal) {
+    fn write_atom_ext(&self, id: NodeId, next_base: &AnyVal) {
+        let next_base_slot = ValSlot::from_any(Rc::clone(next_base));
         loop {
             let (prev_base, start_base_ver, prev_eff, start_ver, eq, intents) = {
                 let inner = self.inner.borrow();
@@ -1390,26 +1895,26 @@ impl Scope {
                 };
                 let Some(ext) = &a.ext else {
                     drop(inner);
-                    self.set_raw(id, next_base);
+                    self.set_raw(id, next_base_slot);
                     return;
                 };
                 (
                     Rc::clone(&ext.base_val),
                     ext.base_ver,
-                    Rc::clone(&a.val),
+                    a.val.clone(),
                     node.version,
                     a.eq.clone(),
-                    ext.intents.clone(),
+                    IntentSnapshot::from_slice(&ext.intents),
                 )
             };
 
-            if values_equal(&eq, &prev_base, &next_base) {
+            let prev_base_slot = ValSlot::from_any(Rc::clone(&prev_base));
+            if values_equal(&eq, &prev_base_slot, &next_base_slot) {
                 return;
             }
-            let next_eff = intents
-                .iter()
-                .fold(Rc::clone(&next_base), |prev, rec| (rec.updater)(&*prev));
-            let changed = !values_equal(&eq, &prev_eff, &next_eff);
+            let next_eff_any = intents.fold(Rc::clone(next_base));
+            let next_eff_slot = ValSlot::from_any(next_eff_any);
+            let changed = !values_equal(&eq, &prev_eff, &next_eff_slot);
             // Settlement captures the old effective snapshot before either value changes.
             let capture = self
                 .inner
@@ -1418,9 +1923,10 @@ impl Scope {
                 .last()
                 .map(|(_, f)| Rc::clone(f));
             if let Some(record) = &capture {
-                record(id, &prev_base, &next_base, start_base_ver);
+                record(id, &prev_base, next_base, start_base_ver);
             }
             let mut inner = self.inner.borrow_mut();
+            let has_inst = !inner.inst_entries.is_empty() || !inner.write_captures.is_empty();
             let Some(n) = inner.node_mut(id) else { return };
             let NodeKind::Atom(a) = &mut n.kind else {
                 return;
@@ -1428,21 +1934,24 @@ impl Scope {
             let Some(ext) = &mut a.ext else { return };
             if n.version != start_ver
                 || ext.base_ver != start_base_ver
-                || ext.intents.len() != intents.len()
-                || !ext
-                    .intents
-                    .iter()
-                    .zip(&intents)
-                    .all(|(a, b)| Rc::ptr_eq(&a.updater, &b.updater))
+                || !intents.matches_updaters(&ext.intents)
             {
                 continue;
             }
-            ext.base_val = Rc::clone(&next_base);
+            ext.base_val = Rc::clone(next_base);
             ext.base_ver += 1;
-            let flush = changed && inner.emit_atom_inner(id, next_eff);
+            a.base_ver = ext.base_ver;
+            let prune_after = ext.intents.is_empty() && ext.key.is_none();
+            let flush = changed && inner.emit_atom_inner(id, next_eff_slot);
+            if prune_after
+                && let Some(n) = inner.node_mut(id)
+                && let NodeKind::Atom(a) = &mut n.kind
+            {
+                a.maybe_prune_ext();
+            }
             drop(inner);
-            if capture.is_none() {
-                self.notify_write_instrumentation(id, &prev_base, &next_base, start_base_ver);
+            if capture.is_none() && has_inst {
+                self.notify_write_instrumentation(id, &prev_base, next_base, start_base_ver);
             }
             if flush {
                 self.flush_scope();
@@ -1451,14 +1960,31 @@ impl Scope {
         }
     }
 
-    fn apply_atom_effective_value(&self, id: NodeId, next_eff: AnyVal) {
+    fn apply_atom_effective_value(&self, id: NodeId, next_eff: ValSlot) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(n) = inner.node_mut(id)
+                && let NodeKind::Atom(a) = &mut n.kind
+                && matches!(a.eq, EqFn::PureScalar)
+            {
+                if a.val.scalar_eq(&next_eff) {
+                    return;
+                }
+                let should_flush = inner.emit_atom_inner(id, next_eff);
+                drop(inner);
+                if should_flush {
+                    self.flush_scope();
+                }
+                return;
+            }
+        }
         let (prev_eff, eq) = {
             let inner = self.inner.borrow();
             let Some(node) = inner.node(id) else {
                 return;
             };
             match &node.kind {
-                NodeKind::Atom(a) => (Rc::clone(&a.val), a.eq.clone()),
+                NodeKind::Atom(a) => (a.val.clone(), a.eq.clone()),
                 _ => return,
             }
         };
@@ -1514,27 +2040,29 @@ impl Scope {
                 flags: F_IS_EFFECT,
                 version: 0,
                 mark: 0,
-                subs_head: None,
-                subs_tail: None,
+                subs_head: NONE,
+                subs_tail: NONE,
                 kind: NodeKind::Effect(EffectData {
                     listener: None,
-                    dep_link: None,
-                    next_queued: None,
+                    dep_link: NONE,
+                    next_queued: NONE,
                 }),
             });
             let link_idx = inner.alloc_link(Link {
-                dep: target,
-                sub: eff_id,
+                dep_idx: target.index,
+                dep_gen: target.generation,
+                sub_idx: eff_id.index,
+                sub_gen: eff_id.generation,
                 ver: t_ver,
-                prev_dep: None,
-                next_dep: None,
-                prev_sub: None,
-                next_sub: None,
+                prev_dep: NONE,
+                next_dep: NONE,
+                prev_sub: NONE,
+                next_sub: NONE,
             });
             if let Some(en) = inner.node_mut(eff_id)
                 && let NodeKind::Effect(ef) = &mut en.kind
             {
-                ef.dep_link = Some(link_idx);
+                ef.dep_link = link_idx;
             }
             inner.link_sub_collect(link_idx, &mut pending_hooks);
             (eff_id, link_idx)
@@ -1683,6 +2211,246 @@ impl Scope {
         }))
     }
 
+    /// Subscribes to a derived slice of `sig` produced by `selector`, invoking `listener` only
+    /// when the selected `R` value changes (by `PartialEq`).
+    ///
+    /// Automatically disposes the internal derived [`Computed<R>`] when the returned
+    /// [`Subscription`] is dropped.
+    pub fn subscribe_selected<T: 'static, R: PartialEq + 'static>(
+        &self,
+        sig: impl Into<Signal<T>>,
+        selector: impl Fn(&T) -> R + 'static,
+        listener: impl Fn(&R) + 'static,
+    ) -> Subscription {
+        let sig = sig.into();
+        {
+            let inner = self.inner.borrow();
+            if inner.batch_depth < 0 || inner.disposed || inner.node(sig.id).is_none() {
+                return Subscription::noop();
+            }
+        }
+        let derived = self.computed(move |cx| cx.with(sig, &selector));
+        let sub = {
+            let weak_fail = self.downgrade();
+            let fail_guard = DropGuard::new(derived, |comp| {
+                if let Some(sc) = weak_fail.upgrade() {
+                    let _ = sc.dispose(comp);
+                }
+            });
+            let sub = self.subscribe(derived, listener);
+            let _ = DropGuard::dismiss(fail_guard);
+            sub
+        };
+        if !sub.is_active() {
+            let _ = self.dispose(derived);
+            return Subscription::noop();
+        }
+        let weak_sc = self.downgrade();
+        let sub_cell = RefCell::new(Some(sub));
+        Subscription::new(Box::new(move || {
+            if let Some(mut s) = sub_cell.borrow_mut().take() {
+                s.unsubscribe();
+            }
+            if let Some(sc) = weak_sc.upgrade() {
+                let _ = sc.dispose(derived);
+            }
+        }))
+    }
+
+    /// Separates a pure tracked computation (`track`) with `PartialEq` early-cutoff from an
+    /// untracked side effect (`run`).
+    ///
+    /// `run` executes eagerly once with `(&initial, None)`, and on every subsequent change of
+    /// `track` with `(&next, Some(&prev))`. Any returned [`CleanupFn`] runs before the next
+    /// invocation and upon disposal. Dropping the returned [`Subscription`] automatically
+    /// disposes the internal [`Computed<V>`].
+    pub fn split_effect<V: PartialEq + 'static>(
+        &self,
+        track: impl Fn(&EvalContext<'_>) -> V + 'static,
+        run: impl Fn(&V, Option<&V>) -> Option<CleanupFn> + 'static,
+    ) -> Subscription {
+        {
+            let inner = self.inner.borrow();
+            if inner.batch_depth < 0 || inner.disposed {
+                return Subscription::noop();
+            }
+        }
+        let tracked = self.computed(track);
+        let init_rc = {
+            let weak_fail = self.downgrade();
+            let fail_guard = DropGuard::new(tracked, |comp| {
+                if let Some(sc) = weak_fail.upgrade() {
+                    let _ = sc.dispose(comp);
+                }
+            });
+            let res = self.untracked(|| self.try_get_rc(tracked));
+            let _ = DropGuard::dismiss(fail_guard);
+            let Ok(rc) = res else {
+                let _ = self.dispose(tracked);
+                return Subscription::noop();
+            };
+            rc
+        };
+
+        let run = Rc::new(run);
+        let prev_val: Rc<RefCell<Option<Rc<V>>>> = Rc::new(RefCell::new(Some(Rc::clone(&init_rc))));
+        let cleanup_slot: Rc<RefCell<Option<CleanupFn>>> = Rc::new(RefCell::new(None));
+        let active = Rc::new(core::cell::Cell::new(true));
+
+        let weak_cb = self.downgrade();
+        let run_cb = Rc::clone(&run);
+        let prev_cb = Rc::clone(&prev_val);
+        let cl_cb = Rc::clone(&cleanup_slot);
+        let act_cb = Rc::clone(&active);
+
+        let sub = self.subscribe(tracked, move |_| {
+            if !act_cb.get() {
+                return;
+            }
+            let Some(sc) = weak_cb.upgrade() else {
+                return;
+            };
+            if let Some(prev_cleanup) = cl_cb.borrow_mut().take() {
+                sc.untracked(prev_cleanup);
+            }
+            if !act_cb.get() {
+                return;
+            }
+            let Ok(next_rc) = sc.untracked(|| sc.try_get_rc(tracked)) else {
+                return;
+            };
+            let prev = prev_cb.borrow_mut().replace(Rc::clone(&next_rc));
+            if let Some(next_cleanup) = sc.untracked(|| run_cb(&next_rc, prev.as_deref())) {
+                if act_cb.get() {
+                    *cl_cb.borrow_mut() = Some(next_cleanup);
+                } else {
+                    sc.untracked(next_cleanup);
+                }
+            }
+        });
+
+        let weak_sc = self.downgrade();
+        let sub_cell = RefCell::new(Some(sub));
+        let guard_sub = {
+            let active = Rc::clone(&active);
+            let cleanup_slot = Rc::clone(&cleanup_slot);
+            Subscription::new(Box::new(move || {
+                active.set(false);
+                if let Some(mut s) = sub_cell.borrow_mut().take() {
+                    s.unsubscribe();
+                }
+                if let Some(sc) = weak_sc.upgrade() {
+                    let _ = sc.dispose(tracked);
+                }
+                if let Some(c) = cleanup_slot.borrow_mut().take() {
+                    run_unwatch_callback(c);
+                }
+            }))
+        };
+
+        // Run initial side effect inside a batch so `cleanup_slot` is installed before any
+        // synchronous write triggered by `run` flushes downstream updates.
+        self.batch(|| {
+            if let Some(init_cleanup) = self.untracked(|| run(&init_rc, None)) {
+                if active.get() {
+                    *cleanup_slot.borrow_mut() = Some(init_cleanup);
+                } else {
+                    self.untracked(init_cleanup);
+                }
+            }
+        });
+
+        guard_sub
+    }
+
+    /// Watches `sig` for changes, invoking `cb(prev, next)` with optional cleanup support.
+    ///
+    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration.
+    /// Subsequent changes invoke `cb(Some(&prev), &next)` outside any dependency tracking.
+    pub fn watch<T: 'static>(
+        &self,
+        sig: impl Into<Signal<T>>,
+        cb: impl Fn(Option<&T>, &T) -> Option<CleanupFn> + 'static,
+        options: WatchOptions,
+    ) -> Subscription {
+        let sig = sig.into();
+        {
+            let inner = self.inner.borrow();
+            if inner.batch_depth < 0 || inner.disposed {
+                return Subscription::noop();
+            }
+        }
+        let Ok(init_rc) = self.untracked(|| self.try_get_rc(sig)) else {
+            return Subscription::noop();
+        };
+
+        let cb = Rc::new(cb);
+        let prev_val: Rc<RefCell<Option<Rc<T>>>> = Rc::new(RefCell::new(Some(Rc::clone(&init_rc))));
+        let cleanup_slot: Rc<RefCell<Option<CleanupFn>>> = Rc::new(RefCell::new(None));
+        let active = Rc::new(core::cell::Cell::new(true));
+
+        let weak_cb = self.downgrade();
+        let cb_sub = Rc::clone(&cb);
+        let prev_cb = Rc::clone(&prev_val);
+        let cl_cb = Rc::clone(&cleanup_slot);
+        let act_cb = Rc::clone(&active);
+
+        let sub = self.subscribe(sig, move |_| {
+            if !act_cb.get() {
+                return;
+            }
+            let Some(sc) = weak_cb.upgrade() else {
+                return;
+            };
+            if let Some(prev_cleanup) = cl_cb.borrow_mut().take() {
+                sc.untracked(prev_cleanup);
+            }
+            if !act_cb.get() {
+                return;
+            }
+            let Ok(next_rc) = sc.untracked(|| sc.try_get_rc(sig)) else {
+                return;
+            };
+            let prev = prev_cb.borrow_mut().replace(Rc::clone(&next_rc));
+            if let Some(next_cleanup) = sc.untracked(|| cb_sub(prev.as_deref(), &next_rc)) {
+                if act_cb.get() {
+                    *cl_cb.borrow_mut() = Some(next_cleanup);
+                } else {
+                    sc.untracked(next_cleanup);
+                }
+            }
+        });
+
+        let sub_cell = RefCell::new(Some(sub));
+        let guard_sub = {
+            let active = Rc::clone(&active);
+            let cleanup_slot = Rc::clone(&cleanup_slot);
+            Subscription::new(Box::new(move || {
+                active.set(false);
+                if let Some(mut s) = sub_cell.borrow_mut().take() {
+                    s.unsubscribe();
+                }
+                if let Some(c) = cleanup_slot.borrow_mut().take() {
+                    run_unwatch_callback(c);
+                }
+            }))
+        };
+
+        if options.immediate {
+            self.batch(|| {
+                if let Some(init_cleanup) = self.untracked(|| cb(None, &init_rc)) {
+                    if active.get() {
+                        *cleanup_slot.borrow_mut() = Some(init_cleanup);
+                    } else {
+                        self.untracked(init_cleanup);
+                    }
+                }
+            });
+        }
+
+        guard_sub
+    }
+
     /// Registers an `on_watched` hook on `sig` invoked when it transitions `0 -> 1` active
     /// subscribers, returning an RAII [`HookGuard`].
     pub fn on_watched<T: 'static>(
@@ -1753,19 +2521,16 @@ impl Scope {
         }))
     }
 
+    /// Begins an RAII batch that coalesces all writes until the returned [`BatchGuard`] is
+    /// dropped.
+    pub fn batch_guard(&self) -> BatchGuard<'_> {
+        self.inner.borrow_mut().batch_depth += 1;
+        BatchGuard { scope: self }
+    }
+
     /// Coalesces multiple writes into a single glitch-free flush upon return (even on panic).
     pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.inner.borrow_mut().batch_depth += 1;
-        let _guard = DropGuard::new(self, |scope| {
-            let should_flush = {
-                let mut inner = scope.inner.borrow_mut();
-                inner.batch_depth -= 1;
-                inner.batch_depth == 0 && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
-            };
-            if should_flush {
-                scope.flush_scope();
-            }
-        });
+        let _guard = self.batch_guard();
         f()
     }
 
@@ -1781,7 +2546,11 @@ impl Scope {
     /// Explicitly disposes a dynamic atom or computed node, releasing its arena slot and
     /// unlinking any dependencies.
     pub fn dispose<T: 'static>(&self, sig: impl Into<Signal<T>>) -> bool {
-        let id = sig.into().id;
+        self.dispose_id(sig.into().id)
+    }
+
+    /// Explicitly disposes a dynamic node by its type-erased [`NodeId`].
+    pub fn dispose_id(&self, id: NodeId) -> bool {
         let mut pending_hooks = Vec::new();
         let disposed = {
             let mut inner = self.inner.borrow_mut();
@@ -1794,26 +2563,26 @@ impl Scope {
                 inner.computed_disposals += 1;
                 let watched = (flags & F_UNWATCHED) == 0;
                 let mut cur = match &mut inner.node_mut(id).expect("alive").kind {
-                    NodeKind::Computed(c) => c.deps.take(),
-                    _ => None,
+                    NodeKind::Computed(c) => core::mem::replace(&mut c.deps, NONE),
+                    _ => NONE,
                 };
-                while let Some(l_idx) = cur {
-                    let nx = inner.link(l_idx).next_dep;
+                while cur != NONE {
+                    let nx = inner.link(cur).next_dep;
                     if watched {
-                        inner.unlink_sub_collect(l_idx, &mut pending_hooks);
+                        inner.unlink_sub_collect(cur, &mut pending_hooks);
                     }
-                    inner.free_link(l_idx);
+                    inner.free_link(cur);
                     cur = nx;
                 }
             }
             // Detach any remaining subscriber links pointing to this node
-            let mut sub_cur = inner.node(id).and_then(|n| n.subs_head);
-            if let Some(head) = sub_cur {
-                inner.propagate(id, head);
+            let mut sub_cur = inner.node(id).map_or(NONE, |n| n.subs_head);
+            if sub_cur != NONE {
+                inner.propagate(id, sub_cur);
             }
-            while let Some(l_idx) = sub_cur {
-                let nx = inner.link(l_idx).next_sub;
-                inner.unlink_sub_collect(l_idx, &mut pending_hooks);
+            while sub_cur != NONE {
+                let nx = inner.link(sub_cur).next_sub;
+                inner.unlink_sub_collect(sub_cur, &mut pending_hooks);
                 sub_cur = nx;
             }
             if let Some(old_key) = inner.keyed_rev.remove(&id)
@@ -1848,6 +2617,220 @@ impl Scope {
         true
     }
 
+    /// Returns `true` if [`Self::dispose_scope`] has been called on this scope.
+    pub fn is_disposed(&self) -> bool {
+        self.inner.borrow().disposed
+    }
+
+    /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
+    /// cleanups and unwatch hooks, and releasing all live arena nodes. Safe to call repeatedly.
+    pub fn dispose_scope(&self) {
+        let root_owners: Vec<OwnerId> = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed {
+                return;
+            }
+            inner.disposed = true;
+            let sid = inner.scope_id;
+            inner
+                .owners
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    slot.owner.as_ref().and_then(|o| {
+                        (o.parent.is_none() && !o.disposed).then_some(OwnerId {
+                            scope_id: sid,
+                            index: idx as u32,
+                            generation: slot.generation,
+                        })
+                    })
+                })
+                .collect()
+        };
+
+        self.batch(|| {
+            for oid in root_owners.into_iter().rev() {
+                self.dispose_owner(oid);
+            }
+
+            let live_ids: Vec<NodeId> = {
+                let inner = self.inner.borrow();
+                let sid = inner.scope_id;
+                inner
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        slot.node.as_ref().map(|_| NodeId {
+                            scope_id: sid,
+                            index: idx as u32,
+                            generation: slot.generation,
+                        })
+                    })
+                    .collect()
+            };
+            for id in live_ids.into_iter().rev() {
+                let _ = self.dispose_id(id);
+            }
+        });
+
+        let remaining_hooks = {
+            let mut inner = self.inner.borrow_mut();
+            inner.flush_hooks.clear();
+            inner.write_captures.clear();
+            inner.inst_entries.clear();
+            inner.keyed.clear();
+            inner.keyed_rev.clear();
+            inner.hydrated.clear();
+            core::mem::take(&mut inner.hooks)
+        };
+        for (_, entry) in remaining_hooks {
+            for cleanup in entry.cleanups {
+                self.untracked(|| run_unwatch_callback(cleanup));
+            }
+        }
+    }
+
+    pub(crate) fn alloc_owner(&self, parent: Option<OwnerId>) -> OwnerId {
+        let mut inner = self.inner.borrow_mut();
+        let parent_disposed =
+            inner.disposed || parent.is_some_and(|pid| inner.owner(pid).is_none_or(|p| p.disposed));
+        let oid = inner.alloc_owner_node(OwnerNode {
+            parent: if parent_disposed { None } else { parent },
+            children: Vec::new(),
+            nodes: Vec::new(),
+            subs: Vec::new(),
+            cleanups: Vec::new(),
+            disposed: parent_disposed,
+        });
+        if !parent_disposed
+            && let Some(pid) = parent
+            && let Some(p) = inner.owner_mut(pid)
+        {
+            p.children.push(oid);
+        }
+        oid
+    }
+
+    pub(crate) fn owner_is_disposed(&self, id: OwnerId) -> bool {
+        self.inner.borrow().owner(id).is_none_or(|o| o.disposed)
+    }
+
+    pub(crate) fn owner_track_node(&self, owner: OwnerId, node: NodeId) {
+        let dispose_now = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.nodes.push(node);
+                    false
+                }
+                _ => true,
+            }
+        };
+        if dispose_now {
+            let _ = self.dispose_id(node);
+        }
+    }
+
+    pub(crate) fn owner_track_sub(&self, owner: OwnerId, mut sub: Subscription) {
+        let dispose_now = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.subs.push(sub);
+                    return;
+                }
+                _ => true,
+            }
+        };
+        if dispose_now {
+            sub.unsubscribe();
+        }
+    }
+
+    pub(crate) fn owner_on_cleanup(&self, owner: OwnerId, cleanup: CleanupFn) {
+        let run_now = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.owner_mut(owner) {
+                Some(o) if !o.disposed => {
+                    o.cleanups.push(cleanup);
+                    return;
+                }
+                _ => true,
+            }
+        };
+        if run_now {
+            self.untracked(|| run_unwatch_callback(cleanup));
+        }
+    }
+
+    pub(crate) fn dispose_owner(&self, owner: OwnerId) {
+        let children = {
+            let mut inner = self.inner.borrow_mut();
+            let parent = {
+                let Some(o) = inner.owner_mut(owner) else {
+                    return;
+                };
+                if o.disposed {
+                    return;
+                }
+                o.disposed = true;
+                o.parent.take()
+            };
+            if let Some(pid) = parent
+                && let Some(p) = inner.owner_mut(pid)
+            {
+                p.children.retain(|&c| c != owner);
+            }
+            match inner.owner_mut(owner) {
+                Some(o) => core::mem::take(&mut o.children),
+                None => return,
+            }
+        };
+
+        self.batch(|| {
+            let mut children = children;
+            while let Some(child) = children.pop() {
+                self.dispose_owner(child);
+            }
+
+            let (subs, cleanups, nodes) = {
+                let mut inner = self.inner.borrow_mut();
+                let sid = inner.scope_id;
+                let Some(slot) = inner.owners.get_mut(owner.index as usize) else {
+                    return;
+                };
+                if owner.scope_id != sid || slot.generation != owner.generation {
+                    return;
+                }
+                let retired = slot.owner.take();
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+                inner.free_owners.push(owner.index);
+                match retired {
+                    Some(o) => (o.subs, o.cleanups, o.nodes),
+                    None => return,
+                }
+            };
+
+            let drain_all = |(s, c, n): &mut (Vec<Subscription>, Vec<CleanupFn>, Vec<NodeId>)| {
+                while let Some(mut sub) = s.pop() {
+                    run_unwatch_callback(|| sub.unsubscribe());
+                }
+                while let Some(cleanup) = c.pop() {
+                    self.untracked(|| run_unwatch_callback(cleanup));
+                }
+                while let Some(nid) = n.pop() {
+                    let _ = self.dispose_id(nid);
+                }
+            };
+            let mut guard = DropGuard::new((subs, cleanups, nodes), |mut items| {
+                drain_all(&mut items);
+            });
+            drain_all(&mut guard);
+            drop(DropGuard::dismiss(guard));
+        });
+    }
+
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the
     /// arena.
     pub fn live_node_count(&self) -> usize {
@@ -1877,7 +2860,7 @@ impl Scope {
                     for cb in cbs {
                         if let Some(cleanup) = cb() {
                             let mut inner = self.inner.borrow_mut();
-                            if inner.node(dep).is_some_and(|n| n.subs_head.is_some())
+                            if inner.node(dep).is_some_and(|n| n.subs_head != NONE)
                                 && let Some(entry) = inner.hooks.get_mut(&dep)
                             {
                                 entry.cleanups.push(cleanup);
@@ -1933,7 +2916,7 @@ impl Scope {
                 match &mut n.kind {
                     NodeKind::Computed(c) => {
                         c.cycle = cyc;
-                        c.cursor = None;
+                        c.cursor = NONE;
                         c.root_dep = None;
                         c.root_ver = 0;
                         (
@@ -1964,43 +2947,61 @@ impl Scope {
                 scope: self,
                 tracking: true,
             };
-            let next_val = compute_fn(&cx, prev_val.as_deref());
+            let prev_any = prev_val.as_ref().map(ValSlot::as_any);
+            let next_val = compute_fn(&cx, prev_any);
             let restored_sub = DropGuard::dismiss(guard);
-            {
-                let mut inner = self.inner.borrow_mut();
-                inner.active_sub = restored_sub;
-                if let Some(n) = inner.node_mut(id) {
-                    n.flags &= !F_RECURSED_CHECK;
-                }
-            }
 
+            let is_pure_scalar = matches!(eq, EqFn::PureScalar);
             let mut ran_eq = false;
-            let changed = (pf & F_HAS_VALUE) == 0
-                || match &prev_val {
-                    Some(pv) => {
-                        ran_eq = true;
-                        // Equality runs unlocked while node remains F_DIRTY | F_ERROR.
-                        let retry = DropGuard::new(id, |id| {
-                            if let Some(n) = self.inner.borrow_mut().node_mut(id) {
-                                n.flags |= F_DIRTY | F_ERROR;
-                                if let NodeKind::Computed(c) = &mut n.kind {
-                                    c.root_dep = None;
-                                }
-                            }
-                        });
-                        let equal = values_equal(&eq, pv, &next_val);
-                        let _ = DropGuard::dismiss(retry);
-                        !equal
+            let changed = if is_pure_scalar {
+                (pf & F_HAS_VALUE) == 0
+                    || match &prev_val {
+                        Some(pv) => !pv.scalar_eq(&next_val),
+                        None => true,
                     }
-                    None => true,
-                };
+            } else {
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.active_sub = restored_sub;
+                    if let Some(n) = inner.node_mut(id) {
+                        n.flags &= !F_RECURSED_CHECK;
+                    }
+                }
+                (pf & F_HAS_VALUE) == 0
+                    || match &prev_val {
+                        Some(pv) => {
+                            ran_eq = true;
+                            // Equality runs unlocked while node remains F_DIRTY | F_ERROR.
+                            let retry = DropGuard::new(id, |id| {
+                                if let Some(n) = self.inner.borrow_mut().node_mut(id) {
+                                    n.flags |= F_DIRTY | F_ERROR;
+                                    if let NodeKind::Computed(c) = &mut n.kind {
+                                        c.root_dep = None;
+                                    }
+                                }
+                            });
+                            let equal = values_equal(&eq, pv, &next_val);
+                            let _ = DropGuard::dismiss(retry);
+                            !equal
+                        }
+                        None => true,
+                    }
+            };
 
             // Commit new value/version and detach stale dependency links before running hooks so
             // panicking or re-entrant `on_unwatched` hooks never observe stale state or clobber
             // writes.
             let mut pending_hooks = Vec::new();
-            let (committed, dep_mutated_during_eq) = {
+            let (committed, dep_mutated_during_eq, has_inst) = {
                 let mut inner = self.inner.borrow_mut();
+                if is_pure_scalar {
+                    inner.active_sub = restored_sub;
+                    if let Some(n) = inner.node_mut(id) {
+                        n.flags &= !F_RECURSED_CHECK;
+                    }
+                }
+                let sid = inner.scope_id;
+                let has_inst = !inner.inst_entries.is_empty();
                 let (stale_start, watched, ver, subs_head) = match inner.node_mut(id) {
                     Some(n) => {
                         let watched = (n.flags & F_UNWATCHED) == 0;
@@ -2015,17 +3016,18 @@ impl Scope {
                                     c.root_dep = None;
                                 }
                                 let tail = c.cursor;
-                                let stale = match tail {
-                                    Some(_) => None,
-                                    None => c.deps.take(),
+                                let stale = if tail == NONE {
+                                    core::mem::replace(&mut c.deps, NONE)
+                                } else {
+                                    NONE
                                 };
                                 let (ver, subs) = if changed {
                                     n.flags |= F_HAS_VALUE;
                                     n.version += 1;
-                                    c.val = Some(Rc::clone(&next_val));
+                                    c.val = Some(next_val.clone());
                                     (n.version, n.subs_head)
                                 } else {
-                                    (n.version, None)
+                                    (n.version, NONE)
                                 };
                                 ((tail, stale), watched, ver, subs)
                             }
@@ -2035,25 +3037,26 @@ impl Scope {
                     None => return Err(CoreError::Disposed),
                 };
 
-                let mut stale = match stale_start {
-                    (Some(t_idx), _) => inner.link_mut(t_idx).next_dep.take(),
-                    (None, s) => s,
+                let mut stale = if stale_start.0 == NONE {
+                    stale_start.1
+                } else {
+                    core::mem::replace(&mut inner.link_mut(stale_start.0).next_dep, NONE)
                 };
-                while let Some(s_idx) = stale {
-                    let nx = inner.link(s_idx).next_dep;
+                while stale != NONE {
+                    let nx = inner.link(stale).next_dep;
                     if watched {
-                        inner.unlink_sub_collect(s_idx, &mut pending_hooks);
+                        inner.unlink_sub_collect(stale, &mut pending_hooks);
                     }
-                    inner.free_link(s_idx);
+                    inner.free_link(stale);
                     stale = nx;
                 }
 
                 if changed {
                     let mut cur = subs_head;
-                    while let Some(l_idx) = cur {
+                    while cur != NONE {
                         let (sub_id, nx) = {
-                            let l = inner.link(l_idx);
-                            (l.sub, l.next_sub)
+                            let l = inner.link(cur);
+                            (l.sub_id(sid), l.next_sub)
                         };
                         if let Some(sn) = inner.node_mut(sub_id)
                             && (sn.flags & (F_PENDING | F_DIRTY)) == F_PENDING
@@ -2071,12 +3074,12 @@ impl Scope {
                 if ran_eq {
                     let mut cur_dep = match inner.node(id).map(|n| &n.kind) {
                         Some(NodeKind::Computed(c)) => c.deps,
-                        _ => None,
+                        _ => NONE,
                     };
-                    while let Some(l_idx) = cur_dep {
+                    while cur_dep != NONE {
                         let (dep_id, lv, nx) = {
-                            let l = inner.link(l_idx);
-                            (l.dep, l.ver, l.next_dep)
+                            let l = inner.link(cur_dep);
+                            (l.dep_id(sid), l.ver, l.next_dep)
                         };
                         let stale_dep = inner.node(dep_id).is_none_or(|dn| {
                             dn.version != lv || (dn.flags & (F_DIRTY | F_PENDING)) != 0
@@ -2095,15 +3098,16 @@ impl Scope {
                     }
                 }
 
-                (ver, mutated)
+                (ver, mutated, has_inst)
             };
 
             if !pending_hooks.is_empty() {
                 self.fire_pending_hooks(pending_hooks);
             }
 
-            if (pf & F_USER_EFFECT) == 0 {
-                self.notify_compute_instrumentation(id, &next_val, changed, committed);
+            if (pf & F_USER_EFFECT) == 0 && has_inst {
+                let any_val = next_val.to_any_val();
+                self.notify_compute_instrumentation(id, &any_val, changed, committed);
             }
 
             if !dep_mutated_during_eq || attempt + 1 >= MAX_EQ_RETRIES {
@@ -2125,160 +3129,239 @@ impl Scope {
     }
 
     fn check_watched(&self, root: NodeId) -> Result<(), CoreError> {
-        let mut stk: Vec<u32> = Vec::new();
-        let mut cur = root;
-        let mut l_opt = {
+        enum Action {
+            Done,
+            UpdateDep {
+                dep: NodeId,
+                lv: u64,
+                cur: NodeId,
+                nx: u32,
+            },
+            UpdateStacked {
+                pc: NodeId,
+                plv: u64,
+                parent: NodeId,
+                nx: u32,
+            },
+            UpdateRoot,
+        }
+
+        let (base, mut l_idx) = {
             let inner = self.inner.borrow();
-            match inner.node(root) {
+            let deps = match inner.node(root) {
                 Some(n) => match &n.kind {
                     NodeKind::Computed(c) => c.deps,
                     _ => return Ok(()),
                 },
                 None => return Err(CoreError::Disposed),
-            }
+            };
+            (inner.check_stk.len(), deps)
         };
+        let _stk_guard = DropGuard::new(base, |b| {
+            self.inner.borrow_mut().check_stk.truncate(b);
+        });
 
-        'outer: loop {
-            let mut dirty_found = false;
-            while let Some(l_idx) = l_opt {
-                enum Step {
-                    BreakDirty,
-                    UpdateDep(NodeId, u64, Option<u32>),
-                    Descend(NodeId, Option<u32>),
-                    Next(Option<u32>),
-                }
+        let mut cur = root;
 
-                let step = {
-                    let inner = self.inner.borrow();
-                    let l = inner.link(l_idx);
-                    let dep = l.dep;
-                    let lv = l.ver;
-                    let nx = l.next_dep;
-                    match inner.node(dep) {
-                        Some(dn) => {
+        loop {
+            let action = {
+                let mut inner = self.inner.borrow_mut();
+                let sid = inner.scope_id;
+                loop {
+                    let mut dirty_found = false;
+                    let mut update_dep = None;
+
+                    while l_idx != NONE {
+                        let (dep, lv, nx) = {
+                            let l = inner.link(l_idx);
+                            (l.dep_id(sid), l.ver, l.next_dep)
+                        };
+                        if let Some(dn) = inner.node(dep) {
                             if dn.version != lv {
-                                Step::BreakDirty
+                                dirty_found = true;
+                                break;
                             } else if (dn.flags & F_DIRTY) != 0 {
-                                Step::UpdateDep(dep, lv, nx)
+                                update_dep = Some(Action::UpdateDep { dep, lv, cur, nx });
+                                break;
                             } else if (dn.flags & F_PENDING) != 0 {
                                 let child_deps = match &dn.kind {
                                     NodeKind::Computed(c) => c.deps,
-                                    _ => None,
+                                    _ => NONE,
                                 };
-                                Step::Descend(dep, child_deps)
+                                inner.check_stk.push(l_idx);
+                                cur = dep;
+                                l_idx = child_deps;
                             } else {
-                                Step::Next(nx)
+                                l_idx = nx;
                             }
-                        }
-                        None => Step::BreakDirty,
-                    }
-                };
-
-                match step {
-                    Step::BreakDirty => {
-                        dirty_found = true;
-                        break;
-                    }
-                    Step::UpdateDep(dep, lv, nx) => {
-                        self.update_computed(dep)?;
-                        let changed = self
-                            .inner
-                            .borrow()
-                            .node(dep)
-                            .is_none_or(|n| n.version != lv);
-                        if changed {
+                        } else {
                             dirty_found = true;
                             break;
                         }
-                        l_opt = nx;
                     }
-                    Step::Descend(dep, child_deps) => {
-                        stk.push(l_idx);
-                        cur = dep;
-                        l_opt = child_deps;
-                    }
-                    Step::Next(nx) => {
-                        l_opt = nx;
-                    }
-                }
-            }
 
-            if !dirty_found {
-                {
-                    let mut inner = self.inner.borrow_mut();
-                    if let Some(cn) = inner.node_mut(cur) {
-                        cn.flags &= !F_PENDING;
+                    if let Some(act) = update_dep {
+                        break act;
                     }
-                }
-                let Some(pl_idx) = stk.pop() else {
-                    return Ok(());
-                };
-                let (parent, nx) = {
-                    let inner = self.inner.borrow();
-                    let pl = inner.link(pl_idx);
-                    (pl.sub, pl.next_dep)
-                };
-                cur = parent;
-                l_opt = nx;
-                continue;
-            }
 
-            while let Some(pl_idx) = stk.pop() {
-                let (pc, plv, parent, nx) = {
-                    let inner = self.inner.borrow();
-                    let pl = inner.link(pl_idx);
-                    (pl.dep, pl.ver, pl.sub, pl.next_dep)
-                };
-                self.update_computed(pc)?;
-                let unchanged = self
-                    .inner
-                    .borrow()
-                    .node(pc)
-                    .is_some_and(|n| n.version == plv);
-                if unchanged {
-                    cur = parent;
-                    l_opt = nx;
-                    continue 'outer;
+                    if !dirty_found {
+                        if let Some(cn) = inner.node_mut(cur) {
+                            cn.flags &= !F_PENDING;
+                        }
+                        if inner.check_stk.len() > base {
+                            let pl_idx = inner.check_stk.pop().expect("len > base");
+                            let pl = inner.link(pl_idx);
+                            cur = pl.sub_id(sid);
+                            l_idx = pl.next_dep;
+                            continue;
+                        }
+                        break Action::Done;
+                    }
+
+                    if inner.check_stk.len() > base {
+                        let pl_idx = inner.check_stk.pop().expect("len > base");
+                        let pl = inner.link(pl_idx);
+                        break Action::UpdateStacked {
+                            pc: pl.dep_id(sid),
+                            plv: pl.ver,
+                            parent: pl.sub_id(sid),
+                            nx: pl.next_dep,
+                        };
+                    }
+                    break Action::UpdateRoot;
+                }
+            };
+
+            match action {
+                Action::Done => return Ok(()),
+                Action::UpdateRoot => return self.update_computed(root),
+                Action::UpdateDep {
+                    dep,
+                    lv,
+                    cur: c,
+                    nx,
+                } => {
+                    self.update_computed(dep)?;
+                    let changed = self
+                        .inner
+                        .borrow()
+                        .node(dep)
+                        .is_none_or(|n| n.version != lv);
+                    if !changed {
+                        cur = c;
+                        l_idx = nx;
+                        continue;
+                    }
+                    let next_parent = loop {
+                        let popped = {
+                            let mut inner = self.inner.borrow_mut();
+                            if inner.check_stk.len() > base {
+                                let pl_idx = inner.check_stk.pop().expect("len > base");
+                                let sid = inner.scope_id;
+                                let pl = inner.link(pl_idx);
+                                Some((pl.dep_id(sid), pl.ver, pl.sub_id(sid), pl.next_dep))
+                            } else {
+                                None
+                            }
+                        };
+                        let Some((pc, plv, parent, pnx)) = popped else {
+                            return self.update_computed(root);
+                        };
+                        self.update_computed(pc)?;
+                        let unchanged = self
+                            .inner
+                            .borrow()
+                            .node(pc)
+                            .is_some_and(|n| n.version == plv);
+                        if unchanged {
+                            break (parent, pnx);
+                        }
+                    };
+                    cur = next_parent.0;
+                    l_idx = next_parent.1;
+                }
+                Action::UpdateStacked {
+                    pc,
+                    plv,
+                    parent,
+                    nx,
+                } => {
+                    self.update_computed(pc)?;
+                    let unchanged = self
+                        .inner
+                        .borrow()
+                        .node(pc)
+                        .is_some_and(|n| n.version == plv);
+                    if unchanged {
+                        cur = parent;
+                        l_idx = nx;
+                        continue;
+                    }
+                    let next_parent = loop {
+                        let popped = {
+                            let mut inner = self.inner.borrow_mut();
+                            if inner.check_stk.len() > base {
+                                let pl_idx = inner.check_stk.pop().expect("len > base");
+                                let sid = inner.scope_id;
+                                let pl = inner.link(pl_idx);
+                                Some((pl.dep_id(sid), pl.ver, pl.sub_id(sid), pl.next_dep))
+                            } else {
+                                None
+                            }
+                        };
+                        let Some((pc2, plv2, parent2, pnx2)) = popped else {
+                            return self.update_computed(root);
+                        };
+                        self.update_computed(pc2)?;
+                        let unchanged2 = self
+                            .inner
+                            .borrow()
+                            .node(pc2)
+                            .is_some_and(|n| n.version == plv2);
+                        if unchanged2 {
+                            break (parent2, pnx2);
+                        }
+                    };
+                    cur = next_parent.0;
+                    l_idx = next_parent.1;
                 }
             }
-            return self.update_computed(root);
         }
     }
 
     fn pull_slow(&self, root: NodeId) -> Result<(), CoreError> {
         let mut stk: Vec<u32> = Vec::new();
-        let stamp = {
+        let (stamp, mut l_idx) = {
             let mut inner = self.inner.borrow_mut();
             inner.cycle += 1;
-            inner.cycle
-        };
-        let mut cur = root;
-        let mut l_opt = {
-            let inner = self.inner.borrow();
-            match inner.node(root) {
+            let stamp = inner.cycle;
+            let deps = match inner.node(root) {
                 Some(n) => match &n.kind {
                     NodeKind::Computed(c) => c.deps,
                     _ => return Ok(()),
                 },
                 None => return Err(CoreError::Disposed),
-            }
+            };
+            (stamp, deps)
         };
+        let mut cur = root;
         let mut dirty = false;
 
         'outer: loop {
             let mut dirty_found = false;
-            while let Some(l_idx) = l_opt {
+            while l_idx != NONE {
                 enum Step {
                     BreakDirty,
-                    UpdateDep(NodeId, u64, Option<u32>),
-                    Descend(NodeId, Option<u32>),
-                    Next(Option<u32>),
+                    UpdateDep(NodeId, u64, u32),
+                    Descend(NodeId, u32),
+                    Next(u32),
                 }
 
                 // First check if dep is an external atom needing poll
                 let maybe_poll = {
                     let inner = self.inner.borrow();
-                    let dep = inner.link(l_idx).dep;
+                    let sid = inner.scope_id;
+                    let dep = inner.link(l_idx).dep_id(sid);
                     inner.node(dep).and_then(|dn| {
                         if (dn.flags & F_ATOM_EXT) == F_ATOM_EXT
                             && let NodeKind::Atom(a) = &dn.kind
@@ -2294,9 +3377,10 @@ impl Scope {
 
                 let step = {
                     let mut inner = self.inner.borrow_mut();
+                    let sid = inner.scope_id;
                     let (dep, lv, nx) = {
                         let l = inner.link(l_idx);
-                        (l.dep, l.ver, l.next_dep)
+                        (l.dep_id(sid), l.ver, l.next_dep)
                     };
                     match inner.node(dep) {
                         Some(dn) => {
@@ -2329,7 +3413,7 @@ impl Scope {
                                     } else {
                                         let child_deps = match &dn.kind {
                                             NodeKind::Computed(c) => c.deps,
-                                            _ => None,
+                                            _ => NONE,
                                         };
                                         Step::Descend(dep, child_deps)
                                     }
@@ -2337,7 +3421,7 @@ impl Scope {
                             } else if (df & F_PENDING) != 0 {
                                 let child_deps = match &dn.kind {
                                     NodeKind::Computed(c) => c.deps,
-                                    _ => None,
+                                    _ => NONE,
                                 };
                                 Step::Descend(dep, child_deps)
                             } else {
@@ -2365,15 +3449,15 @@ impl Scope {
                             dirty_found = true;
                             break;
                         }
-                        l_opt = nx;
+                        l_idx = nx;
                     }
                     Step::Descend(dep, child_deps) => {
                         stk.push(l_idx);
                         cur = dep;
-                        l_opt = child_deps;
+                        l_idx = child_deps;
                     }
                     Step::Next(nx) => {
-                        l_opt = nx;
+                        l_idx = nx;
                     }
                 }
             }
@@ -2415,11 +3499,12 @@ impl Scope {
                 };
                 let (parent, nx) = {
                     let inner = self.inner.borrow();
+                    let sid = inner.scope_id;
                     let pl = inner.link(pl_idx);
-                    (pl.sub, pl.next_dep)
+                    (pl.sub_id(sid), pl.next_dep)
                 };
                 cur = parent;
-                l_opt = nx;
+                l_idx = nx;
                 continue;
             }
 
@@ -2427,8 +3512,9 @@ impl Scope {
             while let Some(pl_idx) = stk.pop() {
                 let (pc, plv, parent, nx) = {
                     let inner = self.inner.borrow();
+                    let sid = inner.scope_id;
                     let pl = inner.link(pl_idx);
-                    (pl.dep, pl.ver, pl.sub, pl.next_dep)
+                    (pl.dep_id(sid), pl.ver, pl.sub_id(sid), pl.next_dep)
                 };
                 self.update_computed(pc)?;
                 let unchanged = self
@@ -2438,7 +3524,7 @@ impl Scope {
                     .is_some_and(|n| n.version == plv);
                 if unchanged {
                     cur = parent;
-                    l_opt = nx;
+                    l_idx = nx;
                     continue 'outer;
                 }
             }
@@ -2450,7 +3536,9 @@ impl Scope {
         enum EffectWork {
             Done,
             Skip,
-            Run {
+            FlushHook(Rc<dyn Fn()>),
+            Invoke(ErasedEffectFn, ValSlot),
+            PullAndRun {
                 eff_id: NodeId,
                 link_idx: u32,
                 target: NodeId,
@@ -2459,79 +3547,105 @@ impl Scope {
         }
 
         loop {
-            let next_hook = {
-                let mut inner = self.inner.borrow_mut();
-                inner.flush_hooks.pop_front().map(|(_tok, hook)| {
-                    inner.drain_phase = 1;
-                    hook
-                })
-            };
-            if let Some(hook) = next_hook {
-                hook();
-                self.inner.borrow_mut().drain_phase = 2;
-                continue;
-            }
-
-            // Pop next queued effect
+            // Merge flush_hooks check + qh pop + drain_phase + clean-target fast-path into one borrow.
             let work = {
                 let mut inner = self.inner.borrow_mut();
-                let Some(eff_id) = inner.qh else {
-                    return;
-                };
-                let next_idx = inner.node_mut(eff_id).and_then(|n| match &mut n.kind {
-                    NodeKind::Effect(ef) => ef.next_queued.take(),
-                    _ => None,
-                });
-                let next_id = next_idx.and_then(|idx| {
-                    let slot = inner.nodes.get(idx as usize)?;
-                    Some(NodeId {
-                        scope_id: inner.scope_id,
-                        index: idx,
-                        generation: slot.generation,
-                    })
-                });
-                inner.qh = next_id;
-                if next_id.is_none() {
-                    inner.qt = None;
-                }
-
-                let (disposed, link_idx) = match inner.node_mut(eff_id) {
-                    Some(n) => {
-                        n.flags &= !F_QUEUED;
-                        let disp = (n.flags & F_DISPOSED) != 0;
-                        let li = match &n.kind {
-                            NodeKind::Effect(ef) => ef.dep_link,
-                            _ => None,
-                        };
-                        (disp, li)
+                inner.drain_phase = 2;
+                if let Some((_tok, hook)) = inner.flush_hooks.pop_front() {
+                    inner.drain_phase = 1;
+                    EffectWork::FlushHook(hook)
+                } else if let Some(eff_id) = inner.qh {
+                    let next_idx = inner.node_mut(eff_id).map_or(NONE, |n| match &mut n.kind {
+                        NodeKind::Effect(ef) => core::mem::replace(&mut ef.next_queued, NONE),
+                        _ => NONE,
+                    });
+                    let next_id = if next_idx == NONE {
+                        None
+                    } else {
+                        inner.nodes.get(next_idx as usize).map(|slot| NodeId {
+                            scope_id: inner.scope_id,
+                            index: next_idx,
+                            generation: slot.generation,
+                        })
+                    };
+                    inner.qh = next_id;
+                    if next_id.is_none() {
+                        inner.qt = None;
                     }
-                    None => (true, None),
-                };
 
-                if disposed {
-                    if let Some(slot) = inner.nodes.get_mut(eff_id.index as usize)
-                        && slot.generation == eff_id.generation
-                        && slot.node.is_some()
-                    {
-                        let retired = slot.node.take();
-                        slot.generation = slot.generation.wrapping_add(1).max(1);
-                        inner.free_nodes.push(eff_id.index);
-                        drop(inner);
-                        drop(retired);
-                    }
-                    EffectWork::Skip
-                } else if let Some(li) = link_idx {
-                    if inner.links[li as usize].is_some() {
-                        let target = inner.link(li).dep;
-                        let tf = inner.node(target).map_or(0, |n| n.flags);
-                        EffectWork::Run {
-                            eff_id,
-                            link_idx: li,
-                            target,
-                            target_flags: tf,
+                    let (disposed, link_idx) = match inner.node_mut(eff_id) {
+                        Some(n) => {
+                            n.flags &= !F_QUEUED;
+                            let disp = (n.flags & F_DISPOSED) != 0;
+                            let li = match &n.kind {
+                                NodeKind::Effect(ef) => ef.dep_link,
+                                _ => NONE,
+                            };
+                            (disp, li)
+                        }
+                        None => (true, NONE),
+                    };
+
+                    if disposed {
+                        if let Some(slot) = inner.nodes.get_mut(eff_id.index as usize)
+                            && slot.generation == eff_id.generation
+                            && slot.node.is_some()
+                        {
+                            let retired = slot.node.take();
+                            slot.generation = slot.generation.wrapping_add(1).max(1);
+                            inner.free_nodes.push(eff_id.index);
+                            drop(inner);
+                            drop(retired);
+                        }
+                        EffectWork::Skip
+                    } else if link_idx != NONE {
+                        if inner.links[link_idx as usize].is_some() {
+                            let sid = inner.scope_id;
+                            let (target, lv) = {
+                                let l = inner.link(link_idx);
+                                (l.dep_id(sid), l.ver)
+                            };
+                            let tf = inner.node(target).map_or(0, |n| n.flags);
+                            if (tf & (F_DIRTY | F_PENDING)) != 0 {
+                                let is_user_eff = (tf & F_USER_EFFECT) != 0;
+                                inner.drain_phase = if is_user_eff { 2 } else { 0 };
+                                EffectWork::PullAndRun {
+                                    eff_id,
+                                    link_idx,
+                                    target,
+                                    target_flags: tf,
+                                }
+                            } else {
+                                let target_info = inner.node(target).and_then(|tn| {
+                                    if tn.version == lv {
+                                        return None;
+                                    }
+                                    let val = match &tn.kind {
+                                        NodeKind::Atom(a) => a.val.clone(),
+                                        NodeKind::Computed(c) => c.val.clone()?,
+                                        NodeKind::Effect(_) => return None,
+                                    };
+                                    Some((tn.version, val))
+                                });
+                                if let Some((tv, val)) = target_info {
+                                    inner.link_mut(link_idx).ver = tv;
+                                    let listener = match &inner.node(eff_id).expect("alive").kind {
+                                        NodeKind::Effect(ef) => ef.listener.clone(),
+                                        _ => return,
+                                    };
+                                    match listener {
+                                        Some(l) => EffectWork::Invoke(l, val),
+                                        None => EffectWork::Skip,
+                                    }
+                                } else {
+                                    EffectWork::Skip
+                                }
+                            }
+                        } else {
+                            EffectWork::Skip
                         }
                     } else {
-                        EffectWork::Skip
+                        EffectWork::Done
                     }
                 } else {
                     EffectWork::Done
@@ -2541,36 +3655,40 @@ impl Scope {
             match work {
                 EffectWork::Done => return,
                 EffectWork::Skip => {}
-                EffectWork::Run {
+                EffectWork::FlushHook(hook) => {
+                    hook();
+                }
+                EffectWork::Invoke(listener, val) => {
+                    *count += 1;
+                    listener(val.as_any());
+                }
+                EffectWork::PullAndRun {
                     eff_id,
                     link_idx,
                     target,
                     target_flags,
                 } => {
-                    if (target_flags & (F_DIRTY | F_PENDING)) != 0 {
-                        let is_user_eff = (target_flags & F_USER_EFFECT) != 0;
-                        self.inner.borrow_mut().drain_phase = if is_user_eff { 2 } else { 0 };
-                        if let Err(err) = self.pull(target, target_flags) {
-                            self.inner.borrow_mut().drain_phase = 2;
-                            self.notify_error_instrumentation(
-                                match err {
-                                    CoreError::Cycle => "cycle",
-                                    CoreError::Disposed => "disposed",
-                                    CoreError::TypeMismatch => "type_mismatch",
-                                },
-                                if is_user_eff {
-                                    ErrorSource::Effect
-                                } else {
-                                    ErrorSource::Compute
-                                },
-                            );
-                            continue;
-                        }
+                    let is_user_eff = (target_flags & F_USER_EFFECT) != 0;
+                    if let Err(err) = self.pull(target, target_flags) {
                         self.inner.borrow_mut().drain_phase = 2;
+                        self.notify_error_instrumentation(
+                            match err {
+                                CoreError::Cycle => "cycle",
+                                CoreError::Disposed => "disposed",
+                                CoreError::TypeMismatch => "type_mismatch",
+                            },
+                            if is_user_eff {
+                                ErrorSource::Effect
+                            } else {
+                                ErrorSource::Compute
+                            },
+                        );
+                        continue;
                     }
 
                     let invoke = {
                         let mut inner = self.inner.borrow_mut();
+                        inner.drain_phase = 2;
                         let disposed = inner
                             .node(eff_id)
                             .is_none_or(|n| (n.flags & F_DISPOSED) != 0);
@@ -2583,7 +3701,7 @@ impl Scope {
                                     return None;
                                 }
                                 let val = match &tn.kind {
-                                    NodeKind::Atom(a) => Rc::clone(&a.val),
+                                    NodeKind::Atom(a) => a.val.clone(),
                                     NodeKind::Computed(c) => c.val.clone()?,
                                     NodeKind::Effect(_) => return None,
                                 };
@@ -2604,7 +3722,7 @@ impl Scope {
 
                     if let Some((listener, val)) = invoke {
                         *count += 1;
-                        listener(&*val);
+                        listener(val.as_any());
                     }
                 }
             }
@@ -2673,8 +3791,17 @@ impl Scope {
                     }
                 }
 
-                drop(guard);
-                self.notify_flush_instrumentation(total_count);
+                let (ps, pdp) = DropGuard::dismiss(guard);
+                let has_inst = {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.active_sub = ps;
+                    inner.drain_phase = pdp;
+                    inner.batch_depth -= 1;
+                    !inner.inst_entries.is_empty()
+                };
+                if has_inst {
+                    self.notify_flush_instrumentation(total_count);
+                }
 
                 if let Some(panic_payload) = first_panic {
                     std::panic::resume_unwind(panic_payload);
@@ -2683,8 +3810,17 @@ impl Scope {
             _ => {
                 let mut count = 0usize;
                 self.drain_once(&mut count);
-                drop(guard);
-                self.notify_flush_instrumentation(count);
+                let (ps, pdp) = DropGuard::dismiss(guard);
+                let has_inst = {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.active_sub = ps;
+                    inner.drain_phase = pdp;
+                    inner.batch_depth -= 1;
+                    !inner.inst_entries.is_empty()
+                };
+                if has_inst {
+                    self.notify_flush_instrumentation(count);
+                }
             }
         }
     }
@@ -2768,16 +3904,15 @@ impl Scope {
     pub(crate) fn ensure_atom_ext_impl(&self, id: NodeId) -> Result<(), CoreError> {
         let mut inner = self.inner.borrow_mut();
         let n = inner.node_mut(id).ok_or(CoreError::Disposed)?;
-        let ver = n.version;
         match &mut n.kind {
             NodeKind::Atom(a) => {
                 if a.ext.is_none() {
-                    a.ext = Some(AtomExt {
-                        base_val: Rc::clone(&a.val),
-                        base_ver: ver,
+                    a.ext = Some(Box::new(AtomExt {
+                        base_val: a.val.to_any_val(),
+                        base_ver: a.base_ver,
                         key: None,
                         intents: Vec::new(),
-                    });
+                    }));
                 }
                 Ok(())
             }
@@ -2791,7 +3926,7 @@ impl Scope {
         match &n.kind {
             NodeKind::Atom(a) => Ok(match &a.ext {
                 Some(ext) => Rc::clone(&ext.base_val),
-                None => Rc::clone(&a.val),
+                None => a.val.to_any_val(),
             }),
             _ => Err(CoreError::Disposed),
         }
@@ -2801,10 +3936,7 @@ impl Scope {
         let inner = self.inner.borrow();
         let n = inner.node(id).ok_or(CoreError::Disposed)?;
         match &n.kind {
-            NodeKind::Atom(a) => Ok(match &a.ext {
-                Some(ext) => ext.base_ver,
-                None => n.version,
-            }),
+            NodeKind::Atom(a) => Ok(a.base_ver),
             _ => Err(CoreError::Disposed),
         }
     }
@@ -2816,8 +3948,36 @@ impl Scope {
         let inner = self.inner.borrow();
         let n = inner.node(id).ok_or(CoreError::Disposed)?;
         match &n.kind {
-            NodeKind::Atom(a) => Ok((Rc::clone(&a.val), n.version)),
+            NodeKind::Atom(a) => Ok((a.val.to_any_val(), n.version)),
             _ => Err(CoreError::Disposed),
+        }
+    }
+
+    pub(crate) fn snapshot_and_strip_layer_impl(
+        &self,
+        id: NodeId,
+        remove_layer: Option<u64>,
+    ) -> Option<(AnyVal, u64, AnyVal, u64)> {
+        let mut inner = self.inner.borrow_mut();
+        let n = inner.node_mut(id)?;
+        let eff_ver = n.version;
+        match &mut n.kind {
+            NodeKind::Atom(a) => {
+                let eff_val = a.val.to_any_val();
+                let (base_val, base_ver) = match &mut a.ext {
+                    Some(ext) => {
+                        let bv = Rc::clone(&ext.base_val);
+                        let bver = ext.base_ver;
+                        if let Some(seq) = remove_layer {
+                            ext.intents.retain(|rec| rec.layer_seq != seq);
+                        }
+                        (bv, bver)
+                    }
+                    None => (Rc::clone(&eff_val), a.base_ver),
+                };
+                Some((base_val, base_ver, eff_val, eff_ver))
+            }
+            _ => None,
         }
     }
 
@@ -2826,24 +3986,35 @@ impl Scope {
         id: NodeId,
         record: LayerIntentRecord,
     ) -> Result<(), CoreError> {
-        self.ensure_atom_ext_impl(id)?;
         let seq = record.layer_seq;
         let target_updater = Rc::clone(&record.updater);
-        {
+        let (base_val, intents) = {
             let mut inner = self.inner.borrow_mut();
             let n = inner.node_mut(id).ok_or(CoreError::Disposed)?;
             match &mut n.kind {
                 NodeKind::Atom(a) => {
-                    let ext = a.ext.as_mut().expect("ensured above");
+                    let bver = a.base_ver;
+                    let ext = a.ext.get_or_insert_with(|| {
+                        Box::new(AtomExt {
+                            base_val: a.val.to_any_val(),
+                            base_ver: bver,
+                            key: None,
+                            intents: Vec::new(),
+                        })
+                    });
                     let mut idx = ext.intents.len();
                     while idx > 0 && ext.intents[idx - 1].layer_seq > seq {
                         idx -= 1;
                     }
                     ext.intents.insert(idx, record);
+                    (
+                        Rc::clone(&ext.base_val),
+                        IntentSnapshot::from_slice(&ext.intents),
+                    )
                 }
                 _ => return Err(CoreError::Disposed),
             }
-        }
+        };
 
         // Only roll back the newly inserted intent if folding intents itself panics before
         // `atom.val` is updated. Once folding succeeds, keep the intent installed so a panic in
@@ -2852,38 +4023,46 @@ impl Scope {
             let mut inner = self.inner.borrow_mut();
             if let Some(n) = inner.node_mut(id)
                 && let NodeKind::Atom(a) = &mut n.kind
-                && let Some(ext) = a.ext.as_mut()
-                && let Some(pos) = ext
-                    .intents
-                    .iter()
-                    .rposition(|rec| Rc::ptr_eq(&rec.updater, &target))
             {
-                ext.intents.remove(pos);
+                if let Some(ext) = a.ext.as_mut()
+                    && let Some(pos) = ext
+                        .intents
+                        .iter()
+                        .rposition(|rec| Rc::ptr_eq(&rec.updater, &target))
+                {
+                    ext.intents.remove(pos);
+                }
+                a.maybe_prune_ext();
             }
         });
-        let next_eff = self.fold_atom_intents_impl(id)?;
+        let next_eff = ValSlot::from_any(intents.fold(base_val));
         DropGuard::dismiss(guard);
         self.apply_atom_effective_value(id, next_eff);
         Ok(())
     }
 
-    fn fold_atom_intents_impl(&self, id: NodeId) -> Result<AnyVal, CoreError> {
-        let (mut val, intents) = {
+    fn fold_atom_intents_impl(&self, id: NodeId) -> Result<(ValSlot, bool), CoreError> {
+        let (val, intents) = {
             let inner = self.inner.borrow();
             let n = inner.node(id).ok_or(CoreError::Disposed)?;
             match &n.kind {
                 NodeKind::Atom(a) => match &a.ext {
-                    Some(ext) => (Rc::clone(&ext.base_val), ext.intents.clone()),
-                    None => return Ok(Rc::clone(&a.val)),
+                    Some(ext) => {
+                        if ext.intents.is_empty() {
+                            return Ok((ValSlot::from_any(Rc::clone(&ext.base_val)), true));
+                        }
+                        (
+                            Rc::clone(&ext.base_val),
+                            IntentSnapshot::from_slice(&ext.intents),
+                        )
+                    }
+                    None => return Ok((a.val.clone(), false)),
                 },
                 _ => return Err(CoreError::Disposed),
             }
         };
 
-        for rec in &intents {
-            val = (rec.updater)(&*val);
-        }
-        Ok(val)
+        Ok((ValSlot::from_any(intents.fold(val)), false))
     }
 
     pub(crate) fn strip_layer_intents_impl(&self, id: NodeId, layer_seq: u64) {
@@ -2897,25 +4076,39 @@ impl Scope {
     }
 
     pub(crate) fn recompute_atom_effective_value_impl(&self, id: NodeId) -> Result<(), CoreError> {
-        let has_ext = {
+        let (val, maybe_prune) = {
             let inner = self.inner.borrow();
             let n = inner.node(id).ok_or(CoreError::Disposed)?;
             match &n.kind {
-                NodeKind::Atom(a) => a.ext.is_some(),
+                NodeKind::Atom(a) => match &a.ext {
+                    None => return Ok(()),
+                    Some(ext) if ext.intents.is_empty() => {
+                        (Some(ValSlot::from_any(Rc::clone(&ext.base_val))), true)
+                    }
+                    Some(_) => (None, false),
+                },
                 _ => return Err(CoreError::Disposed),
             }
         };
-        if !has_ext {
-            return Ok(());
+        let (next_val, prune) = match val {
+            Some(v) => (v, maybe_prune),
+            None => self.fold_atom_intents_impl(id)?,
+        };
+        self.apply_atom_effective_value(id, next_val);
+        if prune {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(n) = inner.node_mut(id)
+                && let NodeKind::Atom(a) = &mut n.kind
+            {
+                a.maybe_prune_ext();
+            }
         }
-        let val = self.fold_atom_intents_impl(id)?;
-        self.apply_atom_effective_value(id, val);
         Ok(())
     }
 
     pub(crate) fn write_atom_base_raw_impl(&self, id: NodeId, next_base: AnyVal) {
         self.with_draft_impl(None, || {
-            self.set_raw(id, next_base);
+            self.set_raw(id, ValSlot::from_any(next_base));
         });
     }
 
@@ -2927,6 +4120,8 @@ impl Scope {
         prev_eff: &AnyVal,
         prev_eff_ver: u64,
     ) {
+        let prev_base_slot = ValSlot::from_any(Rc::clone(&prev_base));
+        let prev_eff_slot = ValSlot::from_any(Rc::clone(prev_eff));
         let (has_ext, eq, cur_eff, cur_base, intents) = {
             let inner = self.inner.borrow();
             let Some(n) = inner.node(id) else {
@@ -2935,17 +4130,23 @@ impl Scope {
             match &n.kind {
                 NodeKind::Atom(a) => {
                     let eq = a.eq.clone();
-                    let cur_eff = Rc::clone(&a.val);
+                    let cur_eff = a.val.clone();
                     if let Some(ext) = &a.ext {
                         (
                             true,
                             eq,
                             cur_eff,
-                            Rc::clone(&ext.base_val),
-                            ext.intents.clone(),
+                            ValSlot::from_any(Rc::clone(&ext.base_val)),
+                            IntentSnapshot::from_slice(&ext.intents),
                         )
                     } else {
-                        (false, eq, cur_eff, Rc::clone(&a.val), Vec::new())
+                        (
+                            false,
+                            eq,
+                            cur_eff.clone(),
+                            cur_eff,
+                            IntentSnapshot::from_slice(&[]),
+                        )
                     }
                 }
                 _ => return,
@@ -2953,7 +4154,7 @@ impl Scope {
         };
 
         if !has_ext {
-            if values_equal(&eq, &cur_eff, &prev_base) {
+            if values_equal(&eq, &cur_eff, &prev_base_slot) {
                 self.inner
                     .borrow_mut()
                     .sync_rollback_effects(id, prev_base_ver);
@@ -2964,7 +4165,8 @@ impl Scope {
                 let subs_head = match inner.node_mut(id) {
                     Some(n) => {
                         if let NodeKind::Atom(a) = &mut n.kind {
-                            a.val = prev_base;
+                            a.val = prev_base_slot;
+                            a.base_ver += 1;
                         }
                         n.version += 1;
                         n.subs_head
@@ -2972,8 +4174,8 @@ impl Scope {
                     None => return,
                 };
                 inner.sync_rollback_effects(id, prev_base_ver);
-                if let Some(head) = subs_head {
-                    inner.propagate(id, head);
+                if subs_head != NONE {
+                    inner.propagate(id, subs_head);
                 }
                 inner.batch_depth == 0 && inner.qh.is_some()
             };
@@ -2983,7 +4185,7 @@ impl Scope {
             return;
         }
 
-        let base_same = values_equal(&eq, &cur_base, &prev_base);
+        let base_same = values_equal(&eq, &cur_base, &prev_base_slot);
         if !base_same
             && let Some(n) = self.inner.borrow_mut().node_mut(id)
             && let NodeKind::Atom(a) = &mut n.kind
@@ -2991,24 +4193,26 @@ impl Scope {
         {
             ext.base_val = Rc::clone(&prev_base);
             ext.base_ver += 1;
+            a.base_ver = ext.base_ver;
         }
 
-        let mut next_eff = prev_base;
-        for rec in &intents {
-            next_eff = (rec.updater)(&*next_eff);
-        }
+        let next_eff_slot = ValSlot::from_any(intents.fold(prev_base));
 
-        let same_as_pre_settle = values_equal(&eq, prev_eff, &next_eff);
+        let same_as_pre_settle = values_equal(&eq, &prev_eff_slot, &next_eff_slot);
         if same_as_pre_settle {
-            let same_as_cur = values_equal(&eq, &cur_eff, &next_eff);
+            let same_as_cur = values_equal(&eq, &cur_eff, &next_eff_slot);
             let mut inner = self.inner.borrow_mut();
             let subs_head = match inner.node_mut(id) {
                 Some(n) => {
                     if same_as_cur {
-                        None
+                        if let NodeKind::Atom(a) = &mut n.kind {
+                            a.maybe_prune_ext();
+                        }
+                        NONE
                     } else {
                         if let NodeKind::Atom(a) = &mut n.kind {
-                            a.val = next_eff;
+                            a.val = next_eff_slot;
+                            a.maybe_prune_ext();
                         }
                         n.version += 1;
                         n.subs_head
@@ -3017,13 +4221,19 @@ impl Scope {
                 None => return,
             };
             inner.sync_rollback_effects(id, prev_eff_ver);
-            if let Some(head) = subs_head {
-                inner.propagate(id, head);
+            if subs_head != NONE {
+                inner.propagate(id, subs_head);
             }
             return;
         }
 
-        self.apply_atom_effective_value(id, next_eff);
+        self.apply_atom_effective_value(id, next_eff_slot);
+        let mut inner = self.inner.borrow_mut();
+        if let Some(n) = inner.node_mut(id)
+            && let NodeKind::Atom(a) = &mut n.kind
+        {
+            a.maybe_prune_ext();
+        }
     }
 
     pub(crate) fn with_draft_impl<R>(
@@ -3079,7 +4289,8 @@ impl Scope {
             scope: self,
             tracking: false,
         };
-        Ok(compute_fn(&cx, prev_val.as_deref()))
+        let prev_any = prev_val.as_ref().map(ValSlot::as_any);
+        Ok(compute_fn(&cx, prev_any).to_any_val())
     }
 
     pub(crate) fn poll_external_if_needed_impl(&self, id: NodeId) {
@@ -3136,7 +4347,7 @@ impl Scope {
         let buffered = {
             let mut inner = self.inner.borrow_mut();
             let expected_tid = inner.node(id).and_then(|n| match &n.kind {
-                NodeKind::Atom(a) => Some((*a.val).type_id()),
+                NodeKind::Atom(a) => Some(a.val.type_id()),
                 _ => None,
             });
             if expected_tid.is_none() {
@@ -3154,10 +4365,13 @@ impl Scope {
                 inner.keyed_rev.remove(&old_id);
                 if let Some(old_n) = inner.node_mut(old_id)
                     && let NodeKind::Atom(old_a) = &mut old_n.kind
-                    && let Some(old_ext) = old_a.ext.as_mut()
-                    && old_ext.key.as_deref() == Some(key)
                 {
-                    old_ext.key = None;
+                    if let Some(old_ext) = old_a.ext.as_mut()
+                        && old_ext.key.as_deref() == Some(key)
+                    {
+                        old_ext.key = None;
+                    }
+                    old_a.maybe_prune_ext();
                 }
             }
             if let Some(n) = inner.node_mut(id)
@@ -3239,6 +4453,15 @@ impl Scope {
                 .any(|e| e.hooks.on_write.is_some())
     }
 
+    pub(crate) fn has_write_listeners_impl(&self) -> bool {
+        let inner = self.inner.borrow();
+        !inner.write_captures.is_empty()
+            || inner
+                .inst_entries
+                .iter()
+                .any(|e| e.hooks.on_write.is_some())
+    }
+
     pub(crate) fn emit_captured_write_impl(
         &self,
         id: NodeId,
@@ -3285,11 +4508,12 @@ impl Scope {
             flags: F_IS_ATOM | F_HAS_VALUE | F_EXTERNAL,
             version: 0,
             mark: 0,
-            subs_head: None,
-            subs_tail: None,
+            subs_head: NONE,
+            subs_tail: NONE,
             kind: NodeKind::Atom(AtomData {
-                val: Rc::new(initial),
+                val: ValSlot::from_value(initial),
                 eq,
+                base_ver: 0,
                 ext: None,
                 external_poll: Some(poll),
             }),
@@ -3302,24 +4526,26 @@ impl Scope {
     }
 
     pub(crate) fn update_external_silent_impl(&self, id: NodeId, next_val: AnyVal) -> bool {
+        let next_slot = ValSlot::from_any(next_val);
         let (prev_val, eq) = {
             let inner = self.inner.borrow();
             let Some(n) = inner.node(id) else {
                 return false;
             };
             match &n.kind {
-                NodeKind::Atom(a) => (Rc::clone(&a.val), a.eq.clone()),
+                NodeKind::Atom(a) => (a.val.clone(), a.eq.clone()),
                 _ => return false,
             }
         };
-        if values_equal(&eq, &prev_val, &next_val) {
+        if values_equal(&eq, &prev_val, &next_slot) {
             return false;
         }
         let mut inner = self.inner.borrow_mut();
         if let Some(n) = inner.node_mut(id)
             && let NodeKind::Atom(a) = &mut n.kind
         {
-            a.val = next_val;
+            a.val = next_slot;
+            a.base_ver += 1;
             n.version += 1;
             return true;
         }
@@ -3327,20 +4553,29 @@ impl Scope {
     }
 
     pub(crate) fn emit_external_impl(&self, id: NodeId, next_val: AnyVal) -> bool {
+        let next_slot = ValSlot::from_any(next_val);
         let (prev_val, eq) = {
             let inner = self.inner.borrow();
             let Some(n) = inner.node(id) else {
                 return false;
             };
             match &n.kind {
-                NodeKind::Atom(a) => (Rc::clone(&a.val), a.eq.clone()),
+                NodeKind::Atom(a) => (a.val.clone(), a.eq.clone()),
                 _ => return false,
             }
         };
-        if values_equal(&eq, &prev_val, &next_val) {
+        if values_equal(&eq, &prev_val, &next_slot) {
             return false;
         }
-        let should_flush = self.inner.borrow_mut().emit_atom_inner(id, next_val);
+        let should_flush = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(n) = inner.node_mut(id)
+                && let NodeKind::Atom(a) = &mut n.kind
+            {
+                a.base_ver += 1;
+            }
+            inner.emit_atom_inner(id, next_slot)
+        };
         if should_flush {
             self.flush_scope();
         }
@@ -3349,7 +4584,8 @@ impl Scope {
 
     pub(crate) fn propagate_external_impl(&self, id: NodeId) {
         let mut inner = self.inner.borrow_mut();
-        if let Some(head) = inner.node(id).and_then(|n| n.subs_head) {
+        let head = inner.node(id).map_or(NONE, |n| n.subs_head);
+        if head != NONE {
             inner.propagate(id, head);
         }
     }
@@ -3365,20 +4601,20 @@ impl Scope {
             _ => return 0,
         };
         let mut n = 0;
-        while let Some(l_idx) = cur {
+        while cur != NONE {
             n += 1;
-            cur = inner.link(l_idx).next_dep;
+            cur = inner.link(cur).next_dep;
         }
         n
     }
 
     pub(crate) fn sub_link_count_impl(&self, id: NodeId) -> usize {
         let inner = self.inner.borrow();
-        let mut cur = inner.node(id).and_then(|n| n.subs_head);
+        let mut cur = inner.node(id).map_or(NONE, |n| n.subs_head);
         let mut n = 0;
-        while let Some(l_idx) = cur {
+        while cur != NONE {
             n += 1;
-            cur = inner.link(l_idx).next_sub;
+            cur = inner.link(cur).next_sub;
         }
         n
     }

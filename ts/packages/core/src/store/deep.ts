@@ -394,6 +394,7 @@ function applyDeepSet<T extends Record<string, any>>(s: DeepStoreImpl<T>, next: 
   const prev = s._d;
   if (Object.is(prev, next)) return;
   s._d = next;
+  s._sh = true;
   const rt = s._rt;
   const onSW = s._sc._inst?.onStoreWrite;
   if (rt._ch === undefined && rt._sig._subs === undefined && onSW === undefined) {
@@ -410,11 +411,13 @@ function applyDeepSet<T extends Record<string, any>>(s: DeepStoreImpl<T>, next: 
 class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, DraftStoreTarget<T> {
   declare _sc: ScopeImpl;
   declare _d: T;
+  declare _sh: boolean;
   declare _rt: PathTrieNode;
 
   constructor(sc: ScopeImpl, initial: T) {
     this._sc = sc;
     this._d = initial;
+    this._sh = true;
     this._rt = new PathTrieNode(sc);
   }
 
@@ -423,6 +426,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
   }
 
   _draftRead(): T {
+    this._sh = true;
     return this._d;
   }
 
@@ -442,6 +446,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const d = this._sc._draft;
     if (d !== undefined) return d.readStore(this);
     this._rt._sig.get();
+    this._sh = true;
     return this._d;
   }
 
@@ -451,7 +456,13 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
       d.writeStore(this, next);
       return;
     }
-    const val = typeof next === 'function' ? next(this._d) : next;
+    let val: T;
+    if (typeof next === 'function') {
+      this._sh = true;
+      val = next(this._d);
+    } else {
+      val = next;
+    }
     applyDeepSet(this, val);
   }
 
@@ -482,13 +493,19 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const hadKey = Object.hasOwn(prev, k);
     if (hadKey && Object.is(prevVal, value)) return;
 
-    const next = { ...prev } as Record<PropertyKey, unknown>;
+    const onSW = this._sc._inst?.onStoreWrite;
+    let next: Record<PropertyKey, unknown>;
+    if (this._sh || onSW !== undefined) {
+      next = { ...prev };
+      this._sh = onSW !== undefined;
+    } else {
+      next = prev;
+    }
     defineProp(next, k, value);
     this._d = next as T;
 
     const rt = this._rt;
     const child = rt._ch?.get(k);
-    const onSW = this._sc._inst?.onStoreWrite;
     if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
       rt._sig._val++;
       rt._sig._version++;
@@ -520,13 +537,19 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const prev = this._d;
     if (!Object.hasOwn(prev, k)) return;
     const prevVal = (prev as any)[k];
-    const next = { ...prev } as Record<PropertyKey, unknown>;
+    const onSW = this._sc._inst?.onStoreWrite;
+    let next: Record<PropertyKey, unknown>;
+    if (this._sh || onSW !== undefined) {
+      next = { ...prev };
+      this._sh = onSW !== undefined;
+    } else {
+      next = prev;
+    }
     delete next[k];
     this._d = next as T;
 
     const rt = this._rt;
     const child = rt._ch?.get(k);
-    const onSW = this._sc._inst?.onStoreWrite;
     if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
       rt._sig._val++;
       rt._sig._version++;
@@ -575,6 +598,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
           }
         }
         if (typeof res === 'object' && res !== null) {
+          this._sh = true;
           return unwrapOutput(res) as R;
         }
         return res;
@@ -593,6 +617,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
 
   subscribe(listener: Subscriber<T>): Unsubscribe {
     return this._rt._sig.subscribe(() => {
+      this._sh = true;
       listener(this._d);
     });
   }

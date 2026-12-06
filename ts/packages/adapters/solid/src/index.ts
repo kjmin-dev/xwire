@@ -4,6 +4,7 @@ import {
   createMemo,
   createSignal,
   onCleanup,
+  untrack,
   useContext,
   type Accessor,
   type Context,
@@ -12,10 +13,15 @@ import {
 import {
   defaultScope,
   type EqualityFn,
+  type FieldSubscribable,
   type ReactiveScope,
   type ReadableSignal,
   type WritableSignal,
 } from '@zwire/core';
+
+function isFieldSubscribable<T>(s: ReadableSignal<T>): s is FieldSubscribable<T> {
+  return typeof (s as Partial<FieldSubscribable<T>>).subscribeField === 'function';
+}
 
 export interface ScopeProviderProps {
   scope: ReactiveScope;
@@ -91,8 +97,41 @@ export function useSelector<T, S>(
   equals?: EqualityFn<S>,
   scope?: ReactiveScope,
 ): Accessor<S> {
-  const input = useSignal(source, scope);
-  return createMemo<S>(() => selector(input()), { equals: equals ?? Object.is });
+  const activeScope = useStoreScope(scope);
+  const eq = equals ?? Object.is;
+  const [version, setVersion] = createSignal(0, { ownedWrite: true });
+  const notify = (): void => {
+    setVersion((v) => v + 1);
+  };
+
+  const subscribeTo = (sig: ReadableSignal<T>): (() => void) =>
+    isFieldSubscribable(sig)
+      ? sig.subscribeField(selector, notify, { equals: eq })
+      : activeScope.subscribe(sig, notify);
+
+  if (typeof source !== 'function') {
+    onCleanup(subscribeTo(source));
+    return createMemo<S>(
+      () => {
+        version();
+        return selector(source.get());
+      },
+      { equals: eq },
+    );
+  }
+
+  const current = createMemo(() => {
+    const active = source();
+    onCleanup(subscribeTo(active));
+    return active;
+  });
+  return createMemo<S>(
+    () => {
+      version();
+      return selector(current().get());
+    },
+    { equals: eq },
+  );
 }
 
 /** The setter resolves the latest source when an accessor switches atoms. */
@@ -101,5 +140,5 @@ export function useAtom<T>(
   scope?: ReactiveScope,
 ): readonly [Accessor<T>, WritableSignal<T>['set']] {
   const value = useSignal(signal, scope);
-  return [value, (next) => (typeof signal === 'function' ? signal() : signal).set(next)];
+  return [value, (next) => (typeof signal === 'function' ? untrack(signal) : signal).set(next)];
 }

@@ -34,6 +34,35 @@ impl NodeId {
     }
 }
 
+/// Generational arena identifier for a reactive owner inside a [`crate::Scope`] or `SyncScope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnerId {
+    pub(crate) scope_id: usize,
+    pub(crate) index: u32,
+    pub(crate) generation: u32,
+}
+
+impl OwnerId {
+    /// Raw arena slot index (for diagnostics / hashing).
+    #[inline]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Generational counter preventing stale owner handle aliasing.
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+/// Configuration options for [`crate::Scope::watch`] and `SyncScope::watch`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WatchOptions {
+    /// When `true`, invokes the callback immediately upon registration with `(None, &current)`.
+    pub immediate: bool,
+}
+
 /// Execution mode of a reactive scope.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeMode {

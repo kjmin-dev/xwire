@@ -11,6 +11,7 @@ import {
 } from 'vue';
 import {
   type EqualityFn,
+  type FieldSubscribable,
   type ReactiveScope,
   type ReadableSignal,
   type WritableSignal,
@@ -24,6 +25,10 @@ export {
   useStoreScope,
   type ScopeProviderProps,
 } from './context.ts';
+
+function isFieldSubscribable<T>(s: ReadableSignal<T>): s is FieldSubscribable<T> {
+  return typeof (s as Partial<FieldSubscribable<T>>).subscribeField === 'function';
+}
 
 /** Resolves a possibly reactive source and strips any Vue proxy wrapped around the signal. */
 function resolve<Sig extends object>(signal: MaybeRefOrGetter<Sig>): Sig {
@@ -87,12 +92,34 @@ export function useSelector<T, S>(
   equals?: EqualityFn<S>,
   scope?: ReactiveScope,
 ): ComputedRef<S> {
-  const input = useSignal(source, scope);
   const eq = equals ?? Object.is;
+  const sc = scopeSource(scope);
+  const tracked = customRef<T>((track, trigger) => {
+    if (getCurrentScope()) {
+      watchEffect(
+        (onCleanup) => {
+          const sig = resolve(source);
+          onCleanup(
+            isFieldSubscribable(sig)
+              ? sig.subscribeField(selector, trigger, { equals: eq })
+              : toValue(sc).subscribe(sig, trigger),
+          );
+        },
+        { flush: 'sync' },
+      );
+    }
+    return {
+      get(): T {
+        track();
+        return resolve(source).get();
+      },
+      set(): void {},
+    };
+  });
   let has = false;
   let last: S;
   return computed<S>(() => {
-    const next = selector(input.value);
+    const next = selector(tracked.value);
     if (has && eq(last, next)) return last;
     has = true;
     last = next;
