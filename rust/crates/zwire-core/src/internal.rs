@@ -308,6 +308,17 @@ pub fn update_external_silent<T: 'static>(scope: &Scope, id: NodeId, next: T) ->
     scope.update_external_silent_impl(id, Rc::new(next))
 }
 
+/// Silently updates a [`crate::SyncAtom`]'s cached value and version without triggering commit
+/// observers or effect flushes (used by unwatched pull-on-read pollers and drop syncs).
+#[cfg(feature = "sync")]
+pub fn sync_update_external_silent<T: Send + Sync + 'static>(
+    scope: &crate::SyncScope,
+    atom: crate::SyncAtom<T>,
+    value: T,
+) {
+    scope.update_external_silent_impl(atom, value);
+}
+
 /// Updates an external signal's value, increments its version, propagates to subscribers, and
 /// flushes if outside a batch.
 pub fn emit_external<T: 'static>(scope: &Scope, id: NodeId, next: T) -> bool {

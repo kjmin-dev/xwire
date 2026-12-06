@@ -706,3 +706,236 @@ fn sync_pure_reactive_collection_concurrent_writers_reentrant_update_and_disposa
     drop(col);
     assert_eq!(scope.live_node_count(), 0);
 }
+
+#[test]
+fn sync_collections_reexecute_effect_when_upserted_during_initial_run() {
+    use core::cmp::Reverse;
+
+    // 1. SyncReactiveCollection::top_k_signal
+    {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 10));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 20));
+                writer_gate.wait();
+            });
+
+            let eff_gate = Arc::clone(&gate);
+            let eff_runs = Arc::clone(&runs);
+            let eff_last = Arc::clone(&last);
+            let _eff = scope.effect(move |cx| {
+                let v = cx.get(top);
+                *eff_last.lock().unwrap() = v;
+                if eff_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    eff_gate.wait();
+                    eff_gate.wait();
+                }
+                None
+            });
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            assert_eq!(*last.lock().unwrap(), vec![(1, 20)]);
+            assert_eq!(scope.get(top), vec![(1, 20)]);
+        });
+    }
+
+    // 2. SyncReactiveCollection::range_signal
+    {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 10));
+        let range = col.range_signal(0, 1);
+        let gate = Arc::new(Barrier::new(2));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 20));
+                writer_gate.wait();
+            });
+
+            let eff_gate = Arc::clone(&gate);
+            let eff_runs = Arc::clone(&runs);
+            let eff_last = Arc::clone(&last);
+            let _eff = scope.effect(move |cx| {
+                let v = cx.get(range);
+                *eff_last.lock().unwrap() = v;
+                if eff_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    eff_gate.wait();
+                    eff_gate.wait();
+                }
+                None
+            });
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            assert_eq!(*last.lock().unwrap(), vec![(1, 20)]);
+            assert_eq!(scope.get(range), vec![(1, 20)]);
+        });
+    }
+
+    // 3. SyncPureReactiveCollection::top_k_signal
+    {
+        let scope = SyncScope::new();
+        let col = SyncPureReactiveCollection::new(
+            &scope,
+            |r: &(i32, i32)| r.0,
+            |r: &(i32, i32)| Reverse(r.1),
+        );
+        col.upsert((1, 10));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 20));
+                writer_gate.wait();
+            });
+
+            let eff_gate = Arc::clone(&gate);
+            let eff_runs = Arc::clone(&runs);
+            let eff_last = Arc::clone(&last);
+            let _eff = scope.effect(move |cx| {
+                let v = cx.get(top);
+                *eff_last.lock().unwrap() = v;
+                if eff_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    eff_gate.wait();
+                    eff_gate.wait();
+                }
+                None
+            });
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            assert_eq!(*last.lock().unwrap(), vec![(1, 20)]);
+            assert_eq!(scope.get(top), vec![(1, 20)]);
+        });
+    }
+}
+
+#[test]
+fn sync_collections_never_lose_concurrent_upsert_on_subscribe_start() {
+    use core::cmp::Reverse;
+
+    const ROUNDS: usize = 2_000;
+
+    // 1. SyncReactiveCollection::top_k_signal
+    for round in 0..ROUNDS {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 1));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            let writer = s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 2));
+            });
+
+            let eff_last = Arc::clone(&last);
+            gate.wait();
+            let _eff = scope.effect(move |cx| {
+                *eff_last.lock().unwrap() = cx.get(top);
+                None
+            });
+            writer.join().unwrap();
+        });
+
+        assert_eq!(
+            *last.lock().unwrap(),
+            vec![(1, 2)],
+            "SyncReactiveCollection::top_k_signal stale on round {round}"
+        );
+        assert_eq!(scope.get(top), vec![(1, 2)]);
+    }
+
+    // 2. SyncReactiveCollection::range_signal
+    for round in 0..ROUNDS {
+        let scope = SyncScope::new();
+        let col = SyncReactiveCollection::new(&scope, |r: &(i32, i32)| r.0, |a, b| b.1.cmp(&a.1));
+        col.upsert((1, 1));
+        let range = col.range_signal(0, 1);
+        let gate = Arc::new(Barrier::new(2));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            let writer = s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 2));
+            });
+
+            let eff_last = Arc::clone(&last);
+            gate.wait();
+            let _eff = scope.effect(move |cx| {
+                *eff_last.lock().unwrap() = cx.get(range);
+                None
+            });
+            writer.join().unwrap();
+        });
+
+        assert_eq!(
+            *last.lock().unwrap(),
+            vec![(1, 2)],
+            "SyncReactiveCollection::range_signal stale on round {round}"
+        );
+        assert_eq!(scope.get(range), vec![(1, 2)]);
+    }
+
+    // 3. SyncPureReactiveCollection::top_k_signal
+    for round in 0..ROUNDS {
+        let scope = SyncScope::new();
+        let col = SyncPureReactiveCollection::new(
+            &scope,
+            |r: &(i32, i32)| r.0,
+            |r: &(i32, i32)| Reverse(r.1),
+        );
+        col.upsert((1, 1));
+        let top = col.top_k_signal(1);
+        let gate = Arc::new(Barrier::new(2));
+        let last = Arc::new(Mutex::new(Vec::new()));
+
+        thread::scope(|s| {
+            let writer_gate = Arc::clone(&gate);
+            let col_ref = &col;
+            let writer = s.spawn(move || {
+                writer_gate.wait();
+                col_ref.upsert((1, 2));
+            });
+
+            let eff_last = Arc::clone(&last);
+            gate.wait();
+            let _eff = scope.effect(move |cx| {
+                *eff_last.lock().unwrap() = cx.get(top);
+                None
+            });
+            writer.join().unwrap();
+        });
+
+        assert_eq!(
+            *last.lock().unwrap(),
+            vec![(1, 2)],
+            "SyncPureReactiveCollection::top_k_signal stale on round {round}"
+        );
+        assert_eq!(scope.get(top), vec![(1, 2)]);
+    }
+}

@@ -1,8 +1,9 @@
 //! Thread-safe incremental reactive collection backed by [`zwire_collections::Collection`]
 //! (2-level Chunked Sorted Block Index with `O(1)` Top-K boundary pruning).
 //!
-//! Every `RwLock` guard is strictly dropped before invoking user callbacks or [`SyncScope`]
-//! methods, guaranteeing deadlock-free re-entrancy and multi-threaded scalability.
+//! User `update` callbacks and all [`SyncScope`] calls execute strictly outside the collection's
+//! `RwLock` guards; pure index predicates (`id`, `cmp`, `filter`) run under the index lock
+//! without ever acquiring [`SyncScope`]'s lock.
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -97,16 +98,21 @@ fn publish_view_snapshot<T, F>(
     published_ver: &AtomicU64,
     mut ver: u64,
     mut snapshot: Vec<T>,
+    silent: bool,
     mut read_latest: F,
 ) where
-    T: Clone + Send + Sync + 'static,
+    T: Clone + PartialEq + Send + Sync + 'static,
     F: FnMut() -> Option<(u64, Vec<T>)>,
 {
     if !advance_version(published_ver, ver) {
         return;
     }
     loop {
-        scope.set(atom, snapshot);
+        if silent {
+            zwire_core::internal::sync_update_external_silent(scope, atom, snapshot);
+        } else {
+            scope.set(atom, snapshot);
+        }
         let latest_pub = published_ver.load(AtomicOrdering::Acquire);
         if latest_pub == ver {
             break;
@@ -117,8 +123,34 @@ fn publish_view_snapshot<T, F>(
         if cur_ver <= ver {
             break;
         }
+        let _ = advance_version(published_ver, cur_ver);
         ver = cur_ver;
         snapshot = cur_snap;
+    }
+}
+
+fn publish_rev_snapshot_silent(
+    scope: &SyncScope,
+    rev_atom: SyncAtom<u64>,
+    rev_synced: &AtomicU64,
+    rev_counter: &AtomicU64,
+    mut ver: u64,
+) {
+    if !advance_version(rev_synced, ver) {
+        return;
+    }
+    loop {
+        zwire_core::internal::sync_update_external_silent(scope, rev_atom, ver);
+        let latest_pub = rev_synced.load(AtomicOrdering::Acquire);
+        if latest_pub == ver {
+            break;
+        }
+        let cur_ver = rev_counter.load(AtomicOrdering::SeqCst);
+        if cur_ver <= ver {
+            break;
+        }
+        let _ = advance_version(rev_synced, cur_ver);
+        ver = cur_ver;
     }
 }
 
@@ -193,18 +225,24 @@ where
             0u64,
             SyncAtomOptions::new()
                 .on_watched(move || {
-                    rw_watch.fetch_add(1, AtomicOrdering::Relaxed);
-                    let cur = rc_watch.load(AtomicOrdering::Acquire);
-                    if advance_version(&rs_watch, cur)
-                        && let Some(sc) = weak_watch.upgrade()
+                    rw_watch.fetch_add(1, AtomicOrdering::SeqCst);
+                    let cur = rc_watch.load(AtomicOrdering::SeqCst);
+                    if let Some(sc) = weak_watch.upgrade()
                         && let Some(&rev_atom) = slot_watch.get()
                     {
-                        sc.update_external_silent(rev_atom, cur);
+                        let _ = advance_version(&rs_watch, cur);
+                        let mut committed = cur;
+                        sc.update(rev_atom, |v| {
+                            let next = (*v).max(cur);
+                            committed = next;
+                            next
+                        });
+                        let _ = advance_version(&rs_watch, committed);
                     }
                     None
                 })
                 .on_unwatched(move || {
-                    rw_unwatch.fetch_sub(1, AtomicOrdering::Relaxed);
+                    rw_unwatch.fetch_sub(1, AtomicOrdering::SeqCst);
                 }),
         );
         let _ = rev_slot.set(rev);
@@ -213,11 +251,9 @@ where
         let rs_poll = Arc::clone(&rev_synced);
         let weak_poll = scope.downgrade();
         scope.set_external_poller(rev, move || {
-            let cur = rc_poll.load(AtomicOrdering::Acquire);
-            if advance_version(&rs_poll, cur)
-                && let Some(sc) = weak_poll.upgrade()
-            {
-                sc.update_external_silent(rev, cur);
+            let cur = rc_poll.load(AtomicOrdering::SeqCst);
+            if let Some(sc) = weak_poll.upgrade() {
+                publish_rev_snapshot_silent(&sc, rev, &rs_poll, &rc_poll, cur);
             }
         });
 
@@ -404,7 +440,7 @@ where
             initial,
             SyncAtomOptions::new()
                 .on_watched(move || {
-                    watch_flag.store(true, AtomicOrdering::Release);
+                    watch_flag.store(true, AtomicOrdering::SeqCst);
                     if let Some(inner) = watch_inner.upgrade()
                         && let Some(sc) = inner.scope.upgrade()
                         && let Some(&atom) = watch_slot.get()
@@ -420,10 +456,13 @@ where
                                 None
                             }
                         };
-                        if let Some((ver, snap)) = maybe_next
-                            && advance_version(&watch_pub, ver)
-                        {
-                            sc.update_external_silent(atom, snap);
+                        if let Some((ver, snap)) = maybe_next {
+                            publish_view_snapshot(&sc, atom, &watch_pub, ver, snap, false, || {
+                                let state =
+                                    inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                                let cur_ver = state.index.view_version(view_id)?;
+                                Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
+                            });
                         }
                     }
                     None
@@ -457,10 +496,13 @@ where
                 }
             };
             if let Some((ver, snap)) = maybe_next
-                && advance_version(&poll_pub, ver)
                 && let Some(sc) = inner.scope.upgrade()
             {
-                sc.update_external_silent(view_atom, snap);
+                publish_view_snapshot(&sc, view_atom, &poll_pub, ver, snap, true, || {
+                    let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                    let cur_ver = state.index.view_version(view_id)?;
+                    Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
+                });
             }
         });
 
@@ -505,13 +547,13 @@ where
     }
 
     fn publish_dirty(&self, dirty: Vec<DirtyViewUpdate<T>>) {
-        let next_rev = self.inner.rev_counter.fetch_add(1, AtomicOrdering::Release) + 1;
+        let next_rev = self.inner.rev_counter.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         let emit_rev = self.scope.has_commit_observers()
-            || self.inner.range_watchers.load(AtomicOrdering::Relaxed) > 0;
+            || self.inner.range_watchers.load(AtomicOrdering::SeqCst) > 0;
 
         for (view_id, atom, pub_ver, ver, snap) in dirty {
             let inner = &self.inner;
-            publish_view_snapshot(&self.scope, atom, &pub_ver, ver, snap, || {
+            publish_view_snapshot(&self.scope, atom, &pub_ver, ver, snap, false, || {
                 let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
                 let cur_ver = state.index.view_version(view_id)?;
                 Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
@@ -520,7 +562,13 @@ where
 
         if emit_rev {
             let _ = advance_version(&self.inner.rev_synced, next_rev);
-            self.scope.set(self.inner.rev, next_rev);
+            let mut committed = next_rev;
+            self.scope.update(self.inner.rev, |v| {
+                let next = v.saturating_add(1).max(next_rev);
+                committed = next;
+                next
+            });
+            let _ = advance_version(&self.inner.rev_synced, committed);
         }
     }
 }
@@ -532,7 +580,7 @@ where
 {
     let mut dirty = Vec::new();
     for v in &state.views {
-        if v.watched.load(AtomicOrdering::Relaxed) && state.index.sync_view(v.view_id) {
+        if v.watched.load(AtomicOrdering::Acquire) && state.index.sync_view(v.view_id) {
             let ver = state.index.view_version(v.view_id).unwrap_or(0);
             let snap = state.index.view_mapped(v.view_id, |r| (**r).clone());
             dirty.push((v.view_id, v.atom, Arc::clone(&v.published_ver), ver, snap));

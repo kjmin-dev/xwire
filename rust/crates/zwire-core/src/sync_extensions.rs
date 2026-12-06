@@ -345,8 +345,8 @@ impl SyncScope {
     }
 
     /// Updates an external atom's cached value and version without triggering commit observers
-    /// or effect flushes. Intended for unwatched pull-on-read pollers and initial watch syncs.
-    pub fn update_external_silent<T: Send + Sync + 'static>(
+    /// or effect flushes. Exposed strictly via [`crate::internal::sync_update_external_silent`].
+    pub(crate) fn update_external_silent_impl<T: Send + Sync + 'static>(
         &self,
         atom: super::SyncAtom<T>,
         value: T,

@@ -2,9 +2,11 @@
 //! [`zwire_collections::KeyedCollection`] (`BTreeSet<(S, K, u32)>` ordered index with cached
 //! `(S, K)` Top-K boundary pruning).
 //!
-//! Mirrors [`crate::PureReactiveCollection`] 1:1 on [`SyncScope`]: every `RwLock` guard is
-//! strictly dropped before invoking user callbacks or [`SyncScope`] methods, and `top_k_signal`
-//! returns a direct [`SyncSignal<Vec<T>>`] without an intermediate `SyncComputed` wrapper.
+//! Mirrors [`crate::PureReactiveCollection`] 1:1 on [`SyncScope`]: user `update` callbacks and
+//! all [`SyncScope`] calls execute strictly outside the collection's `RwLock` guards (pure index
+//! predicates `id`, `sort_key`, and `filter` run under the index lock without ever acquiring
+//! [`SyncScope`]'s lock), and `top_k_signal` returns a direct [`SyncSignal<Vec<T>>`] without an
+//! intermediate `SyncComputed` wrapper.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -75,16 +77,21 @@ fn publish_view_snapshot<T, F>(
     published_ver: &AtomicU64,
     mut ver: u64,
     mut snapshot: Vec<T>,
+    silent: bool,
     mut read_latest: F,
 ) where
-    T: Clone + Send + Sync + 'static,
+    T: Clone + PartialEq + Send + Sync + 'static,
     F: FnMut() -> Option<(u64, Vec<T>)>,
 {
     if !advance_version(published_ver, ver) {
         return;
     }
     loop {
-        scope.set(atom, snapshot);
+        if silent {
+            zwire_core::internal::sync_update_external_silent(scope, atom, snapshot);
+        } else {
+            scope.set(atom, snapshot);
+        }
         let latest_pub = published_ver.load(AtomicOrdering::Acquire);
         if latest_pub == ver {
             break;
@@ -95,6 +102,7 @@ fn publish_view_snapshot<T, F>(
         if cur_ver <= ver {
             break;
         }
+        let _ = advance_version(published_ver, cur_ver);
         ver = cur_ver;
         snapshot = cur_snap;
     }
@@ -382,140 +390,159 @@ where
     /// Mutations strictly outside the K-th boundary skip materialization and propagation in `O(1)`.
     pub fn top_k_signal(&self, k: usize) -> SyncSignal<Vec<T>> {
         self.prune_disposed_views();
-        {
-            let state = self
-                .inner
-                .state
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(&atom) = state.cached_top_k.get(&k)
+        loop {
+            let cached = {
+                let state = self
+                    .inner
+                    .state
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.cached_top_k.get(&k).copied()
+            };
+            if let Some(atom) = cached
                 && self.scope.contains_node(atom.id())
             {
                 return atom.as_signal();
             }
-        }
 
-        let (view_id, initial, init_ver) = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(&atom) = state.cached_top_k.get(&k)
-                && self.scope.contains_node(atom.id())
-            {
-                return atom.as_signal();
-            }
-            let view_id = state.index.watch_top_k(k);
-            let initial = state.index.view_mapped(view_id, |r| (**r).clone());
-            let init_ver = state.index.view_version(view_id).unwrap_or(0);
-            (view_id, initial, init_ver)
-        };
+            let (view_id, initial, init_ver) = {
+                let mut state = self
+                    .inner
+                    .state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let view_id = state.index.watch_top_k(k);
+                let initial = state.index.view_mapped(view_id, |r| (**r).clone());
+                let init_ver = state.index.view_version(view_id).unwrap_or(0);
+                (view_id, initial, init_ver)
+            };
 
-        let watched = Arc::new(AtomicBool::new(false));
-        let published_ver = Arc::new(AtomicU64::new(init_ver));
-        let atom_slot: Arc<OnceLock<SyncAtom<Vec<T>>>> = Arc::new(OnceLock::new());
+            let watched = Arc::new(AtomicBool::new(false));
+            let published_ver = Arc::new(AtomicU64::new(init_ver));
+            let atom_slot: Arc<OnceLock<SyncAtom<Vec<T>>>> = Arc::new(OnceLock::new());
 
-        let watch_flag = Arc::clone(&watched);
-        let watch_pub = Arc::clone(&published_ver);
-        let watch_slot = Arc::clone(&atom_slot);
-        let watch_inner: Weak<SyncPureInner<T, K, S>> = Arc::downgrade(&self.inner);
+            let watch_flag = Arc::clone(&watched);
+            let watch_pub = Arc::clone(&published_ver);
+            let watch_slot = Arc::clone(&atom_slot);
+            let watch_inner: Weak<SyncPureInner<T, K, S>> = Arc::downgrade(&self.inner);
 
-        let unwatch_flag = Arc::clone(&watched);
+            let unwatch_flag = Arc::clone(&watched);
 
-        let view_atom = self.scope.atom_with_eq(
-            initial,
-            SyncAtomOptions::new()
-                .on_watched(move || {
-                    watch_flag.store(true, AtomicOrdering::Release);
-                    if let Some(inner) = watch_inner.upgrade()
-                        && let Some(sc) = inner.scope.upgrade()
-                        && let Some(&atom) = watch_slot.get()
-                    {
-                        let maybe_next = {
-                            let mut state =
-                                inner.state.write().unwrap_or_else(PoisonError::into_inner);
-                            let synced = state.index.sync_view(view_id);
-                            let ver = state.index.view_version(view_id).unwrap_or(0);
-                            if synced || ver > watch_pub.load(AtomicOrdering::Acquire) {
-                                Some((ver, state.index.view_mapped(view_id, |r| (**r).clone())))
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some((ver, snap)) = maybe_next
-                            && advance_version(&watch_pub, ver)
+            let view_atom = self.scope.atom_with_eq(
+                initial,
+                SyncAtomOptions::new()
+                    .on_watched(move || {
+                        watch_flag.store(true, AtomicOrdering::SeqCst);
+                        if let Some(inner) = watch_inner.upgrade()
+                            && let Some(sc) = inner.scope.upgrade()
+                            && let Some(&atom) = watch_slot.get()
                         {
-                            sc.update_external_silent(atom, snap);
+                            let maybe_next = {
+                                let mut state =
+                                    inner.state.write().unwrap_or_else(PoisonError::into_inner);
+                                let synced = state.index.sync_view(view_id);
+                                let ver = state.index.view_version(view_id).unwrap_or(0);
+                                if synced || ver > watch_pub.load(AtomicOrdering::Acquire) {
+                                    Some((ver, state.index.view_mapped(view_id, |r| (**r).clone())))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((ver, snap)) = maybe_next {
+                                publish_view_snapshot(
+                                    &sc,
+                                    atom,
+                                    &watch_pub,
+                                    ver,
+                                    snap,
+                                    false,
+                                    || {
+                                        let state = inner
+                                            .state
+                                            .read()
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        let cur_ver = state.index.view_version(view_id)?;
+                                        Some((
+                                            cur_ver,
+                                            state.index.view_mapped(view_id, |r| (**r).clone()),
+                                        ))
+                                    },
+                                );
+                            }
                         }
-                    }
-                    None
-                })
-                .on_unwatched(move || {
-                    unwatch_flag.store(false, AtomicOrdering::Release);
-                }),
-        );
-        let _ = atom_slot.set(view_atom);
+                        None
+                    })
+                    .on_unwatched(move || {
+                        unwatch_flag.store(false, AtomicOrdering::Release);
+                    }),
+            );
+            let _ = atom_slot.set(view_atom);
 
-        let poll_inner: Weak<SyncPureInner<T, K, S>> = Arc::downgrade(&self.inner);
-        let poll_pub = Arc::clone(&published_ver);
-        self.scope.set_external_poller(view_atom, move || {
-            let Some(inner) = poll_inner.upgrade() else {
-                return;
-            };
-            let is_dirty = {
-                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
-                state.index.is_view_dirty(view_id)
-            };
-            if !is_dirty {
-                return;
-            }
-            let maybe_next = {
-                let mut state = inner.state.write().unwrap_or_else(PoisonError::into_inner);
-                if state.index.sync_view(view_id) {
-                    let ver = state.index.view_version(view_id).unwrap_or(0);
-                    Some((ver, state.index.view_mapped(view_id, |r| (**r).clone())))
+            let poll_inner: Weak<SyncPureInner<T, K, S>> = Arc::downgrade(&self.inner);
+            let poll_pub = Arc::clone(&published_ver);
+            self.scope.set_external_poller(view_atom, move || {
+                let Some(inner) = poll_inner.upgrade() else {
+                    return;
+                };
+                let is_dirty = {
+                    let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                    state.index.is_view_dirty(view_id)
+                };
+                if !is_dirty {
+                    return;
+                }
+                let maybe_next = {
+                    let mut state = inner.state.write().unwrap_or_else(PoisonError::into_inner);
+                    if state.index.sync_view(view_id) {
+                        let ver = state.index.view_version(view_id).unwrap_or(0);
+                        Some((ver, state.index.view_mapped(view_id, |r| (**r).clone())))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((ver, snap)) = maybe_next
+                    && let Some(sc) = inner.scope.upgrade()
+                {
+                    publish_view_snapshot(&sc, view_atom, &poll_pub, ver, snap, true, || {
+                        let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                        let cur_ver = state.index.view_version(view_id)?;
+                        Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
+                    });
+                }
+            });
+
+            let existing = {
+                let mut state = self
+                    .inner
+                    .state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(&prev) = state.cached_top_k.get(&k) {
+                    state.index.unwatch_top_k(view_id);
+                    Some(prev)
                 } else {
+                    state.views.push(WatchedPureTopK {
+                        view_id,
+                        atom: view_atom,
+                        watched,
+                        published_ver,
+                    });
+                    state.cached_top_k.insert(k, view_atom);
                     None
                 }
             };
-            if let Some((ver, snap)) = maybe_next
-                && advance_version(&poll_pub, ver)
-                && let Some(sc) = inner.scope.upgrade()
-            {
-                sc.update_external_silent(view_atom, snap);
-            }
-        });
 
-        let duplicate = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(&existing) = state.cached_top_k.get(&k)
-                && self.scope.contains_node(existing.id())
-            {
-                state.index.unwatch_top_k(view_id);
-                Some(existing)
-            } else {
-                state.views.push(WatchedPureTopK {
-                    view_id,
-                    atom: view_atom,
-                    watched,
-                    published_ver,
-                });
-                state.cached_top_k.insert(k, view_atom);
-                None
+            if let Some(prev) = existing {
+                self.scope.dispose(view_atom);
+                if self.scope.contains_node(prev.id()) {
+                    return prev.as_signal();
+                }
+                self.prune_disposed_views();
+                continue;
             }
-        };
 
-        if let Some(existing) = duplicate {
-            self.scope.dispose(view_atom);
-            return existing.as_signal();
+            return view_atom.as_signal();
         }
-
-        view_atom.as_signal()
     }
 
     /// Unregisters a previously created Top-K signal view and disposes its reactive node in the
@@ -544,18 +571,18 @@ where
     }
 
     fn prune_disposed_views(&self) {
-        let dead_ids: Vec<zwire_core::NodeId> = {
+        let candidate_ids: Vec<zwire_core::NodeId> = {
             let state = self
                 .inner
                 .state
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            state
-                .views
-                .iter()
-                .filter_map(|v| (!self.scope.contains_node(v.atom.id())).then_some(v.atom.id()))
-                .collect()
+            state.views.iter().map(|v| v.atom.id()).collect()
         };
+        let dead_ids: Vec<zwire_core::NodeId> = candidate_ids
+            .into_iter()
+            .filter(|&id| !self.scope.contains_node(id))
+            .collect();
         if dead_ids.is_empty() {
             return;
         }
@@ -580,7 +607,7 @@ where
     fn publish_dirty(&self, dirty: Vec<DirtyPureUpdate<T>>) {
         for (view_id, atom, pub_ver, ver, snap) in dirty {
             let inner = &self.inner;
-            publish_view_snapshot(&self.scope, atom, &pub_ver, ver, snap, || {
+            publish_view_snapshot(&self.scope, atom, &pub_ver, ver, snap, false, || {
                 let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
                 let cur_ver = state.index.view_version(view_id)?;
                 Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
@@ -611,15 +638,18 @@ where
                 if state.index.sync_view(v.view_id) {
                     let ver = state.index.view_version(v.view_id).unwrap_or(0);
                     let snap = state.index.view_mapped(v.view_id, |r| (**r).clone());
-                    out.push((v.atom, Arc::clone(&v.published_ver), ver, snap));
+                    out.push((v.view_id, v.atom, Arc::clone(&v.published_ver), ver, snap));
                 }
             }
             out
         };
-        for (atom, pub_ver, ver, snap) in pending {
-            if advance_version(&pub_ver, ver) {
-                self.scope.update_external_silent(atom, snap);
-            }
+        for (view_id, atom, pub_ver, ver, snap) in pending {
+            let inner = &self.inner;
+            publish_view_snapshot(&self.scope, atom, &pub_ver, ver, snap, true, || {
+                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                let cur_ver = state.index.view_version(view_id)?;
+                Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
+            });
         }
     }
 }
@@ -632,7 +662,7 @@ where
 {
     let mut dirty = Vec::new();
     for v in &state.views {
-        if v.watched.load(AtomicOrdering::Relaxed) && state.index.sync_view(v.view_id) {
+        if v.watched.load(AtomicOrdering::Acquire) && state.index.sync_view(v.view_id) {
             let ver = state.index.view_version(v.view_id).unwrap_or(0);
             let snap = state.index.view_mapped(v.view_id, |r| (**r).clone());
             dirty.push((v.view_id, v.atom, Arc::clone(&v.published_ver), ver, snap));
