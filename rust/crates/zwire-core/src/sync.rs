@@ -3192,6 +3192,8 @@ impl SyncScope {
         parent_frame: Option<&EvalFrame<'_>>,
     ) -> Result<(SyncValSlot, u64), CoreError> {
         const MAX_COMPUTE_RETRIES: usize = 128;
+        /// Version reported for a nested result that was computed but not committed.
+        const UNCOMMITTED_VERSION: u64 = u64::MAX;
 
         if let Some(pf) = parent_frame
             && pf.contains(id)
@@ -3276,9 +3278,12 @@ impl SyncScope {
                 if stale {
                     if parent_frame.is_some() {
                         // Stay consistent with the parent's snapshot without committing stale data
-                        // to the shared arena; the top-level evaluation will detect `epoch_changed`
-                        // and retry the whole root with a fresh snapshot.
-                        Some((next_val, start_ver))
+                        // to the shared arena. The value is reported under a version no node can
+                        // hold, so every enclosing evaluation fails its dependency check and the
+                        // root retries with a fresh snapshot. Reporting `start_ver` would let the
+                        // parent validate this uncommitted value whenever another thread had
+                        // already committed the node at that version.
+                        Some((next_val, UNCOMMITTED_VERSION))
                     } else if retries + 1 >= MAX_COMPUTE_RETRIES {
                         // Prevent unbounded livelock under sustained write storms or self-mutating
                         // computeds; leave F_DIRTY set so subsequent reads reconcile cleanly.
@@ -3300,7 +3305,7 @@ impl SyncScope {
                             n.flags |= F_PENDING;
                         }
                         if parent_frame.is_some() {
-                            Some((next_val, start_ver))
+                            Some((next_val, UNCOMMITTED_VERSION))
                         } else if retries + 1 >= MAX_COMPUTE_RETRIES {
                             Some((next_val, current_ver))
                         } else {

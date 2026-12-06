@@ -1842,3 +1842,42 @@ fn sync_scope_p0_concurrency_and_algorithm_regressions() {
         scope.update(local, |v| v + 1);
     }
 }
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_nested_stale_evaluation_never_validates_an_uncommitted_value() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use crate::SyncScope;
+
+    let scope = SyncScope::new();
+    let atom = scope.atom(1);
+    let inner = scope.computed(move |cx| cx.get(atom));
+    assert_eq!(scope.get(inner), 1);
+
+    let interleave = Arc::new(AtomicBool::new(true));
+    let armed = Arc::clone(&interleave);
+    let weak = scope.downgrade();
+    let outer = scope.computed(move |cx| {
+        // An untracked read pins the atom's current value in this evaluation's snapshot.
+        let _pinned = cx.peek(atom);
+        if armed.swap(false, Ordering::SeqCst) {
+            // Another thread then commits `inner` against a newer atom value.
+            let scope = weak.upgrade().expect("scope alive");
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    scope.set(atom, 2);
+                    assert_eq!(scope.get(inner), 2);
+                });
+            });
+        }
+        // Re-evaluating `inner` against the pinned snapshot yields 1 without committing it;
+        // accepting that value under the version the other thread committed would cache it.
+        cx.get(inner)
+    });
+
+    assert_eq!(scope.get(outer), 2);
+    assert_eq!(scope.get(outer), 2);
+    assert!(!interleave.load(Ordering::SeqCst));
+}
