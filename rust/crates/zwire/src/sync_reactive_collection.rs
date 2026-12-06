@@ -237,6 +237,36 @@ where
         state.index.get(key).cloned()
     }
 
+    /// Returns `true` if a row with `key` exists.
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .contains_key(key)
+    }
+
+    /// Returns a snapshot of the first `k` indexed rows in sort order.
+    pub fn get_top_k(&self, k: usize) -> Vec<T> {
+        self.get_range(0, k)
+    }
+
+    /// Returns a snapshot of `limit` indexed rows starting at `offset` in sort order.
+    pub fn get_range(&self, offset: usize, limit: usize) -> Vec<T> {
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .index
+            .range(offset, limit)
+            .into_iter()
+            .map(|r| (**r).clone())
+            .collect()
+    }
+
     /// Returns the total number of rows.
     pub fn len(&self) -> usize {
         self.inner
@@ -370,6 +400,90 @@ where
                 .into_iter()
                 .map(|r| (**r).clone())
                 .collect()
+        })
+    }
+
+    /// A reactive signal tracking total row count.
+    pub fn len_signal(&self) -> SyncComputed<usize> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .len()
+        })
+    }
+
+    /// A reactive signal tracking indexed (filter-matching) row count.
+    pub fn indexed_len_signal(&self) -> SyncComputed<usize> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .indexed_len()
+        })
+    }
+
+    /// A reactive signal tracking one row by key.
+    pub fn get_signal(&self, key: K) -> SyncComputed<Option<T>> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .get(&key)
+                .map(|r| (**r).clone())
+        })
+    }
+
+    /// A reactive signal tracking membership of one key.
+    pub fn has_signal(&self, key: K) -> SyncComputed<bool> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .contains_key(&key)
+        })
+    }
+
+    /// A reactive filtered Top-K signal.
+    pub fn top_k_filtered_signal(
+        &self,
+        k: usize,
+        predicate: impl Fn(&T) -> bool + Send + Sync + 'static,
+    ) -> SyncComputed<Vec<T>> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+            let total = state.index.indexed_len();
+            if k == 0 || total == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(k.min(total));
+            for row in state.index.range(0, total) {
+                if predicate(row) {
+                    out.push((**row).clone());
+                    if out.len() >= k {
+                        break;
+                    }
+                }
+            }
+            out
         })
     }
 

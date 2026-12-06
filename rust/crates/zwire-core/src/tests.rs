@@ -2007,3 +2007,130 @@ fn sync_watched_self_mutating_computed_terminates_without_livelock() {
     scope.set(counter, 1000);
     assert!(errors.load(Ordering::Relaxed) >= 1 || scope.get(counter) > 1000);
 }
+
+#[test]
+fn scope_child_scoped_scheduler_and_owner_catch_error() {
+    use alloc::rc::Rc;
+    use core::cell::{Cell, RefCell};
+
+    // 1. child_scope + on_dispose LIFO cascade
+    let parent = Scope::new();
+    let child = parent.child_scope();
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let o1 = Rc::clone(&order);
+    child.on_dispose(move || o1.borrow_mut().push("child-1"));
+    let o2 = Rc::clone(&order);
+    child.on_dispose(move || o2.borrow_mut().push("child-2"));
+    parent.dispose_scope();
+    assert!(child.is_disposed());
+    assert_eq!(*order.borrow(), vec!["child-2", "child-1"]);
+
+    // 2. Scoped<T> RAII drop disposes scope
+    let disposed = Rc::new(Cell::new(false));
+    let d_flag = Rc::clone(&disposed);
+    {
+        let s = crate::Scoped::new(|sc| {
+            let a = sc.atom(42i32);
+            sc.on_dispose(move || d_flag.set(true));
+            a
+        });
+        assert_eq!(s.scope().get(*s), 42);
+    }
+    assert!(disposed.get());
+
+    // 3. with_scheduler defers flush until flush() or thunk runs
+    let pending: Rc<RefCell<Vec<Box<dyn FnOnce()>>>> = Rc::new(RefCell::new(Vec::new()));
+    let q = Rc::clone(&pending);
+    let sched_scope = Scope::with_scheduler(crate::ScopeMode::Client, move |thunk| {
+        q.borrow_mut().push(thunk);
+    });
+    let a = sched_scope.atom(0i32);
+    let seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let s_c = Rc::clone(&seen);
+    let _sub = sched_scope.subscribe(a, move |v| s_c.borrow_mut().push(*v));
+    sched_scope.set(a, 1);
+    assert!(seen.borrow().is_empty(), "deferred by scheduler");
+    assert_eq!(pending.borrow().len(), 1);
+    let thunk = pending.borrow_mut().pop().unwrap();
+    thunk();
+    assert_eq!(*seen.borrow(), vec![1]);
+
+    // 4. Owner::catch_error under std
+    #[cfg(feature = "std")]
+    {
+        let sc = Scope::new();
+        let mut owner = sc.owner();
+        let caught = Rc::new(RefCell::new(String::new()));
+        let c_ref = Rc::clone(&caught);
+        let res = owner.catch_error(
+            |_| -> i32 {
+                panic!("owner-boom");
+            },
+            move |msg| *c_ref.borrow_mut() = msg.to_owned(),
+        );
+        assert!(res.is_none());
+        assert_eq!(*caught.borrow(), "owner-boom");
+    }
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_child_scoped_scheduler_projection_and_catch_error() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::{ScopeMode, SyncScope, SyncScoped};
+
+    // 1. child_scope + on_dispose
+    let parent = SyncScope::new();
+    let child = parent.child_scope();
+    let hit = Arc::new(AtomicBool::new(false));
+    let hit_c = Arc::clone(&hit);
+    child.on_dispose(move || hit_c.store(true, Ordering::SeqCst));
+    parent.dispose_scope();
+    assert!(child.is_disposed());
+    assert!(hit.load(Ordering::SeqCst));
+
+    // 2. SyncScoped RAII drop
+    let dropped = Arc::new(AtomicBool::new(false));
+    let d_c = Arc::clone(&dropped);
+    {
+        let s = SyncScoped::new(|sc| {
+            let a = sc.atom(7i32);
+            sc.on_dispose(move || d_c.store(true, Ordering::SeqCst));
+            a
+        });
+        assert_eq!(s.scope().get(*s), 7);
+    }
+    assert!(dropped.load(Ordering::SeqCst));
+
+    // 3. SyncScope::with_scheduler + flush()
+    let tasks: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(Vec::new()));
+    let t_q = Arc::clone(&tasks);
+    let sched = SyncScope::with_scheduler(ScopeMode::Client, move |thunk| {
+        t_q.lock().unwrap().push(thunk);
+    });
+    let a = sched.atom(0i32);
+    let seen = Arc::new(Mutex::new(Vec::<i32>::new()));
+    let s_c = Arc::clone(&seen);
+    let _sub = sched.subscribe(a, move |v| s_c.lock().unwrap().push(*v));
+    sched.set(a, 5);
+    assert!(seen.lock().unwrap().is_empty());
+    sched.flush();
+    assert_eq!(*seen.lock().unwrap(), vec![5]);
+
+    // 4. SyncScope::projection
+    let sc = SyncScope::new();
+    let n = sc.atom(2i32);
+    let proj = sc.projection(Vec::<i32>::new(), move |cx, draft| {
+        let v = cx.get(n);
+        if draft.last() == Some(&v) {
+            return false;
+        }
+        draft.push(v);
+        true
+    });
+    assert_eq!(sc.get(proj), vec![2]);
+    sc.set(n, 3);
+    assert_eq!(sc.get(proj), vec![2, 3]);
+}

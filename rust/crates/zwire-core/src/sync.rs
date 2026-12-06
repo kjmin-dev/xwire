@@ -715,6 +715,9 @@ struct SyncScopeInner {
     flush_observers: BTreeMap<u64, extensions::FlushObserver>,
     keys: BTreeMap<String, NodeId>,
     pollers: BTreeMap<NodeId, Arc<dyn Fn() + Send + Sync>>,
+    dispose_cleanups: Vec<SyncCleanupFn>,
+    scheduler: Option<Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>>,
+    sched_pending: bool,
 }
 
 impl SyncScopeInner {
@@ -745,6 +748,9 @@ impl SyncScopeInner {
             flush_observers: BTreeMap::new(),
             keys: BTreeMap::new(),
             pollers: BTreeMap::new(),
+            dispose_cleanups: Vec::new(),
+            scheduler: None,
+            sched_pending: false,
         }
     }
 
@@ -1726,6 +1732,116 @@ impl SyncScope {
                 commit_observer_count: AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// Creates a thread-safe scope with a custom flush scheduler.
+    ///
+    /// When the outermost batch completes with pending effects, `scheduler` is invoked with a
+    /// flush thunk instead of draining synchronously. Call [`Self::flush`] to drain synchronously.
+    pub fn with_scheduler(
+        mode: ScopeMode,
+        scheduler: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
+    ) -> Self {
+        let sc = Self::with_mode(mode);
+        sc.lock().scheduler = Some(Arc::new(scheduler));
+        sc
+    }
+
+    /// Creates an isolated child [`SyncScope`] that inherits this scope's mode and scheduler.
+    ///
+    /// Disposing the parent cascades to the child via a [`WeakSyncScope`] (never a strong `Arc`
+    /// clone). Disposing the child early leaves the parent unaffected.
+    pub fn child_scope(&self) -> Self {
+        let (mode, scheduler, parent_disposed) = {
+            let inner = self.read_lock();
+            (inner.mode, inner.scheduler.clone(), inner.disposed)
+        };
+        let child = Self::with_mode(mode);
+        child.lock().scheduler = scheduler;
+        if parent_disposed {
+            child.dispose_scope();
+            return child;
+        }
+        let weak_child = child.downgrade();
+        self.on_dispose(move || {
+            if let Some(c) = weak_child.upgrade() {
+                c.dispose_scope();
+            }
+        });
+        child
+    }
+
+    /// Registers a LIFO teardown callback invoked when [`Self::dispose_scope`] runs.
+    ///
+    /// If the scope is already disposed, `f` runs immediately outside the internal lock.
+    pub fn on_dispose(&self, f: impl FnOnce() + Send + Sync + 'static) {
+        let already = {
+            let mut inner = self.lock();
+            if inner.disposed {
+                true
+            } else {
+                inner.dispose_cleanups.push(Box::new(f));
+                return;
+            }
+        };
+        if already {
+            self.untracked(f);
+        }
+    }
+
+    /// Synchronously drains any pending scheduled effects on this scope.
+    pub fn flush(&self) {
+        let should_flush = {
+            let mut inner = self.lock();
+            inner.sched_pending = false;
+            let in_batch = inner
+                .thread_batches
+                .get(&thread::current().id())
+                .is_some_and(|b| b.depth > 0);
+            if !inner.disposed && !in_batch && !inner.flushing && inner.qh.is_some() {
+                inner.flushing = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_flush {
+            self.flush_scope_now();
+        }
+    }
+
+    /// Creates a thread-safe mutable-draft projection signal.
+    ///
+    /// `f` mutates a persistent draft in place and returns `true` if the value changed.
+    /// During `SyncDraft` overlay evaluations, `f` runs against a detached clone so speculative
+    /// reads never corrupt the live projection state.
+    pub fn projection<T: Clone + Send + Sync + 'static>(
+        &self,
+        initial: T,
+        f: impl Fn(&SyncEvalContext<'_>, &mut T) -> bool + Send + Sync + 'static,
+    ) -> SyncComputed<T> {
+        let draft = Arc::new(Mutex::new(initial));
+        let last_changed = Arc::new(AtomicBool::new(false));
+        let eq_changed = Arc::clone(&last_changed);
+        self.computed_with(
+            move |cx, _| {
+                if cx.overlay.is_some() {
+                    let mut tmp = draft
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let _ = f(cx, &mut tmp);
+                    return tmp;
+                }
+                let mut state = draft
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let changed = f(cx, &mut state);
+                last_changed.store(changed, Ordering::Release);
+                state.clone()
+            },
+            SyncComputedOptions::new().equals(move |_, _| !eq_changed.load(Ordering::Acquire)),
+        )
     }
 
     #[inline]
@@ -3002,10 +3118,13 @@ impl SyncScope {
             flush_observers,
             pollers,
             extensions,
+            dispose_cleanups,
+            scheduler,
         ) = {
             let mut inner = self.lock();
             inner.qh = None;
             inner.qt = None;
+            inner.sched_pending = false;
             let error_hooks = core::mem::take(&mut inner.error_hooks);
             let observers = core::mem::take(&mut inner.observers);
             self.shared
@@ -3017,6 +3136,8 @@ impl SyncScope {
             let pollers = core::mem::take(&mut inner.pollers);
             let extensions = core::mem::take(&mut inner.extensions);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
+            let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);
+            let scheduler = inner.scheduler.take();
             (
                 remaining_hooks,
                 error_hooks,
@@ -3025,6 +3146,8 @@ impl SyncScope {
                 flush_observers,
                 pollers,
                 extensions,
+                dispose_cleanups,
+                scheduler,
             )
         };
         drop((
@@ -3034,7 +3157,11 @@ impl SyncScope {
             flush_observers,
             pollers,
             extensions,
+            scheduler,
         ));
+        for cleanup in dispose_cleanups.into_iter().rev() {
+            run_sync_unwatch_callback(cleanup);
+        }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
                 run_sync_unwatch_callback(cleanup);
@@ -3910,6 +4037,32 @@ impl SyncScope {
     }
 
     fn flush_scope_claimed(&self) {
+        let scheduled = {
+            let mut inner = self.lock();
+            if let Some(sched) = inner.scheduler.clone() {
+                inner.flushing = false;
+                if inner.sched_pending {
+                    return;
+                }
+                inner.sched_pending = true;
+                Some(sched)
+            } else {
+                None
+            }
+        };
+        if let Some(sched) = scheduled {
+            let weak = self.downgrade();
+            sched(Box::new(move || {
+                if let Some(sc) = weak.upgrade() {
+                    sc.flush();
+                }
+            }));
+            return;
+        }
+        self.flush_scope_now();
+    }
+
+    fn flush_scope_now(&self) {
         let guard = DropGuard::new(self, |scope| {
             scope.lock().flushing = false;
         });

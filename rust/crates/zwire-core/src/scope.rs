@@ -413,6 +413,9 @@ pub(crate) struct ScopeInner {
     write_captures: Vec<(u64, WriteCaptureFn)>,
     inst_entries: Vec<InstEntry>,
     extensions: Option<BTreeMap<core::any::TypeId, AnyVal>>,
+    dispose_cleanups: Vec<CleanupFn>,
+    scheduler: Option<Rc<dyn Fn(Box<dyn FnOnce()>)>>,
+    sched_pending: bool,
 }
 
 impl ScopeInner {
@@ -451,6 +454,9 @@ impl ScopeInner {
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
             extensions: None,
+            dispose_cleanups: Vec::new(),
+            scheduler: None,
+            sched_pending: false,
         }
     }
 
@@ -1284,6 +1290,76 @@ impl Scope {
     pub fn with_mode(mode: ScopeMode) -> Self {
         Self {
             inner: Rc::new(RefCell::new(ScopeInner::new(mode))),
+        }
+    }
+
+    /// Creates a reactive scope with a custom flush scheduler.
+    ///
+    /// When the outermost batch completes with pending effects or flush hooks, `scheduler` is
+    /// invoked with a flush thunk instead of draining synchronously. Call [`Self::flush`] to
+    /// drain pending work synchronously at any time.
+    pub fn with_scheduler(
+        mode: ScopeMode,
+        scheduler: impl Fn(Box<dyn FnOnce()>) + 'static,
+    ) -> Self {
+        let sc = Self::with_mode(mode);
+        sc.inner.borrow_mut().scheduler = Some(Rc::new(scheduler));
+        sc
+    }
+
+    /// Creates an isolated child scope that inherits this scope's mode and scheduler.
+    ///
+    /// Disposing the parent cascades to the child via a [`WeakScope`] (preventing `Rc` cycles).
+    /// Disposing the child early is safe and leaves the parent unaffected.
+    pub fn child_scope(&self) -> Self {
+        let (mode, scheduler, parent_disposed) = {
+            let inner = self.inner.borrow();
+            (inner.mode, inner.scheduler.clone(), inner.disposed)
+        };
+        let child = Self::with_mode(mode);
+        child.inner.borrow_mut().scheduler = scheduler;
+        if parent_disposed {
+            child.dispose_scope();
+            return child;
+        }
+        let weak_child = child.downgrade();
+        self.on_dispose(move || {
+            if let Some(c) = weak_child.upgrade() {
+                c.dispose_scope();
+            }
+        });
+        child
+    }
+
+    /// Registers a LIFO teardown callback invoked when [`Self::dispose_scope`] runs.
+    ///
+    /// If the scope is already disposed, `f` runs immediately outside any internal borrow.
+    pub fn on_dispose(&self, f: impl FnOnce() + 'static) {
+        let already = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed {
+                true
+            } else {
+                inner.dispose_cleanups.push(Box::new(f));
+                return;
+            }
+        };
+        if already {
+            self.untracked(f);
+        }
+    }
+
+    /// Synchronously drains any pending scheduled effects and flush hooks on this scope.
+    pub fn flush(&self) {
+        let has_work = {
+            let mut inner = self.inner.borrow_mut();
+            inner.sched_pending = false;
+            !inner.disposed
+                && inner.batch_depth == 0
+                && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
+        };
+        if has_work {
+            self.flush_scope_now();
         }
     }
 
@@ -2710,10 +2786,19 @@ impl Scope {
             }
         });
 
-        let (remaining_hooks, flush_hooks, write_captures, inst_entries, hydrated) = {
+        let (
+            remaining_hooks,
+            flush_hooks,
+            write_captures,
+            inst_entries,
+            hydrated,
+            dispose_cleanups,
+            scheduler,
+        ) = {
             let mut inner = self.inner.borrow_mut();
             inner.qh = None;
             inner.qt = None;
+            inner.sched_pending = false;
             let flush_hooks = core::mem::take(&mut inner.flush_hooks);
             let write_captures = core::mem::take(&mut inner.write_captures);
             let inst_entries = core::mem::take(&mut inner.inst_entries);
@@ -2721,15 +2806,28 @@ impl Scope {
             inner.keyed_rev.clear();
             let hydrated = core::mem::take(&mut inner.hydrated);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
+            let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);
+            let scheduler = inner.scheduler.take();
             (
                 remaining_hooks,
                 flush_hooks,
                 write_captures,
                 inst_entries,
                 hydrated,
+                dispose_cleanups,
+                scheduler,
             )
         };
-        drop((flush_hooks, write_captures, inst_entries, hydrated));
+        drop((
+            flush_hooks,
+            write_captures,
+            inst_entries,
+            hydrated,
+            scheduler,
+        ));
+        for cleanup in dispose_cleanups.into_iter().rev() {
+            self.untracked(|| run_unwatch_callback(cleanup));
+        }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
                 self.untracked(|| run_unwatch_callback(cleanup));
@@ -3804,6 +3902,31 @@ impl Scope {
     }
 
     pub(crate) fn flush_scope(&self) {
+        let scheduled = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(sched) = inner.scheduler.clone() {
+                if inner.sched_pending {
+                    return;
+                }
+                inner.sched_pending = true;
+                Some(sched)
+            } else {
+                None
+            }
+        };
+        if let Some(sched) = scheduled {
+            let weak = self.downgrade();
+            sched(Box::new(move || {
+                if let Some(sc) = weak.upgrade() {
+                    sc.flush();
+                }
+            }));
+            return;
+        }
+        self.flush_scope_now();
+    }
+
+    fn flush_scope_now(&self) {
         let (prev_sub, prev_dp) = {
             let mut inner = self.inner.borrow_mut();
             inner.batch_depth += 1;

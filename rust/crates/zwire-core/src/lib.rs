@@ -19,7 +19,7 @@ mod sync;
 mod types;
 
 pub use changes::Changes;
-pub use owner::Owner;
+pub use owner::{Owner, Scoped};
 pub use scope::{BatchGuard, EvalContext, Scope, WeakScope};
 #[cfg(feature = "sync")]
 pub use sync::{
@@ -31,7 +31,7 @@ pub use types::{
     NodeId, OwnerId, ScopeMode, Signal, Subscription, WatchOptions,
 };
 #[cfg(feature = "sync")]
-pub use {changes::SyncChanges, owner::SyncOwner};
+pub use {changes::SyncChanges, owner::SyncOwner, owner::SyncScoped};
 
 #[cfg(test)]
 mod tests;
