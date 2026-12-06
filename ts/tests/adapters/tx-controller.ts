@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createScope } from '@zwire/core';
+import { createScope, atom, disposeScope } from '@zwire/core';
 import type { OptimisticTx } from '@zwire/core/tx';
 import {
   actionController,
@@ -21,7 +21,7 @@ function rejected(call: Promise<number>): Promise<unknown> {
 /** Concurrency, abort and disposal rules of the action controller every adapter copies. */
 export async function testTxControllers(): Promise<void> {
   const scope = createScope();
-  const count = scope.atom(0);
+  const count = atom(0, { scope: scope });
   const gates: Gate[] = [];
   const fn = (tx: OptimisticTx, add: number): Promise<number> => {
     tx.update(count, (n) => n + add);
@@ -118,7 +118,7 @@ export async function testTxControllers(): Promise<void> {
 
   // Disposing the scope aborts whatever is still in flight
   const doomedScope = createScope();
-  const other = doomedScope.atom(0);
+  const other = atom(0, { scope: doomedScope });
   const scoped = actionController<[], number>(
     () => doomedScope,
     (tx) => {
@@ -133,8 +133,8 @@ export async function testTxControllers(): Promise<void> {
   const orphan = scoped.runAsync();
   assert.strictEqual(other.get(), 1);
   assert.strictEqual(gates[0]!.signal.aborted, false);
-  doomedScope.dispose();
+  disposeScope(doomedScope);
   assert.strictEqual(gates[0]!.signal.aborted, true);
   assert.strictEqual(((await rejected(orphan)) as Error).name, 'AbortError');
-  scope.dispose();
+  disposeScope(scope);
 }

@@ -34,6 +34,10 @@ import {
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
+  atom,
+  batch,
+  computed,
+  disposeScope,
 } from '@zwire/core';
 import { createOptimisticLayer } from '@zwire/core/tx';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
@@ -158,8 +162,8 @@ try {
   assert.strictEqual(observed.at(-1), sc2);
 
   // 2) useSignal: reactive updates, batch coalescing into one effect run, computed sources
-  const count = sc1.atom(1);
-  const doubled = sc1.computed(() => count.get() * 2);
+  const count = atom(1, { scope: sc1 });
+  const doubled = computed(() => count.get() * 2, { scope: sc1 });
   let signalRuns = 0;
   const signalView = mount(() =>
     provide(sc1, () =>
@@ -176,11 +180,11 @@ try {
   assert.strictEqual(signalView.el.textContent, '1/2');
   assert.strictEqual(subLinkCount(count), 2);
   const runsBeforeBatch = signalRuns;
-  sc1.batch(() => {
+  batch(() => {
     count.set(2);
     count.set(3);
     count.set(4);
-  });
+  }, sc1);
   // Untracked reads always see the committed zwire value, before Solid flushes
   flush();
   assert.strictEqual(signalView.el.textContent, '4/8');
@@ -191,7 +195,7 @@ try {
 
   // 3) useSelector: custom equals skips unrelated updates and keeps the slice reference
   type ProfileState = { user: { name: string }; unrelated: number };
-  const profile = sc1.atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 });
+  const profile = atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 }, { scope: sc1 });
   const [prefix, setPrefix] = createSignal('');
   const seenSlices: { name: string }[] = [];
   const selectorView = mount(() =>
@@ -233,8 +237,8 @@ try {
   assert.strictEqual(subLinkCount(profile), 0);
 
   // 4) Reactive sources: an accessor argument switches the subscription
-  const left = sc1.atom('left-1');
-  const right = sc1.atom('right-1');
+  const left = atom('left-1', { scope: sc1 });
+  const right = atom('right-1', { scope: sc1 });
   const [active, setActive] = createSignal<Atom<string>>(left);
   const sourceView = mount(() =>
     createComponent(() => {
@@ -262,7 +266,7 @@ try {
 
   // 5) Writes issued from inside Solid-owned scopes (memo / effect compute) are accepted:
   //    the internal notification signal opts into owned writes.
-  const owned = sc1.atom(0);
+  const owned = atom(0, { scope: sc1 });
   const [tick, setTick] = createSignal(0);
   const ownedSeen: number[] = [];
   const disposeOwned = createRoot((dispose) => {
@@ -289,8 +293,8 @@ try {
   assert.strictEqual(subLinkCount(owned), 0);
 
   // 6) Function-valued and plain `{ get }` signals read through untouched
-  const handler = sc1.atom<() => string>(first);
-  const base = sc1.atom(2);
+  const handler = atom<() => string>(first, { scope: sc1 });
+  const base = atom(2, { scope: sc1 });
   const plain: ReadableSignal<number> = { get: () => base.get() * 100 };
   const plainSeen: string[] = [];
   const disposePlain = createRoot((dispose) => {
@@ -316,8 +320,8 @@ try {
 
   // 7) Object / deep stores + tearing-freedom across sibling consumers and optimistic layers
   const tearScope = createScope();
-  const baseNum = tearScope.atom(1);
-  const scaled = tearScope.computed(() => baseNum.get() * 10);
+  const baseNum = atom(1, { scope: tearScope });
+  const scaled = computed(() => baseNum.get() * 10, { scope: tearScope });
   const tearStore = createObjectStore(tearScope, { v: 1, tag: 'ok' });
   const deepStore = createDeepStore(tearScope, { nested: { v: 1 } });
   const tearView = mount(() =>
@@ -339,26 +343,26 @@ try {
   };
   assertNoTearing();
   for (let step = 2; step <= 8; step++) {
-    tearScope.batch(() => {
+    batch(() => {
       baseNum.set(step);
       tearStore.setKey('v', step);
       deepStore.setKey('nested', { v: step });
-    });
+    }, tearScope);
     flush();
     assertNoTearing();
   }
   const layer = createOptimisticLayer(tearScope);
-  tearScope.batch(() => {
+  batch(() => {
     layer.update(baseNum, (n) => n + 5);
     layer.update(tearStore.field('v'), (n) => n + 5);
     deepStore.setKey('nested', { v: 13 });
-  });
+  }, tearScope);
   flush();
   assert.strictEqual(tearView.el.textContent, '13|130|130|130');
-  tearScope.batch(() => {
+  batch(() => {
     layer.revert();
     deepStore.setKey('nested', { v: 8 });
-  });
+  }, tearScope);
   flush();
   assert.strictEqual(tearView.el.textContent, '8|80|80|80');
   tearView.dispose();
@@ -393,12 +397,12 @@ try {
     assert.strictEqual(fView.el.textContent, '5');
     assert.ok(selCalls > baseSelCalls);
     fView.dispose();
-    fScope.dispose();
+    disposeScope(fScope);
   }
 
   // ScopeProvider without a scope, useScoped, option objects, misuse errors
   {
-    const scopedModel = scoped((scope) => ({ scope, n: scope.atom(1) }));
+    const scopedModel = scoped((scope) => ({ scope, n: atom(1, { scope: scope }) }));
     const scopesSeen: ReactiveScope[] = [];
     function ModelView(props: { override?: ReactiveScope }): SolidElement {
       const override = untrack(() => props.override);
@@ -437,14 +441,14 @@ try {
     assert.strictEqual(nested.filter((sc) => sc.mode === 'ssr').length, 1);
     const cascaded = nested.find((sc) => sc !== outer && sc.mode === 'client')!;
     assert.notStrictEqual(cascaded, parent);
-    parent.dispose();
+    disposeScope(parent);
     assert.strictEqual(cascaded.disposed, true, 'disposing the enclosing scope cascades');
     nestedView.dispose();
     assert.throws(
       () => mount(() => provide(parent, () => null)),
       /\[@zwire\/solid\] ScopeProvider received a disposed scope/,
     );
-    outer.dispose();
+    disposeScope(outer);
   }
 
   // Collections, resources and hydration through the mirror subpaths
@@ -500,7 +504,7 @@ try {
         flowView.dispose();
       },
     });
-    flow.scope.dispose();
+    disposeScope(flow.scope);
 
     // A later snapshot is applied when the accessor changes; the same object never twice
     const hydScope = createScope();
@@ -521,7 +525,7 @@ try {
     flush();
     assert.strictEqual(hydView.el.textContent, 'two');
     hydView.dispose();
-    hydScope.dispose();
+    disposeScope(hydScope);
 
     // useSuspenseResource: <Loading> fallback on the first load, last value while refreshing,
     // and a load error reaching <Errored>
@@ -563,7 +567,7 @@ try {
     await settle();
     assert.strictEqual(susView.el.textContent, 'failed:down');
     susView.dispose();
-    susScope.dispose();
+    disposeScope(susScope);
   }
 
   // Solid's development build must not have reported any diagnostic (owned write, strict read, ...)

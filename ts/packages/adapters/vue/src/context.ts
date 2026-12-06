@@ -13,6 +13,7 @@ import {
 import {
   createChildScope,
   defaultScope,
+  disposeScope,
   type ReactiveScope,
   type ScopeMode,
   type Scoped,
@@ -44,7 +45,7 @@ export function assertEffectScope(name: string): void {
 
 function ownScope(mode: ScopeMode | undefined): ReactiveScope {
   const child = createChildScope(useScope(), { mode });
-  onScopeDispose(() => child.dispose());
+  onScopeDispose(() => disposeScope(child));
   return child;
 }
 
@@ -65,7 +66,9 @@ export const ScopeProvider: DefineSetupFnComponent<ScopeProviderProps> =
     (props: ScopeProviderProps, { slots }) => {
       const parent = useScope();
       let owned: ReactiveScope | undefined;
-      onScopeDispose(() => owned?.dispose());
+      onScopeDispose(() => {
+        if (owned) disposeScope(owned);
+      });
       const active = (): ReactiveScope => {
         const given = props.scope;
         if (given === undefined) return (owned ??= createChildScope(parent, { mode: props.mode }));

@@ -27,7 +27,7 @@ Each adapter mirrors the subpaths below (`@zwire/<fw>/tx`, `/collections`, `/res
 
 | Subpath | Rust Parity | Exports |
 | :--- | :--- | :--- |
-| `@zwire/core` | `zwire-core` | `atom`, `computed`, `effect`, `subscribe`, `batch`, `untracked`, `createScope`, `createChildScope`, `defaultScope`, `scoped`, `onWatched`, `onUnwatched` |
+| `@zwire/core` | `zwire-core` | `atom`, `computed`, `effect`, `watch`, `subscribe`, `batch`, `untracked`, `flush`, `createScope`, `createChildScope`, `disposeScope`, `defaultScope`, `scoped`, `onWatched`, `onUnwatched` |
 | `@zwire/core/tx` | `zwire-tx` | `createOptimisticLayer`, `runOptimistic`, `createDraft`, `StmConflictError` |
 | `@zwire/core/collections` | `zwire-collections` | `createCollection` (2-level Chunked B-Tree + reactive `topK(k)`) |
 | `@zwire/core/protocol` | `zwire-protocol` | `hydratable`, `dehydrate`, `hydrate`, `fromExternalSource`, `createSyncBridge`, `attachInspector` |

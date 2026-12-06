@@ -8,7 +8,13 @@ import zlib from 'node:zlib';
 import { rolldown } from 'rolldown';
 
 import { createCollection } from '../packages/core/src/collections/index.ts';
-import { createScope as createZwireScope } from '../packages/core/src/index.ts';
+import {
+  atom as zwireAtom,
+  batch as zwireBatch,
+  computed as zwireComputed,
+  createScope as createZwireScope,
+  subscribe as zwireSubscribe,
+} from '../packages/core/src/index.ts';
 import { createObjectStore as createZwireObjectStore } from '../packages/core/src/store/index.ts';
 import {
   createAtomMap as createZwireAtomMap,
@@ -172,22 +178,22 @@ class ZwireBenchScope implements PrecisionScope {
     initial: T,
     options?: { equals?: (a: T, b: T) => boolean; key?: string },
   ): WritableSignal<T> {
-    return this._sc.atom(initial, options);
+    return zwireAtom(initial, options ? { ...options, scope: this._sc } : { scope: this._sc });
   }
 
   computed<T>(
     fn: (prev?: T) => T,
     options?: { equals?: (a: T, b: T) => boolean },
   ): ReadableSignal<T> {
-    return this._sc.computed(fn, options);
+    return zwireComputed(fn, options ? { ...options, scope: this._sc } : { scope: this._sc });
   }
 
   subscribe<T>(sig: ReadableSignal<T>, listener: (val: T) => void): () => void {
-    return this._sc.subscribe(sig, listener);
+    return zwireSubscribe(sig, listener, this._sc);
   }
 
   batch<R>(fn: () => R): R {
-    return this._sc.batch(fn);
+    return zwireBatch(fn, this._sc);
   }
 
   createObjectStore<T extends Record<string, any>>(initial: T): ObjectStoreHandle<T> {
@@ -2643,7 +2649,19 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     standalone: await bundleVirtual(`export * from '@tanstack/store';`),
   });
 
-  // @zwire/core minimal & full
+  // @zwire/core atom-only, minimal & full
+  const zwireAtomOnly = await bundleVirtual(
+    `export { atom, batch } from './packages/core/src/index.ts';`,
+  );
+  entries.push({
+    id: 'zwire_core_atom_only',
+    label: '@zwire/core { atom, batch }',
+    standalone: zwireAtomOnly,
+    budgetGzipBytes: 3150,
+    budgetKind: 'standalone',
+    budgetPass: zwireAtomOnly.gzippedBytes <= 3150,
+  });
+
   const zwireMin = await bundleVirtual(
     `export { atom, computed, subscribe, batch } from './packages/core/src/index.ts';`,
   );
@@ -2651,9 +2669,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_minimal',
     label: '@zwire/core { atom, computed, subscribe, batch }',
     standalone: zwireMin,
-    budgetGzipBytes: 5600,
+    budgetGzipBytes: 4600,
     budgetKind: 'standalone',
-    budgetPass: zwireMin.gzippedBytes <= 5600,
+    budgetPass: zwireMin.gzippedBytes <= 4600,
   });
 
   const zwireFull = await bundleVirtual(`export * from './packages/core/src/index.ts';`);

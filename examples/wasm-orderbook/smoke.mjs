@@ -36,7 +36,9 @@ try {
   document.querySelector('form').requestSubmit();
   await expectText('#ack', 'desk B');
   assert.equal(engine.note(), 'desk B');
-  const { createScope } = await import(pathToFileURL(require.resolve('@zwire/core')).href);
+  const { atom, createScope, disposeScope, subscribe } = await import(
+    pathToFileURL(require.resolve('@zwire/core')).href
+  );
   const { connectWasm } = await import(
     pathToFileURL(require.resolve('@zwire/core/protocol/wasm')).href
   );
@@ -46,10 +48,10 @@ try {
     engine.updateMarket();
     engine.updateMarket();
     const connection = connectWasm(checkpoint, peer);
-    const amount = checkpoint.atom(0, { key: 'balance' });
-    const ticket = checkpoint.atom(0n, { key: 'ticket' });
+    const amount = atom(0, { key: 'balance', scope: checkpoint });
+    const ticket = atom(0n, { key: 'ticket', scope: checkpoint });
     const observed = [];
-    checkpoint.subscribe(amount, (value) => observed.push(value));
+    subscribe(amount, (value) => observed.push(value), checkpoint);
     connection.pull();
     assert.equal(amount.get(), 2500);
     assert.deepEqual(observed, []);
@@ -59,7 +61,7 @@ try {
     assert.equal(JSON.parse(peer.snapshot()).ticket, String(2n ** 60n));
     connection.dispose();
   } finally {
-    checkpoint.dispose();
+    disposeScope(checkpoint);
     peer.free();
   }
   console.log(

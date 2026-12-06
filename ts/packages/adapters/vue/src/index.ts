@@ -9,6 +9,7 @@ import {
   type Ref,
 } from 'vue';
 import {
+  subscribe,
   type EqualityFn,
   type FieldSubscribable,
   type ReactiveScope,
@@ -47,7 +48,7 @@ function bridge<T>(
 ): Ref<T> {
   const sc = scopeSource(scope);
   return customRef<T>((track, trigger) => {
-    watchEffect((onCleanup) => onCleanup(toValue(sc).subscribe(resolve(signal), trigger)), {
+    watchEffect((onCleanup) => onCleanup(subscribe(resolve(signal), trigger, toValue(sc))), {
       flush: 'sync',
     });
     return {
@@ -105,7 +106,7 @@ export function useSelector<T, S>(
         onCleanup(
           isFieldSubscribable(sig)
             ? sig.subscribeField(selector, trigger, { equals: eq })
-            : toValue(sc).subscribe(sig, trigger),
+            : subscribe(sig, trigger, toValue(sc)),
         );
       },
       { flush: 'sync' },

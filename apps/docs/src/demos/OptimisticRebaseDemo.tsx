@@ -1,4 +1,13 @@
-import { createScope, type Atom, type Computed, type ReactiveScope } from "@zwire/core";
+import {
+  atom,
+  batch,
+  computed,
+  createScope,
+  subscribe,
+  type Atom,
+  type Computed,
+  type ReactiveScope,
+} from "@zwire/core";
 import { createOptimisticLayer, type OptimisticLayer } from "@zwire/core/tx";
 import { useEffect, useRef, useState } from "react";
 
@@ -17,8 +26,8 @@ interface DemoEngine {
 
 function makeEngine(): DemoEngine {
   const scope = createScope();
-  const balance = scope.atom(1000);
-  const display = scope.computed(() => `$${balance.get().toLocaleString("en-US")}`);
+  const balance = atom(1000, { scope });
+  const display = computed(() => `$${balance.get().toLocaleString("en-US")}`, { scope });
   return { scope, balance, display };
 }
 
@@ -36,7 +45,7 @@ export function OptimisticRebaseDemo() {
 
   useEffect(() => {
     const engine = engineRef.current!;
-    const unsub = engine.scope.subscribe(engine.balance, (v) => setEffective(v));
+    const unsub = subscribe(engine.balance, (v) => setEffective(v), engine.scope);
     return () => {
       unsub();
     };
@@ -58,9 +67,9 @@ export function OptimisticRebaseDemo() {
   const serverPush = (delta: number) => {
     const engine = engineRef.current!;
     const nextCommitted = committed + delta;
-    engine.scope.batch(() => {
+    batch(() => {
       engine.balance.set(nextCommitted);
-    });
+    }, engine.scope);
     setCommitted(nextCommitted);
     setEffective(engine.balance.get());
     pushEvent(

@@ -1,18 +1,21 @@
+import { ComputedNode, linkDep } from './computed.ts';
 import { F_IS_EFFECT } from './flags.ts';
 import { NotReady, isNotReady } from './not_ready.ts';
 import {
   AtomNode,
-  ComputedNode,
   ScopeImpl,
+  createAtom,
   defaultScope,
+  disposeScope,
   emitAtom,
   flushScope,
   isDepNode,
-  linkDep,
   linkSub,
   propagate,
   registerScopeCleanup,
+  registerScopeKey,
   resolveDepNode,
+  runBatch,
   runUntracked,
   unlinkSub,
   type AtomExtSlot,
@@ -31,7 +34,9 @@ export {
   ComputedNode,
   NotReady,
   ScopeImpl,
+  createAtom,
   defaultScope,
+  disposeScope,
   emitAtom,
   flushScope,
   isDepNode,
@@ -40,7 +45,9 @@ export {
   linkSub,
   propagate,
   registerScopeCleanup,
+  registerScopeKey,
   resolveDepNode,
+  runBatch,
   runUntracked,
   unlinkSub,
   type AtomExtSlot,
@@ -149,7 +156,7 @@ export class SharedAtomExt<T = any> implements AtomExtSlot<T> {
     if (capturing) notify();
     this.baseVal = nextBase;
     this.baseVer = prevVer + 1;
-    sc.batch(() => {
+    runBatch(sc, () => {
       if (changed) publishEffective(atom, nextEffective);
       try {
         if (!capturing) notify();
@@ -318,7 +325,7 @@ export function registerKeyedSignal<T>(
     if (hyd.size === 0) scope._hydrated = undefined;
     writeSignalBase(scope, sig, val);
   }
-  scope.registerKey(key, sig);
+  registerScopeKey(scope, key, sig);
 }
 
 export function resolveScope(scope?: ReactiveScope): ScopeImpl {

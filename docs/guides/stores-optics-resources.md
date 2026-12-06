@@ -63,4 +63,4 @@ UI adapters expose `useResource` and `useSuspenseResource` under `@zwire/{react,
 
 ## Graph inspection (`@zwire/core/devtools`)
 
-`createInspectableScope()` registers nodes with `WeakRef`-backed labels (`scope.atom(0, { label: 'total' })`) and exposes `inspectGraph()` for dependency visualization without preventing garbage collection.
+`createInspectableScope()` registers nodes with `WeakRef`-backed labels (`atom(0, { label: 'total', scope })`) and exposes `inspectGraph()` for dependency visualization without preventing garbage collection.

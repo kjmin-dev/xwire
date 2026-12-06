@@ -1,4 +1,4 @@
-import { defaultScope, defineProp, resolveDepNode } from '../core/internal.ts';
+import { defineProp, resolveDepNode, resolveScope, runBatch } from '../core/internal.ts';
 import type { ObjectStore } from './object.ts';
 
 export interface ReconcileOptions {
@@ -104,9 +104,9 @@ export function reconcile<T extends Record<string, any>>(
   if (Object.is(prev, next)) return;
 
   const keyName = options?.key;
-  const sc = resolveDepNode(target)?._scope ?? defaultScope;
+  const sc = resolveDepNode(target)?._scope ?? resolveScope();
 
-  sc.batch(() => {
+  runBatch(sc, () => {
     const prevKeys = Object.keys(prev);
     for (let i = 0; i < prevKeys.length; i++) {
       const k = prevKeys[i]!;

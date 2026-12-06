@@ -1,6 +1,6 @@
 // Framework-neutral state machines behind the `/tx` hooks. Each adapter ships its own copy:
 // adapters never import one another.
-import { createRoot, onCleanup, type ReactiveScope, type ReadableSignal } from '@zwire/core';
+import { batch, createRoot, onCleanup, type ReactiveScope, type ReadableSignal } from '@zwire/core';
 import type { WritableSignal } from '@zwire/core';
 import {
   createDraft,
@@ -103,7 +103,7 @@ export function layerController(getScope: () => ReactiveScope, pkg: string): Lay
         }
       } else if (serverUpdate !== undefined) {
         // No layer to replace, but the authoritative write must still land.
-        getScope().batch(serverUpdate);
+        batch(serverUpdate, getScope());
       }
     },
     revert,

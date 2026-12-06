@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createScope } from '../packages/core/src/index.ts';
+import { createScope, atom, batch, computed } from '../packages/core/src/index.ts';
 import {
   StmConflictError,
   createDraft,
@@ -152,7 +152,7 @@ export function test20CrossLanguageConformanceSpec(): void {
   // 1. Optimistic Rebase & Surgical Rollback vectors
   for (const tc of spec.optimisticRebaseCases) {
     const scope = createScope();
-    const a = scope.atom(tc.initial);
+    const a = atom(tc.initial, { scope: scope });
     const layers = new Map<string, OptimisticLayer>();
 
     for (const op of tc.ops) {
@@ -199,7 +199,7 @@ export function test20CrossLanguageConformanceSpec(): void {
   // 2. STM Draft Base Modes & Read-Set Conflict Detection vectors
   for (const tc of spec.stmDraftCases) {
     const scope = createScope();
-    const a = scope.atom(tc.initial);
+    const a = atom(tc.initial, { scope: scope });
     const layer = createOptimisticLayer(scope);
     layer.update(a, (v) => v + tc.optimisticDelta);
 
@@ -319,8 +319,8 @@ export function test20CrossLanguageConformanceSpec(): void {
   const bridge = createSyncBridge(
     replayScope,
     {
-      push(batch) {
-        pushed.push(batch[0]!.txId);
+      push(patches) {
+        pushed.push(patches[0]!.txId);
       },
       subscribe(callback) {
         deliver = callback;
@@ -409,29 +409,41 @@ export function test20CrossLanguageConformanceSpec(): void {
   {
     const dia = spec.errorRecoveryDiamond;
     const diaScope = createScope();
-    const root = diaScope.atom(dia.initial);
+    const root = atom(dia.initial, { scope: diaScope });
     let evals = 0;
-    const errNode = diaScope.computed(() => {
-      evals++;
-      const v = root.get();
-      if (v === dia.failValue) throw new Error('conformance-diamond-boom');
-      return v;
-    });
+    const errNode = computed(
+      () => {
+        evals++;
+        const v = root.get();
+        if (v === dia.failValue) throw new Error('conformance-diamond-boom');
+        return v;
+      },
+      { scope: diaScope },
+    );
     let prev = errNode;
     for (let i = 0; i < dia.depth; i++) {
       const p = prev;
-      const left = diaScope.computed(() => {
-        evals++;
-        return (p.get() + 1) % dia.modulo;
-      });
-      const right = diaScope.computed(() => {
-        evals++;
-        return (p.get() + 2) % dia.modulo;
-      });
-      prev = diaScope.computed(() => {
-        evals++;
-        return (left.get() + right.get()) % dia.modulo;
-      });
+      const left = computed(
+        () => {
+          evals++;
+          return (p.get() + 1) % dia.modulo;
+        },
+        { scope: diaScope },
+      );
+      const right = computed(
+        () => {
+          evals++;
+          return (p.get() + 2) % dia.modulo;
+        },
+        { scope: diaScope },
+      );
+      prev = computed(
+        () => {
+          evals++;
+          return (left.get() + right.get()) % dia.modulo;
+        },
+        { scope: diaScope },
+      );
     }
     assert.strictEqual(prev.get(), dia.expectedInitialValue);
     let notifications = 0;
@@ -469,7 +481,7 @@ export function test20CrossLanguageConformanceSpec(): void {
 
     const fuzzScope = createScope();
     const committed = [1, 2, 3, 4, 0, 1];
-    const fAtoms = committed.map((v) => fuzzScope.atom(v));
+    const fAtoms = committed.map((v) => atom(v, { scope: fuzzScope }));
     const layers: Array<{
       layer: OptimisticLayer;
       intents: Array<{ atomIdx: number; kind: 'add' | 'mul'; arg: number }>;
@@ -484,27 +496,34 @@ export function test20CrossLanguageConformanceSpec(): void {
       return val;
     };
 
-    const c0 = fuzzScope.computed(() => fAtoms[0]!.get() + fAtoms[1]!.get());
-    const c1 = fuzzScope.computed(() => fAtoms[1]!.get() * 2 - fAtoms[2]!.get());
-    const c2 = fuzzScope.computed(() => (fAtoms[2]!.get() + fAtoms[3]!.get()) & 3);
-    const c3 = fuzzScope.computed(() =>
-      modE(fAtoms[4]!.get(), 2) === 0 ? fAtoms[0]!.get() : fAtoms[3]!.get(),
+    const c0 = computed(() => fAtoms[0]!.get() + fAtoms[1]!.get(), { scope: fuzzScope });
+    const c1 = computed(() => fAtoms[1]!.get() * 2 - fAtoms[2]!.get(), { scope: fuzzScope });
+    const c2 = computed(() => (fAtoms[2]!.get() + fAtoms[3]!.get()) & 3, { scope: fuzzScope });
+    const c3 = computed(
+      () => (modE(fAtoms[4]!.get(), 2) === 0 ? fAtoms[0]!.get() : fAtoms[3]!.get()),
+      { scope: fuzzScope },
     );
-    const c4 = fuzzScope.computed(() => c0.get() + c1.get());
-    const c5 = fuzzScope.computed(() =>
-      modE(fAtoms[5]!.get(), 2) === 0 ? c0.get() + c2.get() : c1.get() + c3.get(),
+    const c4 = computed(() => c0.get() + c1.get(), { scope: fuzzScope });
+    const c5 = computed(
+      () => (modE(fAtoms[5]!.get(), 2) === 0 ? c0.get() + c2.get() : c1.get() + c3.get()),
+      { scope: fuzzScope },
     );
-    const c6 = fuzzScope.computed(() => (c2.get() >= 2 ? c3.get() * 3 : c0.get() - c3.get()));
-    const c7 = fuzzScope.computed(() => modE(c4.get() + c5.get(), 7));
-    const c8 = fuzzScope.computed(() => fAtoms[0]!.get() * 3);
-    const c9 = fuzzScope.computed(() => c8.get() + 7);
-    const c10 = fuzzScope.computed(() => {
-      const sel = fAtoms[4]!.get();
-      return modE(sel, 3) === 0 ? sel : sel + fAtoms[0]!.get() + c9.get();
+    const c6 = computed(() => (c2.get() >= 2 ? c3.get() * 3 : c0.get() - c3.get()), {
+      scope: fuzzScope,
     });
-    const c11 = fuzzScope.computed(() =>
-      modE(c9.get(), 2) === 0 ? c9.get() : c9.get() + c10.get(),
+    const c7 = computed(() => modE(c4.get() + c5.get(), 7), { scope: fuzzScope });
+    const c8 = computed(() => fAtoms[0]!.get() * 3, { scope: fuzzScope });
+    const c9 = computed(() => c8.get() + 7, { scope: fuzzScope });
+    const c10 = computed(
+      () => {
+        const sel = fAtoms[4]!.get();
+        return modE(sel, 3) === 0 ? sel : sel + fAtoms[0]!.get() + c9.get();
+      },
+      { scope: fuzzScope },
     );
+    const c11 = computed(() => (modE(c9.get(), 2) === 0 ? c9.get() : c9.get() + c10.get()), {
+      scope: fuzzScope,
+    });
     const fComputeds = [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11];
 
     const oracleComputeds = (): number[] => {
@@ -570,14 +589,14 @@ export function test20CrossLanguageConformanceSpec(): void {
       } else if (action <= 4) {
         const before = subCalls.slice();
         const writes = 2 + (rng() % 4);
-        fuzzScope.batch(() => {
+        batch(() => {
           for (let w = 0; w < writes; w++) {
             const idx = rng() % 6;
             const val = (rng() % 21) - 10;
             committed[idx] = val;
             fAtoms[idx]!.set(val);
           }
-        });
+        }, fuzzScope);
         for (let i = 0; i < 12; i++) {
           if (subs[i] !== undefined) assert.ok(subCalls[i]! - before[i]! <= 1);
         }

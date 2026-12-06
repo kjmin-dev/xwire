@@ -2,10 +2,11 @@ import {
   ScopeImpl,
   defaultScope,
   getSyncEvalScope,
+  noop,
   registerScopeCleanup,
   runUntracked,
 } from './scope.ts';
-import type { CleanupFn, ReactiveScope } from './types.ts';
+import type { CleanupFn, ReactiveScope, Unsubscribe } from './types.ts';
 
 export interface Owner {
   readonly scope: ReactiveScope;
@@ -155,6 +156,42 @@ export function runWithOwner<T>(owner: Owner | undefined, fn: () => T): T {
   } finally {
     sc._owner = prevO;
     _activeOwnerScope = prevA;
+  }
+}
+
+export function execOwned(owner: OwnerNode, fn: () => CleanupFn | void): void {
+  runWithOwner(owner, () => {
+    try {
+      const ret = fn();
+      if (typeof ret === 'function') registerOwnerCleanup(owner, ret);
+    } catch (err) {
+      if (!dispatchOwnerError(owner, err)) throw err;
+    }
+  });
+}
+
+export function bindOwnedStop(scope: ScopeImpl, owner: OwnerNode, stop: Unsubscribe): Unsubscribe {
+  const dispose = (): void => {
+    disposeOwner(owner);
+  };
+  if (scope._disposed) {
+    stop();
+    dispose();
+    return noop;
+  }
+  const unreg = registerScopeCleanup(scope, dispose);
+  owner._od = () => {
+    unreg();
+    stop();
+  };
+  return dispose;
+}
+
+export function disposeSafe(fn: CleanupFn): void {
+  try {
+    fn();
+  } catch {
+    // Preserve original error.
   }
 }
 

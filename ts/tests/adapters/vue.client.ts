@@ -32,6 +32,10 @@ import {
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
+  atom,
+  batch,
+  computed,
+  disposeScope,
 } from '@zwire/core';
 import { dehydrate, hydratable, hydrate } from '@zwire/core/protocol';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
@@ -112,8 +116,8 @@ try {
   const sc1 = createScope();
   const sc2 = createScope();
   const ownerScope = shallowRef(sc1);
-  const firstCount = sc1.atom(1);
-  const nextCount = sc2.atom(2);
+  const firstCount = atom(1, { scope: sc1 });
+  const nextCount = atom(2, { scope: sc2 });
   let held!: ReturnType<typeof useOptimisticLayer>;
   const TransactionProbe = defineComponent({
     setup() {
@@ -177,8 +181,8 @@ try {
   assert.strictEqual(useScope(), defaultScope);
 
   // 2) useSignal: reactive updates, batch coalescing into one render, computed sources
-  const count = sc1.atom(1);
-  const doubled = sc1.computed(() => count.get() * 2);
+  const count = atom(1, { scope: sc1 });
+  const doubled = computed(() => count.get() * 2, { scope: sc1 });
   let signalRenders = 0;
   const signalView = mountInto({
     render: () =>
@@ -200,11 +204,11 @@ try {
   assert.strictEqual(signalView.el.textContent, '1/2');
   assert.strictEqual(subLinkCount(count), 2);
   const rendersBeforeBatch = signalRenders;
-  sc1.batch(() => {
+  batch(() => {
     count.set(2);
     count.set(3);
     count.set(4);
-  });
+  }, sc1);
   await nextTick();
   assert.strictEqual(signalView.el.textContent, '4/8');
   assert.strictEqual(signalRenders, rendersBeforeBatch + 1);
@@ -214,7 +218,7 @@ try {
 
   // 3) useSelector: custom equals skips unrelated updates and keeps the slice reference
   type ProfileState = { user: { name: string }; unrelated: number };
-  const profile = sc1.atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 });
+  const profile = atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 }, { scope: sc1 });
   const prefix = ref('');
   let selectorRenders = 0;
   const seenSlices: { name: string }[] = [];
@@ -258,8 +262,8 @@ try {
   assert.strictEqual(subLinkCount(profile), 0);
 
   // 4) Reactive sources: a ref / getter argument switches the subscription
-  const left = sc1.atom('left-1');
-  const right = sc1.atom('right-1');
+  const left = atom('left-1', { scope: sc1 });
+  const right = atom('right-1', { scope: sc1 });
   const active = ref<Atom<string>>(left);
   const sourceView = mountInto(
     defineComponent({
@@ -291,8 +295,8 @@ try {
   assert.strictEqual(subLinkCount(right), 0);
 
   // 5) useAtom: two-way ref (v-model contract), including function-valued atoms
-  const draft = sc1.atom('a');
-  const handler = sc1.atom<() => string>(first);
+  const draft = atom('a', { scope: sc1 });
+  const handler = atom<() => string>(first, { scope: sc1 });
   let model!: ReturnType<typeof useAtom<string>>;
   let handlerModel!: ReturnType<typeof useAtom<() => string>>;
   const modelView = mountInto(
@@ -343,7 +347,7 @@ try {
   assert.strictEqual(subLinkCount((deepStore as unknown as { _dep: unknown })._dep), 0);
 
   // 7) Standalone effectScope usage (composables / stores outside components)
-  const standalone = sc1.atom(10);
+  const standalone = atom(10, { scope: sc1 });
   const seen: number[] = [];
   const es = effectScope();
   es.run(() => {
@@ -360,7 +364,7 @@ try {
   assert.strictEqual(subLinkCount(standalone), 0);
 
   // Plain `{ get }` signals (non-node sources) are bridged through an internal computed
-  const base = sc1.atom(2);
+  const base = atom(2, { scope: sc1 });
   const plain: ReadableSignal<number> = { get: () => base.get() * 100 };
   const plainScope = effectScope();
   const plainSeen: number[] = [];
@@ -421,7 +425,7 @@ try {
   // 9) Reactive ScopeProvider `:scope` swap, sync reactive source switch, and no orphan leaks
   const dynScope = ref<ReactiveScope>(sc1);
   const ssrScope = createScope({ mode: 'ssr' });
-  const scopedAtom = sc1.atom(1);
+  const scopedAtom = atom(1, { scope: sc1 });
   const dynProviderView = mountInto(
     defineComponent({
       setup() {
@@ -451,8 +455,8 @@ try {
   assert.strictEqual(subLinkCount(scopedAtom), 0);
 
   // Sync source switch catches immediate synchronous write before microtask flush
-  const sigA = sc1.atom('a0');
-  const sigB = sc1.atom('b0');
+  const sigA = atom('a0', { scope: sc1 });
+  const sigB = atom('b0', { scope: sc1 });
   const curSig = ref<Atom<string>>(sigA);
   const syncSwitchView = mountInto(
     defineComponent({
@@ -472,7 +476,7 @@ try {
   assert.strictEqual(subLinkCount(sigB), 0);
 
   // Outside any effect scope a composable could never update, so it reports the misuse
-  const orphanAtom = sc1.atom(42);
+  const orphanAtom = atom(42, { scope: sc1 });
   assert.throws(
     () => useSignal(orphanAtom, { scope: sc1 }),
     /\[@zwire\/vue\] useSignal\(\) must be called inside setup\(\) or an effect scope/,
@@ -518,12 +522,12 @@ try {
     assert.strictEqual(renders, baseRenders + 1);
     assert.ok(selCalls > baseSelCalls);
     fView.unmount();
-    fScope.dispose();
+    disposeScope(fScope);
   }
 
   // ScopeProvider / provideScope() without a scope, useScoped, option objects, misuse errors
   {
-    const scopedModel = scoped((scope) => ({ scope, n: scope.atom(1) }));
+    const scopedModel = scoped((scope) => ({ scope, n: atom(1, { scope: scope }) }));
     const scopesSeen: ReactiveScope[] = [];
     const ModelView = defineComponent({
       props: ['override'],
@@ -570,7 +574,7 @@ try {
     assert.strictEqual(scopesSeen.at(-2), outer);
     assert.strictEqual(scopesSeen.at(-1), provided);
     assert.notStrictEqual(provided, parent);
-    parent.dispose();
+    disposeScope(parent);
     assert.strictEqual(provided!.disposed, true, 'disposing the enclosing scope cascades');
     assert.strictEqual(scopesSeen.at(-3)!.disposed, true);
     nestedView.unmount();
@@ -578,7 +582,7 @@ try {
       () => effectScope().run(() => provideScope(parent)),
       /\[@zwire\/vue\] provideScope\(\) received a disposed scope/,
     );
-    outer.dispose();
+    disposeScope(outer);
   }
 
   // Collections, resources and hydration through the mirror subpaths
@@ -637,7 +641,7 @@ try {
         flowView.unmount();
       },
     });
-    flow.scope.dispose();
+    disposeScope(flow.scope);
 
     // A later snapshot is applied when the source changes; the same object never twice
     const hydScope = createScope();
@@ -660,7 +664,7 @@ try {
     await nextTick();
     assert.strictEqual(hydView.el.textContent, 'two');
     hydView.unmount();
-    hydScope.dispose();
+    disposeScope(hydScope);
     assert.throws(() => useHydrate(firstState), /\[@zwire\/vue\] useHydrate\(\) must be called/);
     assert.throws(
       () => useCollectionRange(flow.orders, 0, 1),

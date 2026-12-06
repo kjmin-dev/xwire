@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { testCollectionAtomicity } from './collection_atomicity.test.ts';
-import { createScope } from '../packages/core/src/index.ts';
+import { createScope, batch, computed } from '../packages/core/src/index.ts';
 import {
   createQueryCollection,
   createTransactionalCollection,
@@ -35,7 +35,7 @@ export function testCollectionQueries(): void {
   const indexed = col.indexedSizeSignal;
   const item = col.getSignal(400);
   const has = col.hasSignal(400);
-  scope.batch(() => {
+  batch(() => {
     col.upsert({ id: 400, rank: -1 });
     assert.ok(has.get());
     assert.equal(item.get()?.rank, -1);
@@ -43,7 +43,7 @@ export function testCollectionQueries(): void {
     assert.equal(indexed.get(), 400);
     col.delete(399);
     assert.deepEqual(ids(view.get()), [397, 396]);
-  });
+  }, scope);
   assert.deepEqual(changes, [[397, 396]]);
   col.setFilter();
   col.setCompare((a, b) => b.rank - a.rank);
@@ -75,10 +75,13 @@ export function testCollectionQueries(): void {
   });
   let k1Evals = 0;
   const k1Sig = fineCol.getSignal(1);
-  const k1Derived = scope.computed(() => {
-    k1Evals++;
-    return k1Sig.get()?.rank;
-  });
+  const k1Derived = computed(
+    () => {
+      k1Evals++;
+      return k1Sig.get()?.rank;
+    },
+    { scope: scope },
+  );
   const stopK1 = k1Derived.subscribe(() => {});
   assert.equal(k1Derived.get(), 1);
   assert.equal(k1Evals, 1);

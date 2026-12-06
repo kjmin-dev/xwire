@@ -99,20 +99,23 @@ function mulberry32(seed: number): () => number {
 // ---------------------------------------------------------------------------
 function test01BasicCore(): void {
   const scope = createScope();
-  const a = scope.atom(1);
-  const b = scope.atom(10);
+  const a = atom(1, { scope: scope });
+  const b = atom(10, { scope: scope });
   const prevSeen: (number | undefined)[] = [];
-  const sum = scope.computed<number>((prev) => {
-    prevSeen.push(prev);
-    return a.get() + b.get();
-  });
+  const sum = computed<number>(
+    (prev) => {
+      prevSeen.push(prev);
+      return a.get() + b.get();
+    },
+    { scope: scope },
+  );
 
   assert.strictEqual(a.get(), 1);
   assert.strictEqual(sum.get(), 11);
   assert.deepStrictEqual(prevSeen, [undefined]);
 
   const seen: number[] = [];
-  const unsub = scope.subscribe(sum, (v) => seen.push(v));
+  const unsub = subscribe(sum, (v) => seen.push(v), scope);
   assert.deepStrictEqual(seen, []); // subscribe does not fire eagerly
 
   a.set(2);
@@ -126,11 +129,11 @@ function test01BasicCore(): void {
   assert.deepStrictEqual(seen, [12, 15]);
 
   // batch coalesces and returns inner return value
-  const ret = scope.batch(() => {
+  const ret = batch(() => {
     a.set(10);
     b.set(20);
     return 'batch-result';
-  });
+  }, scope);
   assert.strictEqual(ret, 'batch-result');
   assert.strictEqual(sum.get(), 30);
   assert.deepStrictEqual(seen, [12, 15, 30]);
@@ -141,13 +144,16 @@ function test01BasicCore(): void {
   assert.deepStrictEqual(seen, [12, 15, 30]);
 
   // untracked read does not create dependency
-  const u = scope.atom(1);
+  const u = atom(1, { scope: scope });
   let uRuns = 0;
-  const cu = scope.computed(() => {
-    uRuns++;
-    return a.get() + scope.untracked(() => u.get());
-  });
-  const unsubU = scope.subscribe(cu, noop);
+  const cu = computed(
+    () => {
+      uRuns++;
+      return a.get() + untracked(() => u.get(), scope);
+    },
+    { scope: scope },
+  );
+  const unsubU = subscribe(cu, noop, scope);
   assert.strictEqual(cu.get(), 101);
   assert.strictEqual(uRuns, 1);
   u.set(999);
@@ -156,7 +162,7 @@ function test01BasicCore(): void {
   unsubU();
 
   // Each removal handle owns one registration, even for identical callbacks.
-  const hooks = scope.atom(0);
+  const hooks = atom(0, { scope: scope });
   const order: number[] = [];
   const record = (): void => {
     order.push(1);
@@ -178,21 +184,23 @@ function test01BasicCore(): void {
 
   let starts = 0;
   let stops = 0;
-  const resource = scope.atom(1, {
+  const resource = atom(1, {
     onWatched: () => {
       starts++;
       return () => {
         stops++;
       };
     },
+    scope: scope,
   });
   let fail = true;
-  const flaky = scope.atom(2, {
+  const flaky = atom(2, {
     onWatched: () => {
       if (fail) throw new Error('startup');
     },
+    scope: scope,
   });
-  const watchedSum = scope.computed(() => resource.get() + flaky.get());
+  const watchedSum = computed(() => resource.get() + flaky.get(), { scope: scope });
   const badCleanup = onWatched(watchedSum, () => () => {
     throw new Error('cleanup failed');
   });
@@ -212,7 +220,7 @@ function test01BasicCore(): void {
 
   // onWatched (with cleanup) and onUnwatched lifecycle hooks
   const lifecycle: string[] = [];
-  const hAtom = scope.atom(0);
+  const hAtom = atom(0, { scope: scope });
   const rmW = onWatched(hAtom, () => {
     lifecycle.push('watched');
     return () => lifecycle.push('cleanup');
@@ -241,7 +249,7 @@ function test01BasicCore(): void {
     f2Calls++;
     return 99;
   };
-  const fnAtom = scope.atom<() => number>(f1);
+  const fnAtom = atom<() => number>(f1, { scope });
   assert.strictEqual(fnAtom.get(), f1);
   fnAtom.setValue(f2);
   assert.strictEqual(f1Calls, 0);
@@ -281,19 +289,22 @@ function test02DeepDiamondGlitchFree(): void {
   const scope = createScope();
 
   // Classic 4-node diamond
-  const root = scope.atom(1);
-  const left = scope.computed(() => root.get() * 2);
-  const right = scope.computed(() => root.get() * 3);
+  const root = atom(1, { scope: scope });
+  const left = computed(() => root.get() * 2, { scope: scope });
+  const right = computed(() => root.get() * 3, { scope: scope });
   let joinRuns = 0;
-  const join = scope.computed(() => {
-    joinRuns++;
-    const l = left.get();
-    const r = right.get();
-    assert.strictEqual(l * 3, r * 2, 'glitch observed in 4-node diamond');
-    return l + r;
-  });
+  const join = computed(
+    () => {
+      joinRuns++;
+      const l = left.get();
+      const r = right.get();
+      assert.strictEqual(l * 3, r * 2, 'glitch observed in 4-node diamond');
+      return l + r;
+    },
+    { scope: scope },
+  );
   const seen4: number[] = [];
-  const unsub4 = scope.subscribe(join, (v) => seen4.push(v));
+  const unsub4 = subscribe(join, (v) => seen4.push(v), scope);
   assert.strictEqual(join.get(), 5);
   assert.strictEqual(joinRuns, 1);
 
@@ -304,37 +315,46 @@ function test02DeepDiamondGlitchFree(): void {
   unsub4();
 
   // Deep 50-layer diamond
-  const dRoot = scope.atom(1);
-  let curL: Computed<number> = scope.computed(() => dRoot.get() + 1);
-  let curR: Computed<number> = scope.computed(() => dRoot.get() + 1);
+  const dRoot = atom(1, { scope: scope });
+  let curL: Computed<number> = computed(() => dRoot.get() + 1, { scope: scope });
+  let curR: Computed<number> = computed(() => dRoot.get() + 1, { scope: scope });
   for (let i = 0; i < 49; i++) {
     const pL = curL;
     const pR = curR;
-    const nextL = scope.computed(() => {
-      const lv = pL.get();
-      const rv = pR.get();
-      assert.strictEqual(lv, rv, `glitch at layer ${i}L`);
-      return lv + 1;
-    });
-    const nextR = scope.computed(() => {
-      const lv = pL.get();
-      const rv = pR.get();
-      assert.strictEqual(lv, rv, `glitch at layer ${i}R`);
-      return rv + 1;
-    });
+    const nextL = computed(
+      () => {
+        const lv = pL.get();
+        const rv = pR.get();
+        assert.strictEqual(lv, rv, `glitch at layer ${i}L`);
+        return lv + 1;
+      },
+      { scope: scope },
+    );
+    const nextR = computed(
+      () => {
+        const lv = pL.get();
+        const rv = pR.get();
+        assert.strictEqual(lv, rv, `glitch at layer ${i}R`);
+        return rv + 1;
+      },
+      { scope: scope },
+    );
     curL = nextL;
     curR = nextR;
   }
   let leafRuns = 0;
-  const leaf = scope.computed(() => {
-    leafRuns++;
-    const lv = curL.get();
-    const rv = curR.get();
-    assert.strictEqual(lv, rv, 'glitch at leaf');
-    return lv + rv;
-  });
+  const leaf = computed(
+    () => {
+      leafRuns++;
+      const lv = curL.get();
+      const rv = curR.get();
+      assert.strictEqual(lv, rv, 'glitch at leaf');
+      return lv + rv;
+    },
+    { scope: scope },
+  );
   const leafSeen: number[] = [];
-  const unsubDeep = scope.subscribe(leaf, (v) => leafSeen.push(v));
+  const unsubDeep = subscribe(leaf, (v) => leafSeen.push(v), scope);
   assert.strictEqual(leaf.get(), 102); // (1 + 50) * 2
   assert.strictEqual(leafRuns, 1);
 
@@ -350,26 +370,35 @@ function test02DeepDiamondGlitchFree(): void {
 // ---------------------------------------------------------------------------
 function test03EarlyCutoffAndMidBatchPull(): void {
   const scope = createScope();
-  const a = scope.atom(1);
+  const a = atom(1, { scope: scope });
   let parityRuns = 0;
   let midRuns = 0;
   let leafRuns = 0;
 
-  const parity = scope.computed(() => {
-    parityRuns++;
-    return a.get() & 1;
-  });
-  const mid = scope.computed(() => {
-    midRuns++;
-    return parity.get() * 10;
-  });
-  const leaf = scope.computed(() => {
-    leafRuns++;
-    return mid.get() + 1;
-  });
+  const parity = computed(
+    () => {
+      parityRuns++;
+      return a.get() & 1;
+    },
+    { scope: scope },
+  );
+  const mid = computed(
+    () => {
+      midRuns++;
+      return parity.get() * 10;
+    },
+    { scope: scope },
+  );
+  const leaf = computed(
+    () => {
+      leafRuns++;
+      return mid.get() + 1;
+    },
+    { scope: scope },
+  );
 
   const seen: number[] = [];
-  const unsub = scope.subscribe(leaf, (v) => seen.push(v));
+  const unsub = subscribe(leaf, (v) => seen.push(v), scope);
   assert.strictEqual(leaf.get(), 11);
   assert.deepStrictEqual([parityRuns, midRuns, leafRuns], [1, 1, 1]);
 
@@ -386,42 +415,42 @@ function test03EarlyCutoffAndMidBatchPull(): void {
   unsub();
 
   // Mid-batch sync pull before watcher flush (0 swallowed updates)
-  const x = scope.atom(1);
-  const y = scope.computed(() => x.get() * 2);
-  const z = scope.computed(() => y.get() + 1);
+  const x = atom(1, { scope: scope });
+  const y = computed(() => x.get() * 2, { scope: scope });
+  const z = computed(() => y.get() + 1, { scope: scope });
   const zSeen: number[] = [];
-  const unsubZ = scope.subscribe(z, (v) => zSeen.push(v));
+  const unsubZ = subscribe(z, (v) => zSeen.push(v), scope);
 
   // Case A: pull leaf mid-batch
-  scope.batch(() => {
+  batch(() => {
     x.set(2);
     assert.strictEqual(z.get(), 5);
     assert.deepStrictEqual(zSeen, []); // watcher has not flushed yet
-  });
+  }, scope);
   assert.deepStrictEqual(zSeen, [5]); // 0 swallowed updates
 
   // Case B: pull intermediate node mid-batch
-  scope.batch(() => {
+  batch(() => {
     x.set(3);
     assert.strictEqual(y.get(), 6);
     assert.deepStrictEqual(zSeen, [5]);
-  });
+  }, scope);
   assert.deepStrictEqual(zSeen, [5, 7]);
 
   // Case C: write -> mid-batch pull -> second write inside same batch
-  scope.batch(() => {
+  batch(() => {
     x.set(4);
     assert.strictEqual(z.get(), 9);
     x.set(5);
-  });
+  }, scope);
   assert.deepStrictEqual(zSeen, [5, 7, 11]);
 
   // Case D: write -> mid-batch pull -> revert back to pre-batch value
-  scope.batch(() => {
+  batch(() => {
     x.set(99);
     assert.strictEqual(y.get(), 198);
     x.set(5);
-  });
+  }, scope);
   assert.deepStrictEqual(zSeen, [5, 7, 11]); // unchanged net value
   assert.strictEqual(z.get(), 11);
   unsubZ();
@@ -432,17 +461,20 @@ function test03EarlyCutoffAndMidBatchPull(): void {
 // ---------------------------------------------------------------------------
 function test04DynamicBranchSwitching(): void {
   const scope = createScope();
-  const cond = scope.atom(true);
-  const a = scope.atom(1);
-  const b = scope.atom(100);
+  const cond = atom(true, { scope: scope });
+  const a = atom(1, { scope: scope });
+  const b = atom(100, { scope: scope });
   let runs = 0;
-  const branch = scope.computed(() => {
-    runs++;
-    return cond.get() ? a.get() : b.get();
-  });
+  const branch = computed(
+    () => {
+      runs++;
+      return cond.get() ? a.get() : b.get();
+    },
+    { scope: scope },
+  );
 
   const seen: number[] = [];
-  const unsub = scope.subscribe(branch, (v) => seen.push(v));
+  const unsub = subscribe(branch, (v) => seen.push(v), scope);
   assert.strictEqual(branch.get(), 1);
   assert.strictEqual(runs, 1);
   assert.strictEqual(subLinkCount(a), 1);
@@ -488,9 +520,9 @@ function test04DynamicBranchSwitching(): void {
 function test05EdgeValuesAndCustomEquals(): void {
   for (const watched of [false, true]) {
     const sc = createScope();
-    const input = sc.atom(1);
+    const input = atom(1, { scope: sc });
     let fail = false;
-    const result = sc.computed(() => input.get() * 2, {
+    const result = computed(() => input.get() * 2, {
       equals: (a, b) => {
         if (fail) {
           fail = false;
@@ -498,6 +530,7 @@ function test05EdgeValuesAndCustomEquals(): void {
         }
         return a === b;
       },
+      scope: sc,
     });
     assert.strictEqual(result.get(), 2);
     const stop = watched ? result.subscribe(noop) : noop;
@@ -515,9 +548,9 @@ function test05EdgeValuesAndCustomEquals(): void {
   const scope = createScope();
 
   // set(undefined)
-  const undefAtom = scope.atom<number | undefined>(1);
+  const undefAtom = atom<number | undefined>(1, { scope: scope });
   const undefSeen: (number | undefined)[] = [];
-  const u1 = scope.subscribe(undefAtom, (v) => undefSeen.push(v));
+  const u1 = subscribe(undefAtom, (v) => undefSeen.push(v), scope);
   undefAtom.set(undefined);
   undefAtom.set(undefined); // duplicate undefined ignored
   assert.strictEqual(undefAtom.get(), undefined);
@@ -527,9 +560,9 @@ function test05EdgeValuesAndCustomEquals(): void {
   u1();
 
   // NaN (Object.is(NaN, NaN) === true)
-  const nanAtom = scope.atom<number>(Number.NaN);
+  const nanAtom = atom<number>(Number.NaN, { scope: scope });
   const nanSeen: number[] = [];
-  const u2 = scope.subscribe(nanAtom, (v) => nanSeen.push(v));
+  const u2 = subscribe(nanAtom, (v) => nanSeen.push(v), scope);
   nanAtom.set(Number.NaN);
   assert.strictEqual(nanSeen.length, 0);
   nanAtom.set(1);
@@ -541,9 +574,9 @@ function test05EdgeValuesAndCustomEquals(): void {
   u2();
 
   // -0 vs +0 (Object.is(+0, -0) === false)
-  const zeroAtom = scope.atom(0);
+  const zeroAtom = atom(0, { scope: scope });
   const zeroSeen: number[] = [];
-  const u3 = scope.subscribe(zeroAtom, (v) => zeroSeen.push(v));
+  const u3 = subscribe(zeroAtom, (v) => zeroSeen.push(v), scope);
   zeroAtom.set(-0);
   zeroAtom.set(-0);
   zeroAtom.set(0);
@@ -553,21 +586,22 @@ function test05EdgeValuesAndCustomEquals(): void {
   u3();
 
   // Custom equals on atom and computed
-  const epsAtom = scope.atom(1.0, { equals: (x, y) => Math.abs(x - y) < 0.5 });
+  const epsAtom = atom(1.0, { equals: (x, y) => Math.abs(x - y) < 0.5, scope: scope });
   const epsSeen: number[] = [];
-  const u4 = scope.subscribe(epsAtom, (v) => epsSeen.push(v));
+  const u4 = subscribe(epsAtom, (v) => epsSeen.push(v), scope);
   epsAtom.set(1.2); // equal under epsilon
   assert.deepStrictEqual(epsSeen, []);
   epsAtom.set(2.0); // unequal
   assert.deepStrictEqual(epsSeen, [2.0]);
   u4();
 
-  const src = scope.atom({ id: 1, tag: 'a' });
-  const idComp = scope.computed(() => ({ id: src.get().id, tag: src.get().tag }), {
+  const src = atom({ id: 1, tag: 'a' }, { scope: scope });
+  const idComp = computed(() => ({ id: src.get().id, tag: src.get().tag }), {
     equals: (x, y) => x.id === y.id,
+    scope: scope,
   });
   const idSeen: { id: number; tag: string }[] = [];
-  const u5 = scope.subscribe(idComp, (v) => idSeen.push(v));
+  const u5 = subscribe(idComp, (v) => idSeen.push(v), scope);
   src.set({ id: 1, tag: 'b' }); // same id -> suppressed
   assert.deepStrictEqual(idSeen, []);
   src.set({ id: 2, tag: 'c' }); // different id -> notified
@@ -582,11 +616,13 @@ function test06CycleDetectionAndRecovery(): void {
   const scope = createScope();
 
   // Unwatched cycle + recovery
-  const cyclic = scope.atom(true);
-  const baseVal = scope.atom(10);
+  const cyclic = atom(true, { scope: scope });
+  const baseVal = atom(10, { scope: scope });
   let b!: Computed<number>;
-  const a: Computed<number> = scope.computed(() => (cyclic.get() ? b.get() + 1 : baseVal.get()));
-  b = scope.computed(() => a.get() + 1);
+  const a: Computed<number> = computed(() => (cyclic.get() ? b.get() + 1 : baseVal.get()), {
+    scope: scope,
+  });
+  b = computed(() => a.get() + 1, { scope: scope });
 
   assert.throws(() => a.get(), /Cycle/);
   assert.throws(() => b.get(), /Cycle/);
@@ -597,7 +633,7 @@ function test06CycleDetectionAndRecovery(): void {
 
   // Watched cycle + recovery
   const seen: number[] = [];
-  const unsub = scope.subscribe(b, (v) => seen.push(v));
+  const unsub = subscribe(b, (v) => seen.push(v), scope);
   assert.throws(() => cyclic.set(true), /Cycle/);
   assert.strictEqual((scope as ScopeImpl)._batchDepth, 0);
 
@@ -616,17 +652,21 @@ function test06CycleDetectionAndRecovery(): void {
 // ---------------------------------------------------------------------------
 function test07ExceptionSafeFlushRecovery(): void {
   const scope = createScope();
-  const a = scope.atom(0);
+  const a = atom(0, { scope: scope });
   const seen1: number[] = [];
   const seen2: number[] = [];
   const seen3: number[] = [];
 
-  const u1 = scope.subscribe(a, (v) => seen1.push(v));
-  const u2 = scope.subscribe(a, (v) => {
-    if (v === 1) throw new Error('listener-boom');
-    seen2.push(v);
-  });
-  const u3 = scope.subscribe(a, (v) => seen3.push(v));
+  const u1 = subscribe(a, (v) => seen1.push(v), scope);
+  const u2 = subscribe(
+    a,
+    (v) => {
+      if (v === 1) throw new Error('listener-boom');
+      seen2.push(v);
+    },
+    scope,
+  );
+  const u3 = subscribe(a, (v) => seen3.push(v), scope);
 
   assert.throws(() => a.set(1), /listener-boom/);
   // Sibling L3 must NOT be skipped, and queue / batchDepth must remain unpoisoned
@@ -643,10 +683,10 @@ function test07ExceptionSafeFlushRecovery(): void {
 
   // Exception thrown directly inside batch() still restores batchDepth & flushes cleanly
   assert.throws(() => {
-    scope.batch(() => {
+    batch(() => {
       a.set(3);
       throw new Error('batch-boom');
-    });
+    }, scope);
   }, /batch-boom/);
   assert.strictEqual((scope as ScopeImpl)._batchDepth, 0);
   assert.deepStrictEqual(seen1, [1, 2, 3]);
@@ -670,12 +710,16 @@ async function runSsrRequest(reqId: number): Promise<Record<string, unknown>> {
   assert.strictEqual(ssrScope.mode, 'ssr');
   const user = hydratable('user', `init-${reqId}`, { scope: ssrScope });
   const count = hydratable('count', reqId * 10, { scope: ssrScope });
-  const summary = ssrScope.computed(() => `${user.get()}:${count.get()}`);
+  const summary = computed(() => `${user.get()}:${count.get()}`, { scope: ssrScope });
 
   let effectFired = 0;
-  const unsub = ssrScope.subscribe(summary, () => {
-    effectFired++;
-  });
+  const unsub = subscribe(
+    summary,
+    () => {
+      effectFired++;
+    },
+    ssrScope,
+  );
 
   await new Promise((r) => setTimeout(r, (3 - reqId) * 2));
   user.set(`req-${reqId}`);
@@ -700,7 +744,7 @@ async function test08SsrIsolationAndHydration(): Promise<void> {
   const sc = createScope();
   const early = hydratable('early', 'E0', { scope: sc });
   const earlySeen: string[] = [];
-  const unsubEarly = sc.subscribe(early, (v) => earlySeen.push(v));
+  const unsubEarly = subscribe(early, (v) => earlySeen.push(v), sc);
 
   hydrate(sc, { early: 'E1', late: 'L1', attached: 'A1' });
   assert.strictEqual(early.get(), 'E1');
@@ -719,7 +763,7 @@ async function test08SsrIsolationAndHydration(): Promise<void> {
   assert.strictEqual(scImpl._hydrated?.has('attached'), true);
 
   // Existing atom attached via hydratable(atom, key) consumes last pending key & clears Map
-  const attached = sc.atom('A0');
+  const attached = atom('A0', { scope: sc });
   hydratable(attached, 'attached');
   assert.strictEqual(attached.get(), 'A1');
   assert.strictEqual(scImpl._hydrated, undefined);
@@ -758,10 +802,10 @@ function allocate3HopChains(
   for (let i = 0; i < batchSize; i++) {
     const tok1 = { i };
     const tok3 = { i };
-    const c1 = scope.computed(() => live.get() + tok1.i);
-    const c2 = scope.computed(() => c1.get() * 2);
-    const c3 = scope.computed(() => c2.get() + tok3.i);
-    const unsub = scope.subscribe(c3, noop);
+    const c1 = computed(() => live.get() + tok1.i, { scope: scope });
+    const c2 = computed(() => c1.get() * 2, { scope: scope });
+    const c3 = computed(() => c2.get() + tok3.i, { scope: scope });
+    const unsub = subscribe(c3, noop, scope);
     assert.strictEqual(c3.get(), (1 + i) * 2 + i);
     unsub();
     refs1.push(new WeakRef(tok1));
@@ -772,7 +816,7 @@ function allocate3HopChains(
 
 async function test09Gate10ComputedChainUnsubGC(): Promise<void> {
   const scope = createScope();
-  const live = scope.atom(1);
+  const live = atom(1, { scope: scope });
   const BATCH = 64;
 
   const { refs1, refs3 } = allocate3HopChains(scope, live, BATCH);
@@ -812,7 +856,7 @@ function allocateUnwatchedComputeds(
   const refs: WeakRef<{ i: number }>[] = [];
   for (let i = 0; i < batchSize; i++) {
     const tok = { i };
-    const c = scope.computed(() => live.get() * 3 + tok.i);
+    const c = computed(() => live.get() * 3 + tok.i, { scope: scope });
     assert.strictEqual(c.get(), 30 + i);
     refs.push(new WeakRef(tok));
   }
@@ -821,18 +865,21 @@ function allocateUnwatchedComputeds(
 
 async function test10Gate11UnwatchedComputedGC(): Promise<void> {
   const scope = createScope();
-  const live = scope.atom(10);
-  const unrelated = scope.atom(0);
+  const live = atom(10, { scope: scope });
+  const unrelated = atom(0, { scope: scope });
   const BATCH = 64;
 
   const refs = allocateUnwatchedComputeds(scope, live, BATCH);
   assert.strictEqual(subLinkCount(live), 0, 'unwatched computeds must attach 0 subs on root atom');
 
   let keptRuns = 0;
-  const kept = scope.computed(() => {
-    keptRuns++;
-    return live.get() * 5;
-  });
+  const kept = computed(
+    () => {
+      keptRuns++;
+      return live.get() * 5;
+    },
+    { scope: scope },
+  );
   assert.strictEqual(kept.get(), 50);
   assert.strictEqual(keptRuns, 1);
 
@@ -869,15 +916,18 @@ async function test10Gate11UnwatchedComputedGC(): Promise<void> {
 // ---------------------------------------------------------------------------
 function test11Gate12ZeroDuplicateLinks(): void {
   const scope = createScope();
-  const a = scope.atom(1);
-  const c2 = scope.computed(() => a.get() * 10);
+  const a = atom(1, { scope: scope });
+  const c2 = computed(() => a.get() * 10, { scope: scope });
   let c1Runs = 0;
-  const c1 = scope.computed(() => {
-    c1Runs++;
-    return a.get() + c2.get() + a.get();
-  });
+  const c1 = computed(
+    () => {
+      c1Runs++;
+      return a.get() + c2.get() + a.get();
+    },
+    { scope: scope },
+  );
 
-  const u1 = scope.subscribe(c1, noop);
+  const u1 = subscribe(c1, noop, scope);
   assert.strictEqual(c1.get(), 12);
   assert.strictEqual(c1Runs, 1);
   assert.strictEqual(depLinkCount(c1), 2);
@@ -891,10 +941,14 @@ function test11Gate12ZeroDuplicateLinks(): void {
   u1();
 
   // 20-item fan-in loop
-  const aLoop = scope.atom(1);
-  const items = Array.from({ length: 20 }, (_, i) => scope.computed(() => aLoop.get() + i));
-  const cLoop = scope.computed(() => items.reduce((acc, it) => acc + aLoop.get() + it.get(), 0));
-  const uLoop = scope.subscribe(cLoop, noop);
+  const aLoop = atom(1, { scope: scope });
+  const items = Array.from({ length: 20 }, (_, i) =>
+    computed(() => aLoop.get() + i, { scope: scope }),
+  );
+  const cLoop = computed(() => items.reduce((acc, it) => acc + aLoop.get() + it.get(), 0), {
+    scope: scope,
+  });
+  const uLoop = subscribe(cLoop, noop, scope);
   // sum_{i=0..19} (1 + (1 + i)) = 40 + 190 = 230
   assert.strictEqual(cLoop.get(), 230);
   assert.strictEqual(depLinkCount(cLoop), 21);
@@ -908,13 +962,16 @@ function test11Gate12ZeroDuplicateLinks(): void {
   uLoop();
 
   // Dynamic branch drop removes all links cleanly
-  const cond = scope.atom(true);
+  const cond = atom(true, { scope: scope });
   let dynRuns = 0;
-  const cDyn = scope.computed(() => {
-    dynRuns++;
-    return cond.get() ? a.get() + c2.get() + a.get() : 0;
-  });
-  const uDyn = scope.subscribe(cDyn, noop);
+  const cDyn = computed(
+    () => {
+      dynRuns++;
+      return cond.get() ? a.get() + c2.get() + a.get() : 0;
+    },
+    { scope: scope },
+  );
+  const uDyn = subscribe(cDyn, noop, scope);
   assert.strictEqual(cDyn.get(), 24);
   assert.strictEqual(dynRuns, 1);
   cond.set(false);
@@ -1028,16 +1085,19 @@ function test12Gate13ObjectStoreImmutabilityAndFieldOptimistic(): void {
 async function test13Gate14OpticsFocusAndAtomMapEviction(): Promise<void> {
   const scope = createScope();
   const initialMeta = { version: 1 };
-  const root = scope.atom({
-    user: { profile: { name: 'Ada', age: 30 } },
-    meta: initialMeta,
-  });
+  const root = atom(
+    {
+      user: { profile: { name: 'Ada', age: 30 } },
+      meta: initialMeta,
+    },
+    { scope: scope },
+  );
 
   const nameLens = focus(root, 'user', 'profile', 'name');
   assert.strictEqual(nameLens.get(), 'Ada');
 
   const seen: string[] = [];
-  const unsub = scope.subscribe(nameLens, (v) => seen.push(v));
+  const unsub = subscribe(nameLens, (v) => seen.push(v), scope);
 
   // Direct write through focused lens
   nameLens.set('Grace');
@@ -1319,7 +1379,7 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
   const scope = createScope();
 
   // 1) OptimisticLayer: L1 + L2 rebase + L1.revert + zero-flicker L2.settle
-  const count = scope.atom(10);
+  const count = atom(10, { scope: scope });
   const l1 = createOptimisticLayer(scope);
   l1.update(count, (n) => n + 5);
   assert.strictEqual(count.get(), 15);
@@ -1340,7 +1400,7 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
 
   // Zero-flicker L2.settle
   let countFires = 0;
-  const uCount = scope.subscribe(count, () => countFires++);
+  const uCount = subscribe(count, () => countFires++, scope);
   l2.settle(() => {
     count.set(40);
   });
@@ -1350,10 +1410,10 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
   uCount();
 
   // 2) Atomic rollback when settle() throws
-  const txA = scope.atom(1);
-  const txB = scope.atom(100);
+  const txA = atom(1, { scope: scope });
+  const txB = atom(100, { scope: scope });
   let bFires = 0;
-  const uTxB = scope.subscribe(txB, () => bFires++);
+  const uTxB = subscribe(txB, () => bFires++, scope);
   const lFail = createOptimisticLayer(scope);
   lFail.update(txA, (v) => v + 10);
   assert.strictEqual(txA.get(), 11);
@@ -1373,7 +1433,7 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
   uTxB();
 
   // 3) runOptimistic AbortSignal cleanup (mid-flight abort, pre-aborted, post-settle abort immunity)
-  const item = scope.atom('idle');
+  const item = atom('idle', { scope: scope });
 
   // Pre-aborted signal rejects without running fn
   const preAc = new AbortController();
@@ -1433,9 +1493,9 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
   assert.strictEqual(item.get(), 'saved');
 
   // 4) createDraft STM verifyReads conflict & isolation
-  const da = scope.atom(10);
-  const db = scope.atom(20);
-  const dsum = scope.computed(() => da.get() + db.get());
+  const da = atom(10, { scope: scope });
+  const db = atom(20, { scope: scope });
+  const dsum = computed(() => da.get() + db.get(), { scope: scope });
 
   const d1 = createDraft(scope);
   d1.set(da, 15);
@@ -1505,8 +1565,8 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
   });
 
   const top25 = col.topK(25);
-  const leaderWatched = scope.computed(() => col.topK(25).get()[0]);
-  const leaderUnwatched = scope.computed(() => col.topK(25).get()[0]);
+  const leaderWatched = computed(() => col.topK(25).get()[0], { scope: scope });
+  const leaderUnwatched = computed(() => col.topK(25).get()[0], { scope: scope });
   const topHigh = col.topK(10, { filter: (r) => r.score >= 60 });
 
   let lastTop25: readonly Row[] = top25.get();
@@ -1623,7 +1683,7 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
       col.upsertMany(rows);
     } else {
       // batched mixed mutations (including mid-batch topK pull)
-      scope.batch(() => {
+      batch(() => {
         for (let j = 0; j < 4; j++) {
           const id = Math.floor(rng() * MAX_ID);
           if (j === 2) {
@@ -1644,7 +1704,7 @@ async function test16Gate16bTransactionsAndCollectionFuzz(): Promise<void> {
             assert.strictEqual(col.delete(id), existed);
           }
         }
-      });
+      }, scope);
     }
 
     assertCollectionMatches(step);

@@ -1,12 +1,16 @@
 import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
+  ComputedNode,
   ScopeImpl,
+  createAtom,
   defineProp,
   emitAtom,
   ensureAtomExt,
   propagate,
   resolveScope,
+  runBatch,
+  runUntracked,
   type DraftStoreTarget,
 } from '../core/internal.ts';
 import type { Atom, EqualityFn, ReactiveScope, Subscriber, Unsubscribe } from '../core/types.ts';
@@ -132,7 +136,7 @@ function ensureKeyAtom<T extends Record<string, any>>(
   if (hit !== undefined) return hit;
   const i = s._ks.length;
   let atom!: AtomNode<any>;
-  atom = s._sc.atom((s._d as any)[key], {
+  atom = createAtom(s._sc, (s._d as any)[key], {
     onUnwatched: () => {
       pruneKey(s, key, atom);
     },
@@ -161,7 +165,7 @@ function finishStoreWrite<T extends Record<string, any>>(
 ): void {
   const onSW = s._sc._inst?.onStoreWrite;
   if (onSW !== undefined) {
-    s._sc.batch(() => {
+    runBatch(s._sc, () => {
       bumpRoot(s);
       onSW(s, prevSnap, readCommittedSnapshot(s));
     });
@@ -251,7 +255,7 @@ function writeStoreKey<T extends Record<string, any>>(
     return;
   }
   if (isDel || s._rv._subs !== undefined || onSW !== undefined || atom._ext !== undefined) {
-    s._sc.batch(() => commitKeyAtom(s, k, atom, value, isDel, prevSnap));
+    runBatch(s._sc, () => commitKeyAtom(s, k, atom, value, isDel, prevSnap));
   } else {
     commitKeyAtom(s, k, atom, value, isDel, prevSnap);
   }
@@ -348,7 +352,7 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
     return;
   }
 
-  s._sc.batch(() => {
+  runBatch(s._sc, () => {
     s._sy = true;
     try {
       for (let i = s._ks.length - 1; i >= 0; i--) {
@@ -413,7 +417,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
     this._sc = sc;
     this._d = initial;
     this._sh = true;
-    this._rv = sc.atom(0);
+    this._rv = createAtom(sc, 0);
     this._cv = 0;
     this._ks = [];
     this._as = [];
@@ -449,7 +453,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
   }
 
   peek(): T {
-    return this._sc.untracked(() => this.get());
+    return runUntracked(this._sc, () => this.get());
   }
 
   get(): T {
@@ -521,7 +525,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
     options?: SubscribeFieldOptions<R>,
   ): Unsubscribe {
     const px = getSelectorProxy(this);
-    const comp = this._sc.computed(() => selector(px), { equals: options?.equals });
+    const comp = new ComputedNode(this._sc, () => selector(px), { equals: options?.equals });
     return comp.subscribe(listener);
   }
 

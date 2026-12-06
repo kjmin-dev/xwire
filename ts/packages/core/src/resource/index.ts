@@ -1,4 +1,11 @@
-import { isNotReady, registerScopeCleanup, resolveScope } from '../core/internal.ts';
+import { effect } from '../core/effect.ts';
+import {
+  createAtom,
+  isNotReady,
+  registerScopeCleanup,
+  resolveScope,
+  runUntracked,
+} from '../core/internal.ts';
 import type {
   ReactiveScope,
   ReadableSignal,
@@ -51,14 +58,15 @@ export function resource<T>(
       ? { value: options.initialValue as T }
       : undefined;
   const isLazy = options?.lazy === true;
-  const state = scope.atom<ResourceState<T>>(
+  const state = createAtom<ResourceState<T>>(
+    scope,
     isLazy
       ? previous
         ? { status: 'ready', value: previous.value }
         : { status: 'pending', promise: Promise.resolve() }
       : { status: 'disposed' },
   );
-  const reload = scope.atom(0);
+  const reload = createAtom(scope, 0);
   let cancel: Unsubscribe | undefined;
   let stop: Unsubscribe | undefined;
   let started = !isLazy;
@@ -84,7 +92,7 @@ export function resource<T>(
 
   function start(): void {
     reload.get();
-    if (cancel) scope.untracked(cancel);
+    if (cancel) runUntracked(scope, cancel);
     if (disposed) return;
     const controller = new AbortController();
     let wake!: () => void;
@@ -124,8 +132,8 @@ export function resource<T>(
     if (started || disposed) return;
     started = true;
     try {
-      if (scope.mode === 'ssr') scope.untracked(start);
-      else stop = scope.effect(start);
+      if (scope.mode === 'ssr') runUntracked(scope, start);
+      else stop = effect(start, { scope });
     } catch (error) {
       dispose();
       throw error;
@@ -138,8 +146,8 @@ export function resource<T>(
       activate();
       return;
     }
-    if (scope.mode === 'ssr') scope.untracked(start);
-    else if (stop === undefined) stop = scope.effect(start);
+    if (scope.mode === 'ssr') runUntracked(scope, start);
+    else if (stop === undefined) stop = effect(start, { scope });
     else reload.set((n) => n + 1);
   }
 
@@ -149,11 +157,11 @@ export function resource<T>(
     if (cancel) {
       const abort = cancel;
       cancel = undefined;
-      scope.untracked(abort);
+      runUntracked(scope, abort);
     }
     const value =
       typeof next === 'function'
-        ? scope.untracked(() => (next as (prev: T | undefined) => T)(previous?.value))
+        ? runUntracked(scope, () => (next as (prev: T | undefined) => T)(previous?.value))
         : next;
     previous = { value };
     state.setValue({ status: 'ready', value });
@@ -175,8 +183,8 @@ export function resource<T>(
   const unregister = registerScopeCleanup(scope, dispose);
   if (!isLazy) {
     try {
-      if (scope.mode === 'ssr') scope.untracked(start);
-      else stop = scope.effect(start);
+      if (scope.mode === 'ssr') runUntracked(scope, start);
+      else stop = effect(start, { scope });
     } catch (error) {
       dispose();
       throw error;
@@ -254,7 +262,7 @@ export function resolve<T>(fn: () => T, scope?: ReactiveScope): Promise<T> {
     let stop: Unsubscribe | undefined;
     let unregScope: Unsubscribe | undefined;
     let waitingPromise: PromiseLike<unknown> | undefined;
-    const retryTrigger = sc.atom(0);
+    const retryTrigger = createAtom(sc, 0);
 
     const cleanup = (): void => {
       if (unregScope !== undefined) {
@@ -286,7 +294,7 @@ export function resolve<T>(fn: () => T, scope?: ReactiveScope): Promise<T> {
       const runSsr = (): void => {
         if (settled) return;
         try {
-          finish(true, sc.untracked(fn));
+          finish(true, runUntracked(sc, fn));
         } catch (err) {
           const p = isNotReady(err) ? err.promise : isPromiseLike(err) ? err : undefined;
           if (p !== undefined) {
@@ -325,7 +333,7 @@ export function resolve<T>(fn: () => T, scope?: ReactiveScope): Promise<T> {
     unregScope = registerScopeCleanup(sc, () => {
       finish(false, new Error('Scope disposed'));
     });
-    stop = sc.effect(run);
+    stop = effect(run, { scope: sc });
     if (settled) cleanup();
   });
 }

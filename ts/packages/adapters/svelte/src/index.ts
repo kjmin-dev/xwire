@@ -4,6 +4,8 @@ import type { Readable, Writable } from 'svelte/store';
 import {
   createChildScope,
   defaultScope,
+  disposeScope,
+  subscribe as subscribeSignal,
   type EqualityFn,
   type FieldSubscribable,
   type ReactiveScope,
@@ -59,7 +61,9 @@ export function provideScope(
     if (given.disposed) throw new Error('[@zwire/svelte] provideScope() received a disposed scope');
     return given;
   };
-  onDestroy(() => owned?.dispose());
+  onDestroy(() => {
+    if (owned) disposeScope(owned);
+  });
   setContext(SCOPE_KEY, get);
   return get();
 }
@@ -94,7 +98,7 @@ function tracker<T, Sig extends ReadableSignal<T>>(
     const signal = typeof source === 'function' ? source() : source;
     if (subscribe === undefined || signal !== active) {
       active = signal;
-      subscribe = createSubscriber((update) => scope.subscribe(signal, update));
+      subscribe = createSubscriber((update) => subscribeSignal(signal, update, scope));
     }
     subscribe();
     return signal;
@@ -167,18 +171,22 @@ export function useSelector<T, S>(
           } catch {
             // Initial selector error will be surfaced on read.
           }
-          return activeScope.subscribe(signal, (next) => {
-            try {
-              const nextSel = selector(next);
-              if (hasActive && eq(activeVal, nextSel)) return;
-              activeVal = nextSel;
-              hasActive = true;
-              update();
-            } catch {
-              hasActive = false;
-              update();
-            }
-          });
+          return subscribeSignal(
+            signal,
+            (next) => {
+              try {
+                const nextSel = selector(next);
+                if (hasActive && eq(activeVal, nextSel)) return;
+                activeVal = nextSel;
+                hasActive = true;
+                update();
+              } catch {
+                hasActive = false;
+                update();
+              }
+            },
+            activeScope,
+          );
         });
       }
       subscribe();
@@ -196,7 +204,7 @@ export function toReadable<T>(signal: ReadableSignal<T>, options?: HookOptions):
   const activeScope = options?.scope ?? useScope();
   return {
     subscribe(run) {
-      const stop = activeScope.subscribe(signal, run);
+      const stop = subscribeSignal(signal, run, activeScope);
       try {
         run(signal.get());
       } catch (err) {

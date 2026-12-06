@@ -31,7 +31,17 @@ import {
 } from 'react';
 import { renderToString } from 'react-dom/server';
 import { Window } from 'happy-dom';
-import { createScope, defaultScope, scoped, type Atom, type ReactiveScope } from '@zwire/core';
+import {
+  createScope,
+  defaultScope,
+  scoped,
+  type Atom,
+  type ReactiveScope,
+  atom,
+  batch,
+  computed,
+  disposeScope,
+} from '@zwire/core';
 import type { AtomNode, Link } from '../packages/core/src/core/internal.ts';
 import { dehydrate, hydratable, hydrate } from '@zwire/core/protocol';
 import { createOptimisticLayer } from '@zwire/core/tx';
@@ -84,8 +94,8 @@ function testSsrRenderingAndScopeIsolation(): void {
 
   const ssr1 = createScope({ mode: 'ssr' });
   const ssr2 = createScope({ mode: 'ssr' });
-  const user1 = ssr1.atom({ name: 'Ada', score: 10 });
-  const user2 = ssr2.atom({ name: 'Grace', score: 20 });
+  const user1 = atom({ name: 'Ada', score: 10 }, { scope: ssr1 });
+  const user2 = atom({ name: 'Grace', score: 20 }, { scope: ssr2 });
 
   const html1 = renderToString(
     createElement(
@@ -187,8 +197,8 @@ async function testClientHooksWithDom(): Promise<void> {
     // 1) ScopeProvider, useScope (default, nested, override), useSignal & batch coalescing
     const sc1 = createScope();
     const sc2 = createScope();
-    const count = sc1.atom(1);
-    const doubled = sc1.computed(() => count.get() * 2);
+    const count = atom(1, { scope: sc1 });
+    const doubled = computed(() => count.get() * 2, { scope: sc1 });
 
     const observedScopes: ReactiveScope[] = [];
     let signalRenders = 0;
@@ -229,18 +239,18 @@ async function testClientHooksWithDom(): Promise<void> {
     const rendersBeforeBatch = signalRenders;
 
     await act(async () => {
-      sc1.batch(() => {
+      batch(() => {
         count.set(2);
         count.set(3);
         count.set(4);
-      });
+      }, sc1);
     });
     assert.strictEqual(container.textContent, '4/8');
     assert.strictEqual(signalRenders, rendersBeforeBatch + 1);
 
     // 2) useSelector: custom equals skips unrelated updates, preserves reference, handles selector swap
     type ProfileState = { user: { name: string }; unrelated: number };
-    const profile = sc1.atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 });
+    const profile = atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 }, { scope: sc1 });
     let selectorRenders = 0;
     const seenSlices: { name: string }[] = [];
 
@@ -304,7 +314,7 @@ async function testClientHooksWithDom(): Promise<void> {
     assert.strictEqual(container.textContent, 'Dr. Hopper');
 
     // 3) useDeferredSignal + startTransition concurrent update
-    const query = sc1.atom('init');
+    const query = atom('init', { scope: sc1 });
     const seenDeferred: { value: string; isPending: boolean }[] = [];
 
     function DeferredView(): ReactElement {
@@ -360,8 +370,8 @@ async function testClientHooksWithDom(): Promise<void> {
 
     // 6) React 19 StrictMode double-render & double-effect purity (zero duplicate links)
     const strictScope = createScope();
-    const strictCount = strictScope.atom(10);
-    const strictProfile = strictScope.atom({ label: 'strict-a', noise: 0 });
+    const strictCount = atom(10, { scope: strictScope });
+    const strictProfile = atom({ label: 'strict-a', noise: 0 }, { scope: strictScope });
     const strictRoot = createRoot(container as unknown as Element);
 
     function StrictChild(): ReactElement {
@@ -399,8 +409,8 @@ async function testClientHooksWithDom(): Promise<void> {
 
     // 7) Tearing-freedom across sibling diamond consumers + OptimisticLayer + SelectorStabilizer abort safety
     const tearScope = createScope();
-    const baseNum = tearScope.atom(1);
-    const scaled = tearScope.computed(() => baseNum.get() * 10);
+    const baseNum = atom(1, { scope: tearScope });
+    const scaled = computed(() => baseNum.get() * 10, { scope: tearScope });
     const tearStore = createObjectStore(tearScope, { v: 1, tag: 'ok' });
     const tearRoot = createRoot(container as unknown as Element);
     const observedFrames: string[] = [];
@@ -442,20 +452,20 @@ async function testClientHooksWithDom(): Promise<void> {
     // Rapid batched updates + optimistic update/revert/settle must never tear across siblings
     for (let step = 2; step <= 8; step++) {
       await act(async () => {
-        tearScope.batch(() => {
+        batch(() => {
           baseNum.set(step);
           tearStore.setKey('v', step);
-        });
+        }, tearScope);
       });
       assertNoTearing();
     }
 
     const optLayer = createOptimisticLayer(tearScope);
     await act(async () => {
-      tearScope.batch(() => {
+      batch(() => {
         optLayer.update(baseNum, (n) => n + 5);
         optLayer.update(tearStore.field('v'), (n) => n + 5);
-      });
+      }, tearScope);
     });
     assertNoTearing();
     assert.strictEqual(container.textContent, '13|130|130');
@@ -471,7 +481,7 @@ async function testClientHooksWithDom(): Promise<void> {
       tearRoot.unmount();
     });
     const transRoot = createRoot(container as unknown as Element);
-    const tQuery = tearScope.atom('q0');
+    const tQuery = atom('q0', { scope: tearScope });
     function TransitionView(): ReactElement {
       const d = useDeferredSignal(tQuery);
       return createElement('span', null, `${d.value}:${String(d.isPending)}`);
@@ -513,7 +523,7 @@ async function testClientHooksWithDom(): Promise<void> {
     assert.ok(reactSrc.startsWith("'use client';"));
 
     const swapScope = createScope();
-    const pair = swapScope.atom({ a: 'a1', b: 'b1' });
+    const pair = atom({ a: 'a1', b: 'b1' }, { scope: swapScope });
     const swapRoot = createRoot(container as unknown as Element);
 
     function MutatingChild(props: { mode: 'a' | 'b' }): ReactElement | null {
@@ -677,12 +687,12 @@ async function testClientHooksWithDom(): Promise<void> {
       await act(async () => {
         fRoot.unmount();
       });
-      fScope.dispose();
+      disposeScope(fScope);
     }
 
     // 9. ScopeProvider without a scope, useScoped, option objects and misuse errors
     {
-      const model = scoped((scope) => ({ scope, n: scope.atom(1) }));
+      const model = scoped((scope) => ({ scope, n: atom(1, { scope: scope }) }));
       const seen: ReactiveScope[] = [];
       function ModelView(props: { override?: ReactiveScope }): ReactElement {
         const m = useScoped(model, { scope: props.override });
@@ -769,15 +779,15 @@ async function testClientHooksWithDom(): Promise<void> {
         );
       });
       const child = seen.at(-1)!;
-      kept.dispose();
+      disposeScope(kept);
       assert.strictEqual(child.disposed, true, 'disposing the enclosing scope cascades');
       await act(async () => keptRoot.unmount());
       assert.throws(
         () => renderToString(createElement(ScopeProvider, { scope: kept })),
         /\[@zwire\/react\] ScopeProvider received a disposed scope/,
       );
-      parent.dispose();
-      outer.dispose();
+      disposeScope(parent);
+      disposeScope(outer);
     }
 
     // 10. Collections, resources and hydration through the mirror subpaths
@@ -825,7 +835,7 @@ async function testClientHooksWithDom(): Promise<void> {
         apply: (change) => act(async () => change?.()),
         unmount: () => act(async () => flowRoot.unmount()),
       });
-      flow.scope.dispose();
+      disposeScope(flow.scope);
 
       // A later snapshot object is applied after commit; the same object never twice
       const hydScope = createScope();
@@ -843,7 +853,7 @@ async function testClientHooksWithDom(): Promise<void> {
       await act(async () => hydRoot.render(createElement(Title, { state: firstState })));
       assert.strictEqual(hydContainer.textContent, 'two');
       await act(async () => hydRoot.unmount());
-      hydScope.dispose();
+      disposeScope(hydScope);
 
       // useSuspenseResource: fallback on the first load, last value while refreshing, error boundary
       const susScope = createScope();
@@ -897,7 +907,7 @@ async function testClientHooksWithDom(): Promise<void> {
       } finally {
         console.error = errors;
       }
-      susScope.dispose();
+      disposeScope(susScope);
     }
   } finally {
     for (const key of domKeys) {
