@@ -36,6 +36,7 @@ const CRATES_IN_ORDER = [
   'zwire-protocol',
   'zwire',
   'zwire-wasm',
+  'zwire-serde',
 ] as const;
 
 function sparseIndexUrl(crateName: string): string {
@@ -187,7 +188,9 @@ async function main(): Promise<void> {
     const selector =
       crateName === 'zwire-wasm'
         ? ['--manifest-path', '../bridges/wasm/Cargo.toml']
-        : ['--locked', '-p', crateName];
+        : crateName === 'zwire-serde'
+          ? ['--manifest-path', '../bridges/serde/Cargo.toml']
+          : ['--locked', '-p', crateName];
     runCargo(['publish', ...selector], cargoAuthEnv);
     // oxlint-disable-next-line no-await-in-loop -- wait for index before publishing dependent crates
     await waitForIndex(crateName, version);

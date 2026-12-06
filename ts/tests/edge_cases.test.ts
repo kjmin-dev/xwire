@@ -1600,6 +1600,252 @@ function testP0CoreStoreAndTxRegressions(): void {
   }
 }
 
+function testStoreDeleteKeyAndAtomMapMaxEntries(): void {
+  // 1) ObjectStore.deleteKey: missing no-op, undefined key, presence selector, Draft, OptimisticLayer, onStoreWrite
+  {
+    const sc = createScope();
+    const writes: Array<{ prevHasA: boolean; nextHasA: boolean; nextVal: unknown }> = [];
+    const unsubInsp = attachInspector(sc, {
+      onStoreWrite(event) {
+        const p = event.prevValue as Record<string, unknown>;
+        const n = event.nextValue as Record<string, unknown>;
+        writes.push({
+          prevHasA: Object.hasOwn(p, 'a'),
+          nextHasA: Object.hasOwn(n, 'a'),
+          nextVal: n.a,
+        });
+      },
+    });
+    const store = createObjectStore<Record<string, number | undefined>>(sc, {
+      a: 1,
+      b: undefined,
+    });
+    const hasAEvents: boolean[] = [];
+    const hasBEvents: boolean[] = [];
+    const stopHasA = store.subscribeField(
+      (s) => 'a' in s,
+      (v) => hasAEvents.push(v),
+    );
+    const stopHasB = store.subscribeField(
+      (s) => Object.hasOwn(s, 'b'),
+      (v) => hasBEvents.push(v),
+    );
+
+    // Missing key is a complete no-op
+    let rootEvents = 0;
+    const stopRoot = store.subscribe(() => rootEvents++);
+    store.deleteKey('missing');
+    assert.strictEqual(rootEvents, 0);
+    assert.strictEqual(writes.length, 0);
+
+    // Deleting a defined key and an explicit `undefined` key both trigger presence selectors
+    store.deleteKey('a');
+    assert.strictEqual(Object.hasOwn(store.get(), 'a'), false);
+    assert.deepStrictEqual(hasAEvents, [false]);
+    store.deleteKey('b');
+    assert.strictEqual(Object.hasOwn(store.get(), 'b'), false);
+    assert.deepStrictEqual(hasBEvents, [false]);
+    assert.strictEqual(rootEvents, 2);
+    assert.strictEqual(writes.length, 2);
+
+    // Re-adding with `undefined` restores presence
+    store.setKey('b', undefined);
+    assert.strictEqual(Object.hasOwn(store.get(), 'b'), true);
+    assert.deepStrictEqual(hasBEvents, [false, true]);
+
+    // Draft deleteKey isolation, discard, verifyReads conflict, and clean commit
+    store.setKey('a', 10);
+    const dDiscard = createDraft(sc);
+    dDiscard.run(() => store.deleteKey('a'));
+    assert.strictEqual(Object.hasOwn(dDiscard.get(store), 'a'), false);
+    assert.strictEqual(Object.hasOwn(store.get(), 'a'), true);
+    dDiscard.discard();
+
+    const dConflict = createDraft(sc);
+    assert.strictEqual(dConflict.get(store).a, 10);
+    dConflict.run(() => store.deleteKey('a'));
+    store.setKey('a', 20);
+    assert.throws(() => dConflict.commit({ verifyReads: true }), StmConflictError);
+    assert.strictEqual(store.get().a, 20);
+
+    const dClean = createDraft(sc);
+    assert.strictEqual(dClean.get(store).a, 20);
+    dClean.run(() => store.deleteKey('a'));
+    dClean.commit({ verifyReads: true });
+    assert.strictEqual(Object.hasOwn(store.get(), 'a'), false);
+
+    // OptimisticLayer + deleteKey: rebase, rejecting updater atomic rollback, revert restores absence, settle rollback
+    store.setKey('a', 5);
+    const aField = store.field('a');
+    const layer = createOptimisticLayer(sc);
+    let rejectUndefined = false;
+    layer.update(aField, (v) => {
+      if (rejectUndefined && v === undefined) throw new Error('cannot-delete-a');
+      return (v ?? 0) + 10;
+    });
+    assert.strictEqual(store.get().a, 15);
+    assert.strictEqual(aField.get(), 15);
+
+    // Rejecting updater preserves both committed (5) and effective (15)
+    rejectUndefined = true;
+    assert.throws(() => store.deleteKey('a'), /cannot-delete-a/);
+    assert.strictEqual(aField.get(), 15);
+    assert.strictEqual(store.get().a, 15);
+    const checkCommitted = createDraft(sc, { base: 'committed' });
+    assert.strictEqual(checkCommitted.get(store).a, 5);
+    checkCommitted.discard();
+
+    // Non-rejecting deleteKey while layer active: committed lacks 'a', effective keeps 10; revert removes 'a'!
+    rejectUndefined = false;
+    store.deleteKey('a');
+    assert.strictEqual(store.get().a, 10);
+    assert.strictEqual(aField.get(), 10);
+    const checkCommitted2 = createDraft(sc, { base: 'committed' });
+    assert.strictEqual(Object.hasOwn(checkCommitted2.get(store), 'a'), false);
+    checkCommitted2.discard();
+
+    // Failing settle rolls back store and sibling layers cleanly
+    const sibling = createOptimisticLayer(sc);
+    sibling.update(aField, (v) => (v ?? 0) + 1);
+    assert.throws(() => {
+      sibling.settle(() => {
+        store.setKey('a', 99);
+        throw new Error('fail-settle');
+      });
+    }, /fail-settle/);
+    const checkCommitted3 = createDraft(sc, { base: 'committed' });
+    assert.strictEqual(Object.hasOwn(checkCommitted3.get(store), 'a'), false);
+    checkCommitted3.discard();
+
+    // Reverting remaining layer restores true property absence (not { a: undefined })
+    layer.revert();
+    assert.strictEqual(Object.hasOwn(store.get(), 'a'), false);
+    assert.strictEqual(aField.get(), undefined);
+
+    // Setting undefined explicitly after deleted-under-layer restores key presence
+    store.setKey('a', 1);
+    const l2 = createOptimisticLayer(sc);
+    l2.update(aField, (v) => (v ?? 0) + 3);
+    store.deleteKey('a');
+    store.setKey('a', undefined);
+    l2.revert();
+    assert.strictEqual(Object.hasOwn(store.get(), 'a'), true);
+    assert.strictEqual(store.get().a, undefined);
+
+    // store.set(store.get()) while optimistic layer is active must still commit effective snapshot
+    store.setKey('a', 1);
+    const l3 = createOptimisticLayer(sc);
+    l3.update(aField, (v) => (v ?? 0) + 10);
+    store.set(store.get());
+    l3.revert();
+    assert.strictEqual(store.get().a, 11);
+
+    stopHasA();
+    stopHasB();
+    stopRoot();
+    unsubInsp();
+  }
+
+  // 2) DeepStore.deleteKey: missing no-op, PathTrie nested selectors, Draft, onStoreWrite
+  {
+    const sc = createScope();
+    let writes = 0;
+    const unsubInsp = attachInspector(sc, {
+      onStoreWrite() {
+        writes++;
+      },
+    });
+    const deep = createDeepStore<{ user?: { name: string }; other?: number }>(sc, {
+      user: { name: 'Ada' },
+      other: 1,
+    });
+    const names: Array<string | undefined> = [];
+    const hasUser: boolean[] = [];
+    const s1 = deep.subscribeField(
+      (s) => s.user?.name,
+      (v) => names.push(v),
+    );
+    const s2 = deep.subscribeField(
+      (s) => 'user' in s,
+      (v) => hasUser.push(v),
+    );
+
+    deep.deleteKey('other');
+    assert.strictEqual(names.length, 0);
+    assert.strictEqual(hasUser.length, 0);
+    assert.strictEqual(writes, 1);
+
+    // Missing key is a no-op
+    deep.deleteKey('other');
+    assert.strictEqual(writes, 1);
+
+    deep.deleteKey('user');
+    assert.strictEqual(Object.hasOwn(deep.get(), 'user'), false);
+    assert.deepStrictEqual(names, [undefined]);
+    assert.deepStrictEqual(hasUser, [false]);
+    assert.strictEqual(writes, 2);
+
+    // Draft deleteKey
+    deep.setKey('other', 7);
+    const d = createDraft(sc);
+    d.run(() => deep.deleteKey('other'));
+    assert.strictEqual(Object.hasOwn(d.get(deep), 'other'), false);
+    assert.strictEqual(deep.get().other, 7);
+    d.commit({ verifyReads: true });
+    assert.strictEqual(Object.hasOwn(deep.get(), 'other'), false);
+
+    s1();
+    s2();
+    unsubInsp();
+  }
+
+  // 3) AtomMapOptions.maxEntries: LRU order, peek non-promotion, watched/intent protection, unwatch shrink
+  {
+    const sc = createScope();
+    const map = createAtomMap<string, number>(sc, () => 0, {
+      eviction: 'none',
+      maxEntries: 2,
+    });
+    map.get('a').set(1);
+    map.get('b').set(2);
+    assert.strictEqual(map.size, 2);
+
+    // peek() must NOT promote 'a' in LRU order; get('a') DOES promote 'a'
+    assert.strictEqual(map.peek('a')?.get(), 1);
+    map.get('c'); // evicts 'a' (still LRU)
+    assert.strictEqual(map.has('a'), false);
+    assert.strictEqual(map.has('b'), true);
+    assert.strictEqual(map.has('c'), true);
+
+    // Promote 'b' via get(), then insert 'd' -> evicts 'c'
+    map.get('b');
+    map.get('d');
+    assert.strictEqual(map.has('b'), true);
+    assert.strictEqual(map.has('c'), false);
+    assert.strictEqual(map.has('d'), true);
+
+    // Watched atoms and atoms with active optimistic intents are protected from eviction
+    const unsubB = map.get('b').subscribe(() => {});
+    const layer = createOptimisticLayer(sc);
+    layer.update(map.get('d'), (v) => v + 10);
+    map.get('e'); // cannot evict 'b' (watched) or 'd' (active intent), so size temporarily exceeds 2
+    assert.strictEqual(map.size, 3);
+    assert.strictEqual(map.has('b'), true);
+    assert.strictEqual(map.has('d'), true);
+    assert.strictEqual(map.has('e'), true);
+
+    // Unwatching shrinks back to maxEntries (evicting oldest unprotected unwatched entry 'b')
+    unsubB();
+    assert.strictEqual(map.size, 2);
+    assert.strictEqual(map.has('b'), false);
+    assert.strictEqual(map.has('d'), true);
+    assert.strictEqual(map.has('e'), true);
+
+    layer.revert();
+    assert.strictEqual(map.size, 2);
+  }
+}
+
 export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
@@ -1610,4 +1856,5 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testP0CoreAndSubpathDefectRegressions();
   testP1LifecycleEffectsAndGuards();
   testP0CoreStoreAndTxRegressions();
+  testStoreDeleteKeyAndAtomMapMaxEntries();
 }

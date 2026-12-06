@@ -92,6 +92,7 @@ zwire/
 ├── ts/            # TypeScript workspace (packages/core, packages/adapters/*, tests/, bench/)
 ├── rust/          # Rust 1.100 workspace (engine, collections, transactions, protocol, derive macro and facade)
 ├── bridges/wasm/  # Optional wasm-bindgen connection for a Rust scope
+├── bridges/serde/ # Optional no_std serde serialization bridge for WireValue and StatePatch
 ├── examples/      # Native Rust/TS sync and React/WASM order book
 ├── docs/          # Architecture, API reference, benchmarks, Rust guidelines, releasing
 ├── changes/       # Conflict-free changelog fragments

@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "optimisticRebaseCases": [
     {
       "name": "rejected_authoritative_rebase_preserves_committed_and_effective_snapshots",
@@ -191,5 +191,25 @@
     "hydratedJson": "{\"count\":42,\"enabled\":true,\"user\":\"Ada\"}",
     "statePatchesJson": "[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1\",\"value\":99},{\"key\":\"user\",\"origin\":\"remote\",\"txId\":\"srv_1\",\"value\":\"Grace\"}]",
     "nestedEscapedJson": "{\"arr\":[0,-7,true,false,null,\"line\\n\\\"q\\\"\"],\"meta\":{\"empty\":{},\"ok\":true},\"unicode\":\"한글/Ω\"}"
+  },
+  "errorRecoveryDiamond": {
+    "depth": 28,
+    "initial": 1,
+    "failValue": 2,
+    "recoverValue": 3,
+    "modulo": 1000003,
+    "expectedInitialValue": 738602,
+    "expectedRecoveredValue": 607903,
+    "expectedRecoveredNodeEvals": 85,
+    "expectedNotifications": 1
+  },
+  "differentialFuzz": {
+    "seed": 1592642302,
+    "steps": 400,
+    "expectedFinalAtoms": [9, -7, -9, -4, -5, -6],
+    "expectedFinalComputeds": [2, -5, 3, -4, -3, 5, -12, 2, 27, 34, 38, 34],
+    "expectedFinalCommitted": [9, -7, -9, -4, -5, -6],
+    "expectedTotalNotifications": 785,
+    "expectedTraceHash": "0x80ab841d93849149"
   }
 }

@@ -402,3 +402,134 @@ fn conformance_collection_transaction() {
     clean.commit_verified().unwrap();
     assert_ids("committedIds");
 }
+
+#[test]
+fn conformance_error_recovery_diamond() {
+    let root_json = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
+    let dia = root_json.as_object().unwrap()["errorRecoveryDiamond"]
+        .as_object()
+        .unwrap();
+    let depth = usize::try_from(dia["depth"].as_i64().unwrap()).unwrap();
+    let initial = dia["initial"].as_i64().unwrap();
+    let fail_value = dia["failValue"].as_i64().unwrap();
+    let recover_value = dia["recoverValue"].as_i64().unwrap();
+    let modulo = dia["modulo"].as_i64().unwrap();
+    let exp_init = dia["expectedInitialValue"].as_i64().unwrap();
+    let exp_rec = dia["expectedRecoveredValue"].as_i64().unwrap();
+    let exp_evals = usize::try_from(dia["expectedRecoveredNodeEvals"].as_i64().unwrap()).unwrap();
+    let exp_notif = usize::try_from(dia["expectedNotifications"].as_i64().unwrap()).unwrap();
+
+    // Local Scope
+    {
+        let scope = Scope::new();
+        let atom = scope.atom(initial);
+        let evals = Rc::new(Cell::new(0usize));
+        let evals_c = Rc::clone(&evals);
+        let err_node = scope.computed(move |cx| {
+            evals_c.set(evals_c.get() + 1);
+            let v = cx.get(atom);
+            assert_ne!(v, fail_value, "conformance-diamond-boom");
+            v
+        });
+        let mut prev = err_node;
+        for _ in 0..depth {
+            let p = prev;
+            let e_l = Rc::clone(&evals);
+            let left = scope.computed(move |cx| {
+                e_l.set(e_l.get() + 1);
+                (cx.get(p) + 1) % modulo
+            });
+            let e_r = Rc::clone(&evals);
+            let right = scope.computed(move |cx| {
+                e_r.set(e_r.get() + 1);
+                (cx.get(p) + 2) % modulo
+            });
+            let e_j = Rc::clone(&evals);
+            prev = scope.computed(move |cx| {
+                e_j.set(e_j.get() + 1);
+                (cx.get(left) + cx.get(right)) % modulo
+            });
+        }
+        assert_eq!(scope.get(prev), exp_init);
+        let notif = Rc::new(Cell::new(0usize));
+        let notif_c = Rc::clone(&notif);
+        let last = Rc::new(Cell::new(0i64));
+        let last_c = Rc::clone(&last);
+        let _sub = scope.subscribe(prev, move |&v| {
+            notif_c.set(notif_c.get() + 1);
+            last_c.set(v);
+        });
+        assert!(
+            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                scope.set(atom, fail_value);
+            }))
+            .is_err()
+        );
+        evals.set(0);
+        notif.set(0);
+        scope.set(atom, recover_value);
+        assert_eq!(evals.get(), exp_evals);
+        assert_eq!(scope.get(prev), exp_rec);
+        assert_eq!(last.get(), exp_rec);
+        assert_eq!(notif.get(), exp_notif);
+    }
+
+    // Thread-safe SyncScope
+    #[cfg(feature = "sync")]
+    {
+        use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let scope = SyncScope::new();
+        let atom = scope.atom(initial);
+        let evals = Arc::new(AtomicUsize::new(0));
+        let evals_c = Arc::clone(&evals);
+        let err_node = scope.computed(move |cx| {
+            evals_c.fetch_add(1, Ordering::SeqCst);
+            let v = cx.get(atom);
+            assert_ne!(v, fail_value, "conformance-sync-diamond-boom");
+            v
+        });
+        let mut prev = err_node;
+        for _ in 0..depth {
+            let p = prev;
+            let e_l = Arc::clone(&evals);
+            let left = scope.computed(move |cx| {
+                e_l.fetch_add(1, Ordering::SeqCst);
+                (cx.get(p) + 1) % modulo
+            });
+            let e_r = Arc::clone(&evals);
+            let right = scope.computed(move |cx| {
+                e_r.fetch_add(1, Ordering::SeqCst);
+                (cx.get(p) + 2) % modulo
+            });
+            let e_j = Arc::clone(&evals);
+            prev = scope.computed(move |cx| {
+                e_j.fetch_add(1, Ordering::SeqCst);
+                (cx.get(left) + cx.get(right)) % modulo
+            });
+        }
+        assert_eq!(scope.get(prev), exp_init);
+        let notif = Arc::new(AtomicUsize::new(0));
+        let notif_c = Arc::clone(&notif);
+        let last = Arc::new(AtomicI64::new(0));
+        let last_c = Arc::clone(&last);
+        let _sub = scope.subscribe(prev, move |v| {
+            notif_c.fetch_add(1, Ordering::SeqCst);
+            last_c.store(*v, Ordering::SeqCst);
+        });
+        assert!(
+            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                scope.set(atom, fail_value);
+            }))
+            .is_err()
+        );
+        evals.store(0, Ordering::SeqCst);
+        notif.store(0, Ordering::SeqCst);
+        scope.set(atom, recover_value);
+        assert_eq!(evals.load(Ordering::SeqCst), exp_evals);
+        assert_eq!(scope.get(prev), exp_rec);
+        assert_eq!(last.load(Ordering::SeqCst), exp_rec);
+        assert_eq!(notif.load(Ordering::SeqCst), exp_notif);
+    }
+}

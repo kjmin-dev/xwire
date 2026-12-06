@@ -110,6 +110,30 @@ interface ConformanceSpec {
     statePatchesJson: string;
     nestedEscapedJson: string;
   };
+  errorRecoveryDiamond: {
+    depth: number;
+    initial: number;
+    failValue: number;
+    recoverValue: number;
+    modulo: number;
+    expectedInitialValue: number;
+    expectedRecoveredValue: number;
+    expectedRecoveredNodeEvals: number;
+    expectedNotifications: number;
+  };
+  differentialFuzz: {
+    seed: number;
+    steps: number;
+    expectedFinalAtoms: number[];
+    expectedFinalComputeds: number[];
+    expectedFinalCommitted: number[];
+    expectedTotalNotifications: number;
+    expectedTraceHash: string;
+  };
+}
+
+function modE(x: number, m: number): number {
+  return ((x % m) + m) % m;
 }
 
 export function test20CrossLanguageConformanceSpec(): void {
@@ -380,4 +404,295 @@ export function test20CrossLanguageConformanceSpec(): void {
   const nestedNorm: Record<string, unknown> = {};
   for (const k of Object.keys(nestedOut).toSorted()) nestedNorm[k] = nestedOut[k];
   assert.strictEqual(JSON.stringify(nestedNorm), spec.wireFixtures.nestedEscapedJson);
+
+  // 5. Error-Recovery Deep Diamond Conformance (v4)
+  {
+    const dia = spec.errorRecoveryDiamond;
+    const diaScope = createScope();
+    const root = diaScope.atom(dia.initial);
+    let evals = 0;
+    const errNode = diaScope.computed(() => {
+      evals++;
+      const v = root.get();
+      if (v === dia.failValue) throw new Error('conformance-diamond-boom');
+      return v;
+    });
+    let prev = errNode;
+    for (let i = 0; i < dia.depth; i++) {
+      const p = prev;
+      const left = diaScope.computed(() => {
+        evals++;
+        return (p.get() + 1) % dia.modulo;
+      });
+      const right = diaScope.computed(() => {
+        evals++;
+        return (p.get() + 2) % dia.modulo;
+      });
+      prev = diaScope.computed(() => {
+        evals++;
+        return (left.get() + right.get()) % dia.modulo;
+      });
+    }
+    assert.strictEqual(prev.get(), dia.expectedInitialValue);
+    let notifications = 0;
+    let lastNotified = prev.get();
+    const stop = prev.subscribe((v) => {
+      notifications++;
+      lastNotified = v;
+    });
+    assert.throws(() => root.set(dia.failValue), /conformance-diamond-boom/);
+    evals = 0;
+    notifications = 0;
+    root.set(dia.recoverValue);
+    assert.strictEqual(evals, dia.expectedRecoveredNodeEvals);
+    assert.strictEqual(prev.get(), dia.expectedRecoveredValue);
+    assert.strictEqual(lastNotified, dia.expectedRecoveredValue);
+    assert.strictEqual(notifications, dia.expectedNotifications);
+    stop();
+  }
+
+  // 6. Cross-Language Shared-Seed Differential Fuzz Conformance (v4)
+  {
+    const fuzz = spec.differentialFuzz;
+    let state = fuzz.seed >>> 0;
+    const rng = (): number => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return state >>> 0;
+    };
+    let traceHash = 0xcbf29ce484222325n;
+    const mix = (v: number): void => {
+      const u = BigInt.asUintN(64, BigInt(v));
+      traceHash = ((traceHash ^ u) * 0x100000001b3n) & 0xffffffffffffffffn;
+    };
+
+    const fuzzScope = createScope();
+    const committed = [1, 2, 3, 4, 0, 1];
+    const fAtoms = committed.map((v) => fuzzScope.atom(v));
+    const layers: Array<{
+      layer: OptimisticLayer;
+      intents: Array<{ atomIdx: number; kind: 'add' | 'mul'; arg: number }>;
+    }> = [];
+    const oracleEff = (idx: number): number => {
+      let val = committed[idx]!;
+      for (const l of layers) {
+        for (const it of l.intents) {
+          if (it.atomIdx === idx) val = it.kind === 'add' ? val + it.arg : val * it.arg || 0;
+        }
+      }
+      return val;
+    };
+
+    const c0 = fuzzScope.computed(() => fAtoms[0]!.get() + fAtoms[1]!.get());
+    const c1 = fuzzScope.computed(() => fAtoms[1]!.get() * 2 - fAtoms[2]!.get());
+    const c2 = fuzzScope.computed(() => (fAtoms[2]!.get() + fAtoms[3]!.get()) & 3);
+    const c3 = fuzzScope.computed(() =>
+      modE(fAtoms[4]!.get(), 2) === 0 ? fAtoms[0]!.get() : fAtoms[3]!.get(),
+    );
+    const c4 = fuzzScope.computed(() => c0.get() + c1.get());
+    const c5 = fuzzScope.computed(() =>
+      modE(fAtoms[5]!.get(), 2) === 0 ? c0.get() + c2.get() : c1.get() + c3.get(),
+    );
+    const c6 = fuzzScope.computed(() => (c2.get() >= 2 ? c3.get() * 3 : c0.get() - c3.get()));
+    const c7 = fuzzScope.computed(() => modE(c4.get() + c5.get(), 7));
+    const c8 = fuzzScope.computed(() => fAtoms[0]!.get() * 3);
+    const c9 = fuzzScope.computed(() => c8.get() + 7);
+    const c10 = fuzzScope.computed(() => {
+      const sel = fAtoms[4]!.get();
+      return modE(sel, 3) === 0 ? sel : sel + fAtoms[0]!.get() + c9.get();
+    });
+    const c11 = fuzzScope.computed(() =>
+      modE(c9.get(), 2) === 0 ? c9.get() : c9.get() + c10.get(),
+    );
+    const fComputeds = [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11];
+
+    const oracleComputeds = (): number[] => {
+      const a0 = oracleEff(0);
+      const a1 = oracleEff(1);
+      const a2 = oracleEff(2);
+      const a3 = oracleEff(3);
+      const a4 = oracleEff(4);
+      const a5 = oracleEff(5);
+      const o0 = a0 + a1;
+      const o1 = a1 * 2 - a2;
+      const o2 = (a2 + a3) & 3;
+      const o3 = modE(a4, 2) === 0 ? a0 : a3;
+      const o4 = o0 + o1;
+      const o5 = modE(a5, 2) === 0 ? o0 + o2 : o1 + o3;
+      const o6 = o2 >= 2 ? o3 * 3 : o0 - o3;
+      const o7 = modE(o4 + o5, 7);
+      const o8 = a0 * 3;
+      const o9 = o8 + 7;
+      const o10 = modE(a4, 3) === 0 ? a4 : a4 + a0 + o9;
+      const o11 = modE(o9, 2) === 0 ? o9 : o9 + o10;
+      return [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11];
+    };
+
+    const subs: Array<{ unsub: () => void; lastSeen: number } | undefined> = Array.from(
+      { length: 12 },
+      () => undefined,
+    );
+    const subCalls: number[] = Array.from({ length: 12 }, () => 0);
+
+    const verifyStep = (step: number): void => {
+      const exp = oracleComputeds();
+      mix(step);
+      for (let i = 0; i < 6; i++) {
+        const av = fAtoms[i]!.get();
+        assert.strictEqual(av, oracleEff(i));
+        mix(av);
+      }
+      for (let i = 0; i < 12; i++) {
+        const cv = fComputeds[i]!.get();
+        assert.strictEqual(cv, exp[i]);
+        const sub = subs[i];
+        if (sub !== undefined) assert.strictEqual(sub.lastSeen, exp[i]);
+        mix(cv);
+      }
+      const cd = createDraft(fuzzScope, { base: 'committed' });
+      for (let i = 0; i < 6; i++) {
+        const commVal = cd.get(fAtoms[i]!);
+        assert.strictEqual(commVal, committed[i]);
+        mix(commVal);
+      }
+      cd.discard();
+      for (let i = 0; i < 12; i++) mix(subCalls[i]!);
+    };
+
+    for (let step = 0; step < fuzz.steps; step++) {
+      const action = rng() % 12;
+      if (action <= 2) {
+        const idx = rng() % 6;
+        const val = (rng() % 21) - 10;
+        committed[idx] = val;
+        fAtoms[idx]!.set(val);
+      } else if (action <= 4) {
+        const before = subCalls.slice();
+        const writes = 2 + (rng() % 4);
+        fuzzScope.batch(() => {
+          for (let w = 0; w < writes; w++) {
+            const idx = rng() % 6;
+            const val = (rng() % 21) - 10;
+            committed[idx] = val;
+            fAtoms[idx]!.set(val);
+          }
+        });
+        for (let i = 0; i < 12; i++) {
+          if (subs[i] !== undefined) assert.ok(subCalls[i]! - before[i]! <= 1);
+        }
+      } else if (action <= 6) {
+        const idx = rng() % 12;
+        const curSub = subs[idx];
+        if (curSub !== undefined) {
+          curSub.unsub();
+          subs[idx] = undefined;
+        } else {
+          const stateSub = { unsub: (): void => {}, lastSeen: fComputeds[idx]!.get() };
+          stateSub.unsub = fComputeds[idx]!.subscribe((v) => {
+            stateSub.lastSeen = v;
+            subCalls[idx] = subCalls[idx]! + 1;
+          });
+          subs[idx] = stateSub;
+        }
+      } else if (action === 7 && layers.length < 4) {
+        const layer = createOptimisticLayer(fuzzScope);
+        const intents: Array<{ atomIdx: number; kind: 'add' | 'mul'; arg: number }> = [];
+        const n = 1 + (rng() % 2);
+        for (let i = 0; i < n; i++) {
+          const atomIdx = rng() % 4;
+          if ((rng() & 1) === 0) {
+            const arg = (rng() % 7) - 3;
+            intents.push({ atomIdx, kind: 'add', arg });
+            layer.update(fAtoms[atomIdx]!, (v) => v + arg);
+          } else {
+            const arg = (rng() % 3) - 1;
+            intents.push({ atomIdx, kind: 'mul', arg });
+            layer.update(fAtoms[atomIdx]!, (v) => v * arg || 0);
+          }
+        }
+        layers.push({ layer, intents });
+      } else if (action === 8 && layers.length > 0) {
+        const pick = rng() % layers.length;
+        layers.splice(pick, 1)[0]!.layer.revert();
+      } else if (action === 9 && layers.length > 0) {
+        const pick = rng() % layers.length;
+        const target = layers.splice(pick, 1)[0]!;
+        const shouldFail = (rng() & 3) === 0;
+        const updates: Array<[number, number]> = [];
+        const seen = new Set<number>();
+        for (const it of target.intents) {
+          if (!seen.has(it.atomIdx)) {
+            seen.add(it.atomIdx);
+            updates.push([it.atomIdx, (rng() % 15) - 7]);
+          }
+        }
+        if (shouldFail) {
+          assert.throws(() => {
+            target.layer.settle(() => {
+              for (const [idx, val] of updates) fAtoms[idx]!.set(val);
+              throw new Error('fuzz-settle-fail');
+            });
+          }, /fuzz-settle-fail/);
+        } else {
+          target.layer.settle(() => {
+            for (const [idx, val] of updates) {
+              committed[idx] = val;
+              fAtoms[idx]!.set(val);
+            }
+          });
+        }
+      } else {
+        const baseMode = (rng() & 1) === 0 ? 'committed' : 'effective';
+        const readIdx = rng() % 6;
+        const writeIdx = rng() % 4;
+        const nextVal = (rng() % 21) - 10;
+        const d = createDraft(fuzzScope, { base: baseMode });
+        assert.strictEqual(
+          d.get(fAtoms[readIdx]!),
+          baseMode === 'committed' ? committed[readIdx] : oracleEff(readIdx),
+        );
+        d.set(fAtoms[writeIdx]!, nextVal);
+        const conflict = (rng() & 3) === 0;
+        const zeroed = layers.some((l) =>
+          l.intents.some((it) => it.atomIdx === readIdx && it.kind === 'mul' && it.arg === 0),
+        );
+        if (conflict && !(baseMode === 'effective' && zeroed)) {
+          const nv = committed[readIdx]! + 1;
+          committed[readIdx] = nv;
+          fAtoms[readIdx]!.set(nv);
+          assert.throws(() => d.commit({ verifyReads: true }), StmConflictError);
+        } else if ((rng() & 7) === 0) {
+          d.discard();
+        } else {
+          d.commit({ verifyReads: true });
+          committed[writeIdx] = nextVal;
+        }
+      }
+      verifyStep(step);
+    }
+
+    while (layers.length > 0) layers.pop()!.layer.revert();
+    verifyStep(fuzz.steps);
+    for (let i = 0; i < 12; i++) {
+      subs[i]?.unsub();
+      subs[i] = undefined;
+    }
+    verifyStep(fuzz.steps + 1);
+
+    assert.deepStrictEqual(
+      fAtoms.map((a) => a.get()),
+      fuzz.expectedFinalAtoms,
+    );
+    assert.deepStrictEqual(
+      fComputeds.map((c) => c.get()),
+      fuzz.expectedFinalComputeds,
+    );
+    assert.deepStrictEqual(committed, fuzz.expectedFinalCommitted);
+    assert.strictEqual(
+      subCalls.reduce((acc, n) => acc + n, 0),
+      fuzz.expectedTotalNotifications,
+    );
+    assert.strictEqual(`0x${traceHash.toString(16).padStart(16, '0')}`, fuzz.expectedTraceHash);
+  }
 }

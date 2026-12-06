@@ -34,7 +34,11 @@ import { test17ProtocolAndInstrumentation } from './protocol.test.ts';
 import { test18React19RuntimeHooks } from './react.test.ts';
 import { test19OpticsCollectionsObjectCompatEdgeCases } from './edge_cases.test.ts';
 import { test20CrossLanguageConformanceSpec } from './conformance.test.ts';
-import { test21DifferentialReactiveGraphFuzz } from './fuzz.test.ts';
+import {
+  test21DifferentialReactiveGraphFuzz,
+  test26ExceptionDiamondFuzz,
+  test27CompositeStoreTxFuzz,
+} from './fuzz.test.ts';
 import { test22Vue3Adapter } from './vue.test.ts';
 import { test23Solid2Adapter } from './solid.test.ts';
 import { testCorePrimitives } from './core_primitives.test.ts';
@@ -1746,7 +1750,7 @@ const SUITES: readonly Suite[] = [
   },
   {
     id: 21,
-    name: 'Fuzz: 400-step differential DAG + batch + optimistic rebase/settle + sub churn oracle',
+    name: 'Fuzz: 400-step differential 1-dep<->N-dep DAG + batch + optimistic rebase/settle + sub churn oracle',
     fn: test21DifferentialReactiveGraphFuzz,
   },
   {
@@ -1768,6 +1772,16 @@ const SUITES: readonly Suite[] = [
     id: 25,
     name: 'Core child scopes, peek, lenses, resources and graph snapshots',
     fn: testCorePrimitives,
+  },
+  {
+    id: 26,
+    name: 'Fuzz: 28-layer exception-injecting deep diamond O(V+E) recovery + hook/subscriber isolation',
+    fn: test26ExceptionDiamondFuzz,
+  },
+  {
+    id: 27,
+    name: 'Fuzz: 400-step composite ObjectStore + field + deleteKey + OptimisticLayer + STM Draft oracle',
+    fn: test27CompositeStoreTxFuzz,
   },
 ];
 

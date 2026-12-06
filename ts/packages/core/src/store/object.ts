@@ -20,6 +20,7 @@ export interface ObjectStore<T extends Record<string, any>> extends Atom<T> {
   set(next: T | ((prev: T) => T)): void;
   setValue(value: T): void;
   setKey<K extends keyof T>(key: K, value: T[K]): void;
+  deleteKey(key: keyof T): void;
   field<K extends keyof T>(key: K): Atom<T[K]>;
   subscribeField<R>(
     selector: (state: T) => R,
@@ -31,15 +32,20 @@ export interface ObjectStore<T extends Record<string, any>> extends Atom<T> {
 
 const UNSET = /* @__PURE__ */ Symbol();
 const EMPTY_TARGET = /* @__PURE__ */ Object.create(null);
+const hasOwn = Object.hasOwn;
 
-function setKeyOnObj<T extends Record<string, any>>(
+function patchKeyOnObj<T extends Record<string, any>>(
   prev: T,
   dk: string | symbol,
   value: unknown,
+  isDel?: boolean,
 ): T {
-  if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
+  if (isDel ? !hasOwn(prev, dk) : hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) {
+    return prev;
+  }
   const copy = { ...prev } as Record<PropertyKey, unknown>;
-  defineProp(copy, dk, value);
+  if (isDel) delete copy[dk];
+  else defineProp(copy, dk, value);
   return copy as T;
 }
 
@@ -52,6 +58,17 @@ function cloneIfShared<T extends Record<string, any>>(s: ObjectStoreImpl<T>): vo
     s._d = { ...s._d };
     s._sh = false;
   }
+}
+
+function mutateData<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  k: string | symbol,
+  val: unknown,
+  isDel: boolean,
+): void {
+  cloneIfShared(s);
+  if (isDel) delete (s._d as Record<PropertyKey, unknown>)[k];
+  else defineProp(s._d, k, val);
 }
 
 function swapRemoveAt<T extends Record<string, any>>(s: ObjectStoreImpl<T>, idx: number): void {
@@ -74,6 +91,24 @@ function swapRemoveAt<T extends Record<string, any>>(s: ObjectStoreImpl<T>, idx:
   }
 }
 
+function hasActiveIntents(atom: AtomNode<any>): boolean {
+  const intents = atom._ext?.intents;
+  return intents !== undefined && intents.length > 0;
+}
+
+function findKeyAtom<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  k: string | symbol,
+): AtomNode<any> | undefined {
+  if (s._la !== undefined && s._lk === k) return s._la;
+  const idx = s._ki.get(k);
+  if (idx === undefined) return undefined;
+  const atom = s._as[idx]!;
+  s._lk = k;
+  s._la = atom;
+  return atom;
+}
+
 function pruneKey<T extends Record<string, any>>(
   s: ObjectStoreImpl<T>,
   key: string | symbol,
@@ -81,9 +116,7 @@ function pruneKey<T extends Record<string, any>>(
 ): void {
   if (s._pin !== undefined && s._pin.has(key)) return;
   if (atom.flags & F_WATCHING) return;
-  if (atom._ext !== undefined && atom._ext.intents !== undefined && atom._ext.intents.length > 0) {
-    return;
-  }
+  if (hasActiveIntents(atom)) return;
   const idx = s._ki.get(key);
   if (idx === undefined || s._as[idx] !== atom) return;
   swapRemoveAt(s, idx);
@@ -95,14 +128,8 @@ function ensureKeyAtom<T extends Record<string, any>>(
   pin: boolean,
 ): AtomNode<any> {
   if (pin) (s._pin ??= new Set()).add(key);
-  if (s._la !== undefined && s._lk === key) return s._la;
-  const idx = s._ki.get(key);
-  if (idx !== undefined) {
-    const atom = s._as[idx]!;
-    s._lk = key;
-    s._la = atom;
-    return atom;
-  }
+  const hit = findKeyAtom(s, key);
+  if (hit !== undefined) return hit;
   const i = s._ks.length;
   let atom!: AtomNode<any>;
   atom = s._sc.atom((s._d as any)[key], {
@@ -128,14 +155,102 @@ function bumpRoot<T extends Record<string, any>>(s: ObjectStoreImpl<T>): void {
   }
 }
 
+function finishStoreWrite<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  prevSnap: T | undefined,
+): void {
+  const onSW = s._sc._inst?.onStoreWrite;
+  if (onSW !== undefined) {
+    s._sc.batch(() => {
+      bumpRoot(s);
+      onSW(s, prevSnap, readCommittedSnapshot(s));
+    });
+    return;
+  }
+  bumpRoot(s);
+}
+
+function commitKeyAtom<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  k: string | symbol,
+  atom: AtomNode<any>,
+  value: unknown,
+  isDel: boolean,
+  prevSnap: T | undefined,
+): void {
+  const prevVer = atom._version;
+  const hadEff = hasOwn(s._d, k);
+  s._sy = true;
+  try {
+    atom.setValue(value);
+  } finally {
+    s._sy = false;
+  }
+  const hasIntents = hasActiveIntents(atom);
+  const keepEff = !isDel || (hasIntents && atom._val !== undefined);
+  if (isDel && hasIntents) (s._del ??= new Set()).add(k);
+  else s._del?.delete(k);
+  const effPresenceChanged = hadEff !== keepEff;
+  if (keepEff ? !hadEff || !Object.is((s._d as any)[k], atom._val) : hadEff) {
+    mutateData(s, k, atom._val, !keepEff);
+  }
+  s._cv++;
+  const effChanged = atom._version !== prevVer || effPresenceChanged;
+  if (effPresenceChanged && atom._version === prevVer) {
+    emitAtom(atom, atom._val);
+  }
+  if (effChanged) bumpRoot(s);
+  const onSW = s._sc._inst?.onStoreWrite;
+  if (onSW !== undefined) onSW(s, prevSnap, readCommittedSnapshot(s));
+}
+
+function writeStoreKey<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  key: keyof T,
+  value: unknown,
+  isDel: boolean,
+): void {
+  const d = s._sc._draft;
+  const k = normKey(key);
+  if (d !== undefined) {
+    d.writeStore(s, (prev) => patchKeyOnObj(prev, k, value, isDel));
+    return;
+  }
+  const atom = findKeyAtom(s, k);
+  const wasDel = s._del?.has(k);
+  const hadKey =
+    !wasDel && (hasOwn(s._d, k) || (atom?._ext !== undefined && atom._ext.baseVal !== undefined));
+  const curBase = atom?._ext !== undefined ? atom._ext.baseVal : (s._d as any)[k];
+  if (isDel ? !hadKey : hadKey && Object.is(curBase, value)) return;
+
+  const onSW = s._sc._inst?.onStoreWrite;
+  const prevSnap = onSW !== undefined ? readCommittedSnapshot(s) : undefined;
+  if (atom === undefined) {
+    mutateData(s, k, value, isDel);
+    s._del?.delete(k);
+    s._cv++;
+    finishStoreWrite(s, prevSnap);
+    return;
+  }
+  if (isDel || s._rv._subs !== undefined || onSW !== undefined || atom._ext !== undefined) {
+    s._sc.batch(() => commitKeyAtom(s, k, atom, value, isDel, prevSnap));
+  } else {
+    commitKeyAtom(s, k, atom, value, isDel, prevSnap);
+  }
+}
+
 function syncFieldChange<T extends Record<string, any>>(
   s: ObjectStoreImpl<T>,
   key: string | symbol,
+  atom: AtomNode<any>,
   nextEff: unknown,
 ): void {
   if (s._sy) return;
-  cloneIfShared(s);
-  defineProp(s._d, key, nextEff);
+  const intents = hasActiveIntents(atom);
+  if (!hasOwn(s._d, key) && intents) (s._del ??= new Set()).add(key);
+  const del = s._del?.has(key) === true && nextEff === undefined && !intents;
+  mutateData(s, key, nextEff, del);
+  if (del) s._del!.delete(key);
   const rv = s._rv;
   rv._val++;
   rv._version++;
@@ -182,12 +297,17 @@ function getSelectorProxy<T extends Record<string, any>>(s: ObjectStoreImpl<T>):
 
 function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl<T>): T {
   const as = s._as;
+  const del = s._del;
   let copy: Record<PropertyKey, unknown> | undefined;
   for (let i = 0; i < as.length; i++) {
+    const k = s._ks[i]!;
     const ext = as[i]!._ext;
-    if (ext !== undefined && !Object.is((s._d as any)[s._ks[i]!], ext.baseVal)) {
+    if (ext === undefined) continue;
+    const isDel = del?.has(k);
+    if (isDel ? hasOwn(s._d, k) : !Object.is((s._d as any)[k], ext.baseVal)) {
       copy ??= { ...s._d };
-      defineProp(copy, s._ks[i]!, ext.baseVal);
+      if (isDel) delete copy[k];
+      else defineProp(copy, k, ext.baseVal);
     }
   }
   if (copy !== undefined) return copy as T;
@@ -197,23 +317,16 @@ function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl
 
 function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next: T): void {
   const prev = s._d;
-  if (Object.is(prev, next)) return;
+  if (Object.is(prev, next) && Object.is(readCommittedSnapshot(s), next)) return;
   const onSW = s._sc._inst?.onStoreWrite;
   const prevSnap = onSW !== undefined ? readCommittedSnapshot(s) : undefined;
   s._d = next;
   s._sh = true;
   s._cv++;
+  s._del = undefined;
 
-  const len = s._ks.length;
-  if (len === 0) {
-    if (onSW !== undefined) {
-      s._sc.batch(() => {
-        bumpRoot(s);
-        onSW(s, prevSnap, next);
-      });
-      return;
-    }
-    bumpRoot(s);
+  if (s._ks.length === 0) {
+    finishStoreWrite(s, prevSnap);
     return;
   }
 
@@ -226,27 +339,30 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
         if (
           !(a.flags & F_WATCHING) &&
           (s._pin === undefined || !s._pin.has(k)) &&
-          (a._ext === undefined || a._ext.intents === undefined || a._ext.intents.length === 0)
+          !hasActiveIntents(a)
         ) {
           swapRemoveAt(s, i);
           continue;
         }
         const nextVal = (next as any)[k];
+        const hasIntents = hasActiveIntents(a);
         if (nextVal !== undefined && a._ext === undefined && Object.is(a._val, nextVal)) {
           continue;
         }
         const prevVer = a._version;
         a.setValue(nextVal);
+        if (!hasOwn(next, k) && hasIntents) {
+          (s._del ??= new Set()).add(k);
+        }
         if (
           nextVal === undefined &&
           a._version === prevVer &&
-          Object.hasOwn(prev, k) !== Object.hasOwn(next, k)
+          hasOwn(prev, k) !== hasOwn(next, k)
         ) {
           emitAtom(a, a._val);
         }
         if (a._ext !== undefined && !Object.is((s._d as any)[k], a._val)) {
-          cloneIfShared(s);
-          defineProp(s._d, k, a._val);
+          if (hasIntents || hasOwn(next, k)) mutateData(s, k, a._val, false);
         }
       }
     } finally {
@@ -273,6 +389,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
   declare _la: AtomNode<any> | undefined;
   declare _px: T | undefined;
   declare _sy: boolean;
+  declare _del: Set<string | symbol> | undefined;
 
   constructor(sc: ScopeImpl, initial: T) {
     this._sc = sc;
@@ -288,6 +405,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
     this._la = undefined;
     this._px = undefined;
     this._sy = false;
+    this._del = undefined;
   }
 
   get _dep(): AtomNode<number> {
@@ -309,7 +427,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
   }
 
   _draftSetKey(prev: T, key: string | symbol, val: unknown): T {
-    return setKeyOnObj(prev, key, val);
+    return patchKeyOnObj(prev, key, val);
   }
 
   peek(): T {
@@ -344,86 +462,11 @@ class ObjectStoreImpl<T extends Record<string, any>>
   }
 
   setKey<K extends keyof T>(key: K, value: T[K]): void {
-    const d = this._sc._draft;
-    if (d !== undefined) {
-      const dk = normKey(key);
-      d.writeStore(this, (prev) => setKeyOnObj(prev, dk, value));
-      return;
-    }
-    const k = normKey(key);
-    let atom: AtomNode<any> | undefined;
-    if (this._la !== undefined && this._lk === k) {
-      atom = this._la;
-    } else {
-      const idx = this._ki.get(k);
-      if (idx !== undefined) {
-        atom = this._as[idx]!;
-        this._lk = k;
-        this._la = atom;
-      }
-    }
+    writeStoreKey(this, key, value, false);
+  }
 
-    if (atom !== undefined && atom._ext !== undefined && atom._ext.onValueChange !== undefined) {
-      const hadKey = value !== undefined || Object.hasOwn(this._d, k);
-      atom.setValue(value);
-      if (!hadKey && value === undefined && !Object.hasOwn(this._d, k)) {
-        const onSW = this._sc._inst?.onStoreWrite;
-        const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
-        cloneIfShared(this);
-        defineProp(this._d, k, undefined);
-        this._cv++;
-        const nextSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
-        this._sc.batch(() => {
-          emitAtom(atom, atom._val);
-          bumpRoot(this);
-          if (onSW !== undefined) onSW(this, prevSnap, nextSnap);
-        });
-      }
-      return;
-    }
-
-    const prev = (this._d as any)[k];
-    const hadKey = prev !== undefined || Object.hasOwn(this._d, k);
-    if (Object.is(prev, value) && hadKey) return;
-    const onSW = this._sc._inst?.onStoreWrite;
-    const prevSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
-    cloneIfShared(this);
-    defineProp(this._d, k, value);
-    this._cv++;
-    const nextSnap = onSW !== undefined ? readCommittedSnapshot(this) : undefined;
-
-    if (atom !== undefined) {
-      const rv = this._rv;
-      const notifyPresence = !hadKey && Object.is(atom._val, value);
-      if (rv._subs !== undefined || onSW !== undefined) {
-        this._sc.batch(() => {
-          if (notifyPresence) emitAtom(atom, value);
-          else atom.setValue(value);
-          if (rv._subs !== undefined) {
-            emitAtom(rv, rv._val + 1);
-          } else {
-            rv._val++;
-            rv._version++;
-          }
-          if (onSW !== undefined) onSW(this, prevSnap, nextSnap);
-        });
-      } else {
-        rv._val++;
-        rv._version++;
-        if (notifyPresence) emitAtom(atom, value);
-        else atom.setValue(value);
-      }
-      return;
-    }
-
-    if (onSW !== undefined) {
-      this._sc.batch(() => {
-        bumpRoot(this);
-        onSW(this, prevSnap, nextSnap);
-      });
-      return;
-    }
-    bumpRoot(this);
+  deleteKey(key: keyof T): void {
+    writeStoreKey(this, key, undefined, true);
   }
 
   field<K extends keyof T>(key: K): Atom<T[K]> {
@@ -433,19 +476,21 @@ class ObjectStoreImpl<T extends Record<string, any>>
     ext.storeParent = this;
     ext.storeKey = k;
     if (ext.onValueChange === undefined) {
-      ext.onValueChange = (_a, nextEff) => {
-        syncFieldChange(this, k, nextEff);
+      ext.onValueChange = (a, nextEff) => {
+        syncFieldChange(this, k, a, nextEff);
       };
     }
     if (ext.onBaseChange === undefined) {
       ext.onBaseChange = (_a, prevBase) => {
         if (this._sy) return;
+        const wasDel = this._del !== undefined && this._del.delete(k);
         this._cv++;
         const onSW = this._sc._inst?.onStoreWrite;
         if (onSW === undefined) return;
         const nextSnap = readCommittedSnapshot(this);
         const prevSnap = { ...nextSnap } as Record<PropertyKey, unknown>;
-        defineProp(prevSnap, k, prevBase);
+        if (wasDel) delete prevSnap[k];
+        else defineProp(prevSnap, k, prevBase);
         onSW(this, prevSnap, nextSnap);
       };
     }

@@ -37,8 +37,10 @@ function validateSpecFiles(): string {
     stmDraftCases?: unknown[];
     collectionTopKCases?: unknown[];
     wireFixtures?: Record<string, string>;
+    errorRecoveryDiamond?: { depth?: number; modulo?: number };
+    differentialFuzz?: { seed?: number; steps?: number; expectedTraceHash?: string };
   };
-  if (spec.version !== 3) {
+  if (spec.version !== 4) {
     throw new Error(`Unexpected spec/conformance.json version: ${String(spec.version)}`);
   }
   if (
@@ -47,7 +49,10 @@ function validateSpecFiles(): string {
     !Array.isArray(spec.collectionTopKCases) ||
     !Array.isArray(spec.collectionTransaction?.initial) ||
     !Array.isArray(spec.bridgeReplay?.steps) ||
-    spec.wireFixtures === undefined
+    spec.wireFixtures === undefined ||
+    spec.errorRecoveryDiamond?.depth === undefined ||
+    spec.differentialFuzz?.steps === undefined ||
+    typeof spec.differentialFuzz.expectedTraceHash !== 'string'
   ) {
     throw new Error('spec/conformance.json is missing required conformance sections');
   }

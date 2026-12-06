@@ -1,0 +1,515 @@
+//! Optional `serde` serialization and deserialization bridge for [`zwire_protocol`].
+//!
+//! Converts `serde::{Serialize, Deserialize}` domain types to and from [`WireValue`] using
+//! `zwire`'s canonical wire format (lossless decimal strings for `i64` / `u64` values outside
+//! `±(2^53 - 1)`), and provides [`SerdeWire<T>`] to plug any `serde` type directly into
+//! `zwire-protocol`'s [`WireCodec`]-based hydration and [`SyncBridge`](zwire_protocol::SyncBridge)
+//! without adding any dependencies to the core `zwire` workspace.
+#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![warn(missing_docs, missing_debug_implementations)]
+
+extern crate alloc;
+
+mod de;
+mod ser;
+
+use alloc::string::{String, ToString};
+use core::fmt;
+use core::ops::{Deref, DerefMut};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use zwire_protocol::{WireCodec, WireError, WireValue};
+
+pub use de::from_wire;
+pub use ser::to_wire;
+
+/// Error returned when converting between `serde` types and [`WireValue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerdeWireError {
+    message: String,
+    wire: Option<WireError>,
+}
+
+impl SerdeWireError {
+    /// Creates a custom error message.
+    pub fn custom(message: impl fmt::Display) -> Self {
+        Self {
+            message: message.to_string(),
+            wire: None,
+        }
+    }
+
+    /// Returns the underlying [`WireError`] when the failure originated from wire decoding.
+    pub const fn wire_error(&self) -> Option<&WireError> {
+        self.wire.as_ref()
+    }
+}
+
+impl fmt::Display for SerdeWireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl core::error::Error for SerdeWireError {}
+
+impl From<WireError> for SerdeWireError {
+    fn from(value: WireError) -> Self {
+        Self {
+            message: value.to_string(),
+            wire: Some(value),
+        }
+    }
+}
+
+impl serde::ser::Error for SerdeWireError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self::custom(msg)
+    }
+}
+
+impl serde::de::Error for SerdeWireError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self::custom(msg)
+    }
+}
+
+/// Wrapper implementing [`WireCodec`] for any `T: Serialize + DeserializeOwned + 'static`.
+///
+/// This lets `serde`-derived domain types participate directly in `hydratable`, `sync_hydratable`,
+/// and `SyncBridge` without manually implementing [`WireCodec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct SerdeWire<T>(pub T);
+
+impl<T> SerdeWire<T> {
+    /// Wraps `value` in a [`SerdeWire`] adapter.
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    /// Extracts the inner value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> Deref for SerdeWire<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for SerdeWire<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> From<T> for SerdeWire<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: Serialize + DeserializeOwned + 'static> WireCodec for SerdeWire<T> {
+    fn to_wire(&self) -> WireValue {
+        to_wire(&self.0).unwrap_or(WireValue::Null)
+    }
+
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        from_wire::<T>(value).map(Self).map_err(|err| {
+            err.wire_error()
+                .cloned()
+                .unwrap_or(WireError::TypeMismatch {
+                    expected: "serde wire value",
+                })
+        })
+    }
+}
+
+/// `#[serde(with = "zwire_serde::wire_value")]` helper module for [`WireValue`].
+pub mod wire_value {
+    use serde::ser::{SerializeMap, SerializeSeq};
+    use serde::{Deserializer, Serializer};
+    use zwire_protocol::WireValue;
+
+    use crate::de::deserialize_wire_value;
+
+    /// Serializes a [`WireValue`] to any `serde::Serializer` preserving canonical 64-bit integer rules.
+    pub fn serialize<S: Serializer>(value: &WireValue, serializer: S) -> Result<S::Ok, S::Error> {
+        match value {
+            WireValue::Null => serializer.serialize_unit(),
+            WireValue::Bool(b) => serializer.serialize_bool(*b),
+            WireValue::Int(i) => serializer.serialize_i64(*i),
+            WireValue::Float(f) => serializer.serialize_f64(*f),
+            WireValue::String(s) => serializer.serialize_str(s),
+            WireValue::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&WireValueRef(item))?;
+                }
+                seq.end()
+            }
+            WireValue::Object(map) => {
+                let mut m = serializer.serialize_map(Some(map.len()))?;
+                for (k, v) in map {
+                    m.serialize_entry(k, &WireValueRef(v))?;
+                }
+                m.end()
+            }
+        }
+    }
+
+    /// Deserializes a [`WireValue`] from any `serde::Deserializer`.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireValue, D::Error> {
+        deserialize_wire_value(deserializer)
+    }
+
+    pub(super) struct WireValueRef<'a>(pub(super) &'a WireValue);
+
+    impl serde::Serialize for WireValueRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serialize(self.0, serializer)
+        }
+    }
+}
+
+/// `#[serde(with = "zwire_serde::state_patch")]` helper module for [`StatePatch`](zwire_protocol::StatePatch).
+pub mod state_patch {
+    use alloc::string::String;
+    use core::fmt;
+    use serde::de::{self, MapAccess, Visitor};
+    use serde::ser::SerializeStruct;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zwire_protocol::{PatchOrigin, StatePatch, WireValue};
+
+    use super::wire_value::{WireValueRef, deserialize as deserialize_wire};
+
+    /// Serializes a [`StatePatch`] in canonical `spec/protocol.md` shape (`key`, `value`, `origin`, `txId`).
+    pub fn serialize<S: Serializer>(patch: &StatePatch, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut st = serializer.serialize_struct("StatePatch", 4)?;
+        st.serialize_field("key", &patch.key)?;
+        st.serialize_field("value", &WireValueRef(&patch.value))?;
+        st.serialize_field("origin", patch.origin.as_str())?;
+        st.serialize_field("txId", &patch.tx_id)?;
+        st.end()
+    }
+
+    /// Deserializes a [`StatePatch`] from canonical `spec/protocol.md` shape (`key`, `value`, `origin`, `txId`).
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<StatePatch, D::Error> {
+        enum Field {
+            Key,
+            Value,
+            Origin,
+            TxId,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D2: Deserializer<'de>>(de: D2) -> Result<Self, D2::Error> {
+                struct FieldVisitor;
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("StatePatch field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Field, E> {
+                        Ok(match v {
+                            "key" => Field::Key,
+                            "value" => Field::Value,
+                            "origin" => Field::Origin,
+                            "txId" => Field::TxId,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+                de.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct PatchVisitor;
+
+        impl<'de> Visitor<'de> for PatchVisitor {
+            type Value = StatePatch;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a StatePatch object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StatePatch, A::Error> {
+                let mut key: Option<String> = None;
+                let mut value: Option<WireValue> = None;
+                let mut origin: Option<PatchOrigin> = None;
+                let mut tx_id: Option<String> = None;
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Key => {
+                            if key.is_some() {
+                                return Err(de::Error::duplicate_field("key"));
+                            }
+                            key = Some(map.next_value()?);
+                        }
+                        Field::Value => {
+                            if value.is_some() {
+                                return Err(de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value_seed(WireSeed)?);
+                        }
+                        Field::Origin => {
+                            if origin.is_some() {
+                                return Err(de::Error::duplicate_field("origin"));
+                            }
+                            let raw: String = map.next_value()?;
+                            origin = Some(match raw.as_str() {
+                                "local" => PatchOrigin::Local,
+                                "remote" => PatchOrigin::Remote,
+                                _ => {
+                                    return Err(de::Error::invalid_value(
+                                        de::Unexpected::Str(&raw),
+                                        &"\"local\" or \"remote\"",
+                                    ));
+                                }
+                            });
+                        }
+                        Field::TxId => {
+                            if tx_id.is_some() {
+                                return Err(de::Error::duplicate_field("txId"));
+                            }
+                            tx_id = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                Ok(StatePatch {
+                    key: key.ok_or_else(|| de::Error::missing_field("key"))?,
+                    value: value.ok_or_else(|| de::Error::missing_field("value"))?,
+                    origin: origin.ok_or_else(|| de::Error::missing_field("origin"))?,
+                    tx_id: tx_id.ok_or_else(|| de::Error::missing_field("txId"))?,
+                })
+            }
+        }
+
+        struct WireSeed;
+        impl<'de> de::DeserializeSeed<'de> for WireSeed {
+            type Value = WireValue;
+            fn deserialize<D2: Deserializer<'de>>(self, de: D2) -> Result<WireValue, D2::Error> {
+                deserialize_wire(de)
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "StatePatch",
+            &["key", "value", "origin", "txId"],
+            PatchVisitor,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::format;
+    use alloc::vec;
+    use serde::{Deserialize, Serialize};
+    use zwire::prelude::*;
+    use zwire_protocol::WireError;
+
+    use super::{SerdeWire, SerdeWireError, from_wire, state_patch, to_wire, wire_value};
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    enum Kind {
+        Empty,
+        Tag(String),
+        Pair(i32, bool),
+        Detail { score: u64, note: Option<String> },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct Record {
+        id: i64,
+        seq: u64,
+        small: i16,
+        ratio: f32,
+        flags: (bool, u8),
+        tags: Vec<String>,
+        meta: BTreeMap<String, i32>,
+        kind: Kind,
+    }
+
+    #[test]
+    fn roundtrips_structs_enums_maps_tuples_and_lossless_64bit_integers() {
+        let mut meta = BTreeMap::new();
+        meta.insert("alpha".to_owned(), -7);
+        meta.insert("beta".to_owned(), 42);
+        let original = Record {
+            id: i64::MIN,
+            seq: u64::MAX,
+            small: -321,
+            ratio: 2.5,
+            flags: (true, 250),
+            tags: vec!["one".to_owned(), "한글/Ω".to_owned()],
+            meta,
+            kind: Kind::Detail {
+                score: (1_u64 << 53) + 5,
+                note: Some("ok".to_owned()),
+            },
+        };
+
+        let wire = to_wire(&original).expect("serialize to WireValue");
+        let obj = wire.as_object().expect("WireValue::Object");
+        assert_eq!(obj["id"], WireValue::String(i64::MIN.to_string()));
+        assert_eq!(obj["seq"], WireValue::String(u64::MAX.to_string()));
+        let detail = obj["kind"].as_object().unwrap()["Detail"]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            detail["score"],
+            WireValue::String(((1_u64 << 53) + 5).to_string())
+        );
+
+        let decoded: Record = from_wire(&wire).expect("deserialize from WireValue");
+        assert_eq!(decoded, original);
+
+        for variant in [
+            Kind::Empty,
+            Kind::Tag("hi".to_owned()),
+            Kind::Pair(9, false),
+        ] {
+            let w = to_wire(&variant).unwrap();
+            let round: Kind = from_wire(&w).unwrap();
+            assert_eq!(round, variant);
+        }
+
+        // Exact ±(2^53) boundaries
+        let max_safe_plus: i64 = 1_i64 << 53;
+        let min_safe_minus: i64 = -(1_i64 << 53);
+        assert_eq!(
+            to_wire(&max_safe_plus).unwrap(),
+            WireValue::String("9007199254740992".to_owned())
+        );
+        assert_eq!(
+            to_wire(&min_safe_minus).unwrap(),
+            WireValue::String("-9007199254740992".to_owned())
+        );
+        assert_eq!(
+            from_wire::<i64>(&to_wire(&max_safe_plus).unwrap()).unwrap(),
+            max_safe_plus
+        );
+        assert_eq!(
+            from_wire::<i64>(&to_wire(&min_safe_minus).unwrap()).unwrap(),
+            min_safe_minus
+        );
+    }
+
+    #[test]
+    fn serde_wire_works_with_scope_and_sync_scope_hydration() {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+        struct Session {
+            user: String,
+            seq: u64,
+        }
+
+        let scope = Scope::new();
+        let a = hydratable(
+            &scope,
+            "session",
+            SerdeWire::new(Session {
+                user: "Ada".to_owned(),
+                seq: 1_u64 << 60,
+            }),
+        );
+        let json = dehydrate_json(&scope);
+
+        let scope2 = Scope::new();
+        hydrate_json(&scope2, &json).unwrap();
+        let b = hydratable(&scope2, "session", SerdeWire::new(Session::default()));
+        assert_eq!(*scope2.get(b), *scope.get(a));
+
+        let sync_scope = SyncScope::new();
+        let s_atom = sync_hydratable(
+            &sync_scope,
+            "session",
+            SerdeWire::new(Session {
+                user: "Grace".to_owned(),
+                seq: u64::MAX,
+            }),
+        );
+        let sync_json = sync_dehydrate_json(&sync_scope);
+
+        let sync_scope2 = SyncScope::new();
+        sync_hydrate_json(&sync_scope2, &sync_json).unwrap();
+        let s_atom2 = sync_hydratable(&sync_scope2, "session", SerdeWire::new(Session::default()));
+        assert_eq!(*sync_scope2.get(s_atom2), *sync_scope.get(s_atom));
+    }
+
+    #[test]
+    fn wire_value_and_state_patch_serde_helpers_roundtrip() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Envelope {
+            #[serde(with = "wire_value")]
+            payload: WireValue,
+            #[serde(with = "state_patch")]
+            patch: StatePatch,
+        }
+
+        let env = Envelope {
+            payload: WireValue::Array(vec![
+                WireValue::Null,
+                WireValue::Bool(true),
+                WireValue::Int(123),
+                WireValue::String((1_i64 << 53).to_string()),
+                WireValue::Float(1.5),
+            ]),
+            patch: StatePatch {
+                key: "count".to_owned(),
+                value: WireValue::Int(42),
+                origin: PatchOrigin::Remote,
+                tx_id: "srv:9".to_owned(),
+            },
+        };
+
+        let encoded = to_wire(&env).unwrap();
+        let obj = encoded.as_object().unwrap();
+        assert_eq!(
+            obj["patch"].as_object().unwrap()["txId"],
+            WireValue::String("srv:9".to_owned())
+        );
+        let decoded: Envelope = from_wire(&encoded).unwrap();
+        assert_eq!(decoded, env);
+    }
+
+    #[test]
+    fn rejects_non_string_map_keys_out_of_range_and_missing_fields() {
+        let mut bad_map = BTreeMap::new();
+        bad_map.insert(1_i32, "one");
+        let err = to_wire(&bad_map).unwrap_err();
+        assert!(format!("{err}").contains("string"));
+
+        let huge = WireValue::Int(300);
+        let overflow: Result<u8, SerdeWireError> = from_wire(&huge);
+        assert_eq!(
+            overflow.unwrap_err().wire_error(),
+            Some(&WireError::OutOfRange)
+        );
+
+        #[derive(Debug, Deserialize)]
+        struct NeedBoth {
+            _a: i32,
+            _b: i32,
+        }
+        let mut partial = BTreeMap::new();
+        partial.insert("_a".to_owned(), WireValue::Int(1));
+        assert!(from_wire::<NeedBoth>(&WireValue::Object(partial)).is_err());
+    }
+}
+
+#[cfg(all(doctest, feature = "std"))]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
