@@ -18,7 +18,9 @@ import {
   createRoot,
   createScope,
   defaultScope,
+  disposeScope,
   onCleanup,
+  subscribe,
   type EqualityFn,
   type FieldSubscribable,
   type ReactiveScope,
@@ -101,7 +103,7 @@ function OwnedScopeProvider(props: ScopeProviderProps): ReactElement {
     const active = link;
     active.live++;
     active.unlink ??= createRoot((dispose) => {
-      onCleanup(() => scope.dispose());
+      onCleanup(() => disposeScope(scope));
       return dispose;
     }, owned.parent);
     return () => {
@@ -141,7 +143,7 @@ export function useSignal<T>(signal: ReadableSignal<T>, options?: HookOptions): 
   const ctx = useContext(ScopeContext);
   const activeScope = options?.scope ?? ctx;
   const sub = useCallback(
-    (notify: () => void) => activeScope.subscribe(signal, notify),
+    (notify: () => void) => subscribe(signal, notify, activeScope),
     [activeScope, signal],
   );
   const get = useCallback(() => signal.get(), [signal]);
@@ -188,9 +190,13 @@ export function useSelector<T, S>(
               },
               { equals: fieldEq },
             )
-          : activeScope.subscribe(source, (nextVal) => {
-              if (stabilizer.shouldNotify(nextVal)) onStoreChange();
-            });
+          : subscribe(
+              source,
+              (nextVal) => {
+                if (stabilizer.shouldNotify(nextVal)) onStoreChange();
+              },
+              activeScope,
+            );
       return () => {
         if (notifyRef.current === onStoreChange) notifyRef.current = undefined;
         unsub();

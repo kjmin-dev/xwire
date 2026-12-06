@@ -7,7 +7,7 @@ Every reactive primitive in `zwire` belongs to a **scope** (`ReactiveScope` in T
 In browser single-page apps, top-level helpers (`atom`, `computed`, `effect`, `batch`) default to `defaultScope` for zero ceremony. On the server—or in tests and multi-tenant workers—create an isolated scope per request:
 
 ```ts
-import { atom, computed, createScope } from '@zwire/core';
+import { atom, computed, createScope, disposeScope } from '@zwire/core';
 
 export function renderRequest(initialCount: number) {
   const scope = createScope({ mode: 'ssr' });
@@ -16,7 +16,7 @@ export function renderRequest(initialCount: number) {
     const doubled = computed(() => count.get() * 2, { scope });
     return `Count: ${doubled.get()}`;
   } finally {
-    scope.dispose();
+    disposeScope(scope);
   }
 }
 ```
@@ -39,11 +39,11 @@ assert_eq!(scope.get(doubled), 42);
 Defining state at module scope without leaking it across requests is handled by `scoped(factory)`. The factory runs lazily on first access for a given scope—untracked and detached from the caller's owner—and returns the same instance on subsequent calls for that scope:
 
 ```ts
-import { createScope, scoped } from '@zwire/core';
+import { atom, computed, createScope, scoped } from '@zwire/core';
 
 export const counterModel = scoped((scope) => {
-  const count = scope.atom(0);
-  const doubled = scope.computed(() => count.get() * 2);
+  const count = atom(0, { scope });
+  const doubled = computed(() => count.get() * 2, { scope });
   return { count, doubled };
 });
 

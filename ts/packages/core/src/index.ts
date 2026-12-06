@@ -1,3 +1,5 @@
+export { computed, subscribe } from './core/computed.ts';
+export { effect } from './core/effect.ts';
 export { NotReady, isNotReady } from './core/not_ready.ts';
 export {
   catchError,
@@ -9,21 +11,20 @@ export {
   type Owner,
   type Scoped,
 } from './core/owner.ts';
-export { shallowEqual } from './core/shallow.ts';
 export {
   atom,
   batch,
-  computed,
   createChildScope,
   createScope,
   defaultScope,
-  effect,
+  disposeScope,
+  flush,
   onUnwatched,
   onWatched,
-  subscribe,
   untracked,
-  watch,
 } from './core/scope.ts';
+export { shallowEqual } from './core/shallow.ts';
+export { watch } from './core/watch.ts';
 
 export type {
   Atom,

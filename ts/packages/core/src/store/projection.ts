@@ -1,4 +1,4 @@
-import { resolveScope, runUntracked } from '../core/internal.ts';
+import { ComputedNode, resolveScope, runBatch, runUntracked } from '../core/internal.ts';
 import { onCleanup } from '../core/owner.ts';
 import type {
   FieldSubscribable,
@@ -21,7 +21,7 @@ export function createProjection<T extends Record<string, any>>(
   const store = createObjectStore<T>({ ...initial }, sc);
   let runVer = 0;
 
-  const runner = sc.computed<number>(() => {
+  const runner = new ComputedNode<number>(sc, () => {
     const base = runUntracked(sc, () => store.peek());
     const writes = new Map<string | symbol, unknown>();
     const deletes = new Set<string | symbol>();
@@ -77,7 +77,7 @@ export function createProjection<T extends Record<string, any>>(
 
     if (writes.size > 0 || deletes.size > 0) {
       runUntracked(sc, () => {
-        sc.batch(() => {
+        runBatch(sc, () => {
           for (const [k, v] of writes) {
             if (!hasOwn(base, k) || !Object.is((base as any)[k], v)) {
               store.setKey(k as keyof T, v as T[keyof T]);

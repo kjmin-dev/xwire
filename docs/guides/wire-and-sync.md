@@ -4,7 +4,7 @@
 
 ## Out-of-order SSR hydration
 
-Mark atoms with a stable wire key via `hydratable(key, initial, { scope })` (or `scope.atom(initial, { key })`). Calling `hydrate(scope, snapshot)` before or after atoms are created works identically: buffered entries are stored in `scope._hydrated` and **deleted on first consume**, keeping memory bounded.
+Mark atoms with a stable wire key via `hydratable(key, initial, { scope })` (or `atom(initial, { key, scope })`). Calling `hydrate(scope, snapshot)` before or after atoms are created works identically: buffered entries are stored in `scope._hydrated` and **deleted on first consume**, keeping memory bounded.
 
 ```ts
 import { createScope } from '@zwire/core';

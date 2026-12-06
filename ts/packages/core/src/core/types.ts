@@ -81,22 +81,4 @@ export type WatchCallback<T> = (
 export interface ReactiveScope {
   readonly mode: ScopeMode;
   readonly disposed: boolean;
-  atom<T>(initial: T, options?: AtomOptions<T>): Atom<T>;
-  computed<T>(fn: (prev?: T) => T, options?: ComputedOptions<T>): Computed<T>;
-  subscribe<T>(sig: ReadableSignal<T>, listener: Subscriber<T>): Unsubscribe;
-  effect(fn: EffectFn): Unsubscribe;
-  effect<T>(
-    compute: (prev: T | undefined) => T,
-    apply: (value: T, prev: T | undefined) => CleanupFn | void,
-    options?: SplitEffectOptions<T>,
-  ): Unsubscribe;
-  watch<T>(
-    source: ReadableSignal<T>,
-    callback: WatchCallback<T>,
-    options?: WatchOptions<T>,
-  ): Unsubscribe;
-  batch<R>(fn: () => R): R;
-  untracked<R>(fn: () => R): R;
-  flush(): void;
-  dispose(): void;
 }

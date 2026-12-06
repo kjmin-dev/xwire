@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createComponent, type Element as SolidElement } from 'solid-js';
 import { renderToString } from '@solidjs/web';
-import { createScope, defaultScope, type Atom, type ReactiveScope } from '@zwire/core';
+import { createScope, defaultScope, type Atom, type ReactiveScope, atom } from '@zwire/core';
 import { ScopeProvider, useSignal, useSelector, useScope } from '@zwire/solid';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 
@@ -32,8 +32,8 @@ function testSsrRenderingAndScopeIsolation(): void {
   // Requests render against isolated SSR scopes
   const ssr1 = createScope({ mode: 'ssr' });
   const ssr2 = createScope({ mode: 'ssr' });
-  const user1 = ssr1.atom<User>({ name: 'Ada', score: 10 });
-  const user2 = ssr2.atom<User>({ name: 'Grace', score: 20 });
+  const user1 = atom<User>({ name: 'Ada', score: 10 }, { scope: ssr1 });
+  const user2 = atom<User>({ name: 'Grace', score: 20 }, { scope: ssr2 });
   assert.strictEqual(renderProfile(ssr1, user1), 'Ada:10:10');
   assert.strictEqual(renderProfile(ssr2, user2), 'Grace:20:20');
   assert.strictEqual(subLinkCount(user1), 0);
@@ -42,7 +42,7 @@ function testSsrRenderingAndScopeIsolation(): void {
   // A client-mode scope rendered on the server must not retain any subscription either:
   // the render root is disposed once the document has been produced.
   const clientScope = createScope();
-  const clientUser = clientScope.atom<User>({ name: 'Linus', score: 30 });
+  const clientUser = atom<User>({ name: 'Linus', score: 30 }, { scope: clientScope });
   assert.strictEqual(renderProfile(clientScope, clientUser), 'Linus:30:30');
   assert.strictEqual(subLinkCount(clientUser), 0);
 

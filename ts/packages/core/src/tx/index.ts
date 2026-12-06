@@ -19,6 +19,7 @@ import {
   recomputeAtomEffectiveValue,
   resolveScope,
   restoreAtomBase,
+  runBatch,
   runUntracked,
   shouldForwardCapturedWrite,
   syncRollbackEffects,
@@ -274,7 +275,7 @@ class OptimisticLayerImpl implements OptimisticLayer {
     }
     const trace = this._sc._inst?.onOptimisticLayer;
     if (trace) {
-      this._sc.batch(() => {
+      runBatch(this._sc, () => {
         applyAtomEffectiveValue(atom, nextEff);
         trace('update', this._seq, atom);
       });
@@ -617,7 +618,7 @@ class DraftImpl implements Draft, DraftInterceptor {
     const prevDraft = sc._draft;
     sc._draft = undefined;
     try {
-      sc.batch(() => {
+      runBatch(sc, () => {
         runAtomic(sc, () => {
           if (storeWrites !== undefined) {
             for (const [store, val] of storeWrites) store._draftCommit(val);

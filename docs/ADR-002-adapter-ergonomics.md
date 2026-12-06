@@ -96,13 +96,13 @@ export function scoped<T>(factory: (scope: ReactiveScope) => T): Scoped<T>;
 
 ```ts
 // state/account.ts: a definition, no state at module level
-import { scoped } from '@zwire/core';
+import { atom, scoped } from '@zwire/core';
 import { hydratable } from '@zwire/core/protocol';
 import { resource } from '@zwire/core/resource';
 
 export const account = scoped((scope) => ({
   balance: hydratable('balance', 0, { scope }),
-  note: scope.atom(''),
+  note: atom('', { scope }),
   profile: resource((signal) => fetchProfile(signal), { scope, lazy: true }),
 }));
 

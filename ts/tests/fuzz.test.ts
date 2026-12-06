@@ -6,6 +6,9 @@ import {
   type Atom,
   type Computed,
   type Unsubscribe,
+  atom,
+  batch,
+  computed,
 } from '../packages/core/src/index.ts';
 import {
   StmConflictError,
@@ -48,7 +51,7 @@ export function test21DifferentialReactiveGraphFuzz(): void {
 
   // 6 base atoms (0..3 numeric values, 4..5 dynamic branch selectors)
   const committed = [1, 2, 3, 4, 0, 1];
-  const atoms: Atom<number>[] = committed.map((v) => scope.atom(v));
+  const atoms: Atom<number>[] = committed.map((v) => atom(v, { scope: scope }));
 
   const layers: ActiveLayer[] = [];
 
@@ -68,33 +71,45 @@ export function test21DifferentialReactiveGraphFuzz(): void {
 
   // Multi-layer DAG mixing diamonds, early-cutoff modulo nodes, and dynamic branches:
   // Layer 1 (4 nodes)
-  const c0 = scope.computed(() => atoms[0]!.get() + atoms[1]!.get());
-  const c1 = scope.computed(() => atoms[1]!.get() * 2 - atoms[2]!.get());
-  const c2 = scope.computed(() => (atoms[2]!.get() + atoms[3]!.get()) & 3); // frequent early cutoff
-  const c3 = scope.computed(() => (atoms[4]!.get() % 2 === 0 ? atoms[0]!.get() : atoms[3]!.get()));
+  const c0 = computed(() => atoms[0]!.get() + atoms[1]!.get(), { scope: scope });
+  const c1 = computed(() => atoms[1]!.get() * 2 - atoms[2]!.get(), { scope: scope });
+  const c2 = computed(() => (atoms[2]!.get() + atoms[3]!.get()) & 3, { scope: scope }); // frequent early cutoff
+  const c3 = computed(() => (atoms[4]!.get() % 2 === 0 ? atoms[0]!.get() : atoms[3]!.get()), {
+    scope: scope,
+  });
 
   // Layer 2 (4 nodes: diamonds + dynamic branch switching over Layer 1)
-  const c4 = scope.computed(() => c0.get() + c1.get());
-  const c5 = scope.computed(() =>
-    atoms[5]!.get() % 2 === 0 ? c0.get() + c2.get() : c1.get() + c3.get(),
+  const c4 = computed(() => c0.get() + c1.get(), { scope: scope });
+  const c5 = computed(
+    () => (atoms[5]!.get() % 2 === 0 ? c0.get() + c2.get() : c1.get() + c3.get()),
+    { scope: scope },
   );
-  const c6 = scope.computed(() => (c2.get() >= 2 ? c3.get() * 3 : c0.get() - c3.get()));
-  const c7 = scope.computed(() => (c4.get() + c5.get()) % 7); // early cutoff diamond join
+  const c6 = computed(() => (c2.get() >= 2 ? c3.get() * 3 : c0.get() - c3.get()), { scope: scope });
+  const c7 = computed(() => (c4.get() + c5.get()) % 7, { scope: scope }); // early cutoff diamond join
 
   // Layer 3 (4 top-level outputs)
-  const c8 = scope.computed(() => c4.get() + c6.get() + c7.get());
-  const c9 = scope.computed(() => (atoms[4]!.get() % 3 === 0 ? c5.get() : c6.get()) + c7.get());
-  const c10 = scope.computed(() => c8.get() - c9.get());
-  const c11 = scope.computed(() => (c7.get() === 0 ? atoms[2]!.get() : c8.get() + c10.get()));
+  const c8 = computed(() => c4.get() + c6.get() + c7.get(), { scope: scope });
+  const c9 = computed(() => (atoms[4]!.get() % 3 === 0 ? c5.get() : c6.get()) + c7.get(), {
+    scope: scope,
+  });
+  const c10 = computed(() => c8.get() - c9.get(), { scope: scope });
+  const c11 = computed(() => (c7.get() === 0 ? atoms[2]!.get() : c8.get() + c10.get()), {
+    scope: scope,
+  });
 
   // Layer 4 (4 single-root fast-path & 1-dep <-> N-dep dynamic branch computeds)
-  const c12 = scope.computed(() => atoms[0]!.get() * 3);
-  const c13 = scope.computed(() => c12.get() + 7);
-  const c14 = scope.computed(() => {
-    const sel = atoms[4]!.get();
-    return sel % 3 === 0 ? sel : sel + atoms[0]!.get() + c13.get();
+  const c12 = computed(() => atoms[0]!.get() * 3, { scope: scope });
+  const c13 = computed(() => c12.get() + 7, { scope: scope });
+  const c14 = computed(
+    () => {
+      const sel = atoms[4]!.get();
+      return sel % 3 === 0 ? sel : sel + atoms[0]!.get() + c13.get();
+    },
+    { scope: scope },
+  );
+  const c15 = computed(() => (c13.get() % 2 === 0 ? c13.get() : c13.get() + c14.get()), {
+    scope: scope,
   });
-  const c15 = scope.computed(() => (c13.get() % 2 === 0 ? c13.get() : c13.get() + c14.get()));
 
   const computeds: Computed<number>[] = [
     c0,
@@ -184,14 +199,14 @@ export function test21DifferentialReactiveGraphFuzz(): void {
       for (const [idx, s] of subs) beforeCalls.set(idx, s.calls);
 
       const writes = 2 + (rng() % 4);
-      scope.batch(() => {
+      batch(() => {
         for (let w = 0; w < writes; w++) {
           const idx = rng() % atoms.length;
           const nextVal = (rng() % 21) - 10;
           committed[idx] = nextVal;
           atoms[idx]!.set(nextVal);
         }
-      });
+      }, scope);
 
       for (const [idx, s] of subs) {
         const delta = s.calls - (beforeCalls.get(idx) ?? 0);
@@ -283,7 +298,7 @@ export function test26ExceptionDiamondFuzz(): void {
   const DEPTH = 28;
   const TOTAL_COMPUTEDS = 1 + DEPTH * 3; // 85 nodes -> 2^28 paths
 
-  const root = scope.atom(1);
+  const root = atom(1, { scope: scope });
   let failCompute = false;
   let failEquals = false;
   let failWatch = false;
@@ -291,7 +306,7 @@ export function test26ExceptionDiamondFuzz(): void {
   let failSub = false;
   let evals = 0;
 
-  const gate = scope.computed(
+  const gate = computed(
     () => {
       evals++;
       const v = root.get();
@@ -303,24 +318,34 @@ export function test26ExceptionDiamondFuzz(): void {
         if (failEquals) throw new Error('fuzz-equals-boom');
         return Object.is(a, b);
       },
+      scope: scope,
     },
   );
 
   let prev: Computed<number> = gate;
   for (let i = 0; i < DEPTH; i++) {
     const p = prev;
-    const left = scope.computed(() => {
-      evals++;
-      return (p.get() + 1) % MOD;
-    });
-    const right = scope.computed(() => {
-      evals++;
-      return (p.get() + 2) % MOD;
-    });
-    prev = scope.computed(() => {
-      evals++;
-      return (left.get() + right.get()) % MOD;
-    });
+    const left = computed(
+      () => {
+        evals++;
+        return (p.get() + 1) % MOD;
+      },
+      { scope: scope },
+    );
+    const right = computed(
+      () => {
+        evals++;
+        return (p.get() + 2) % MOD;
+      },
+      { scope: scope },
+    );
+    prev = computed(
+      () => {
+        evals++;
+        return (left.get() + right.get()) % MOD;
+      },
+      { scope: scope },
+    );
   }
 
   function oracleDiamond(base: number): number {
@@ -344,14 +369,14 @@ export function test26ExceptionDiamondFuzz(): void {
   });
 
   // Watch/unwatch hook target
-  const hookAtom = scope.atom(10);
+  const hookAtom = atom(10, { scope: scope });
   const stopW = onWatched(hookAtom, () => {
     if (failWatch) throw new Error('fuzz-watch-boom');
   });
   const stopU = onUnwatched(hookAtom, () => {
     if (failUnwatch) throw new Error('fuzz-unwatch-boom');
   });
-  const hookComputed = scope.computed(() => hookAtom.get() * 2);
+  const hookComputed = computed(() => hookAtom.get() * 2, { scope: scope });
 
   let expectedRoot = 1;
   let poisoned = false;

@@ -92,42 +92,43 @@ Adapter subpaths (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) im
 | `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | — | — | — |
 | `@tanstack/store { createStore, createAtom, batch }` | 4,270 | 1,631 | — | — | — |
 | `@tanstack/store (export *)` | 6,885 | 2,344 | — | — | — |
-| `@zwire/core { atom, computed, subscribe, batch }` | 15,863 | 5,322 | — | — | 5,600 standalone |
-| `@zwire/core (export *)` | 18,723 | 6,263 | — | — | 6,400 standalone |
-| `@zwire/core/tx` | 25,144 | 8,293 | 9,333 | +3,070 | 4,500 delta |
-| `@zwire/core/collections { createCollection }` | 28,293 | 9,132 | 10,143 | +3,880 | 4,500 delta |
-| `@zwire/core/collections (export *)` | 33,760 | 10,669 | 11,686 | +5,423 | 5,500 delta |
-| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 17,501 | 5,900 | 6,927 | +664 | 1,500 delta |
-| `@zwire/core/protocol (export *)` | 22,783 | 7,805 | 8,816 | +2,553 | 3,500 delta |
-| `@zwire/core/store { createObjectStore }` | 22,289 | 7,364 | 8,390 | +2,127 | 3,500 delta |
-| `@zwire/core/store { createDeepStore }` | 22,522 | 7,322 | 8,308 | +2,045 | 3,500 delta |
-| `@zwire/core/optics` | 19,996 | 6,693 | 7,727 | +1,464 | 2,500 delta |
-| `@zwire/react` | 18,861 | 6,309 | 7,255 | +992 | 1,500 delta |
-| `@zwire/vue` | 17,538 | 5,892 | 6,881 | +618 | 1,500 delta |
-| `@zwire/solid` | 17,030 | 5,712 | 6,707 | +444 | 1,500 delta |
-| `@zwire/svelte` | 17,394 | 5,826 | 6,812 | +549 | 1,500 delta |
-| `@zwire/react/tx` | 28,440 | 9,512 | 10,488 | +1,155 | 1,300 delta |
-| `@zwire/vue/tx` | 28,570 | 9,530 | 10,523 | +1,190 | 1,300 delta |
-| `@zwire/solid/tx` | 28,218 | 9,421 | 10,407 | +1,074 | 1,300 delta |
-| `@zwire/svelte/tx` | 28,245 | 9,436 | 10,413 | +1,080 | 1,300 delta |
-| `@zwire/react/collections` | 16,094 | 5,421 | 11,883 | +197 | 500 delta |
-| `@zwire/vue/collections` | 16,538 | 5,570 | 12,029 | +343 | 500 delta |
-| `@zwire/solid/collections` | 16,294 | 5,464 | 11,921 | +235 | 500 delta |
-| `@zwire/svelte/collections` | 16,498 | 5,559 | 12,026 | +340 | 500 delta |
-| `@zwire/react/resource` | 16,502 | 5,540 | 7,488 | +283 | 600 delta |
-| `@zwire/vue/resource` | 16,700 | 5,614 | 7,560 | +355 | 600 delta |
-| `@zwire/solid/resource` | 16,803 | 5,627 | 7,562 | +357 | 600 delta |
-| `@zwire/svelte/resource` | 16,571 | 5,557 | 7,503 | +298 | 600 delta |
-| `@zwire/react/protocol` | 16,900 | 5,649 | 8,985 | +169 | 500 delta |
-| `@zwire/vue/protocol` | 17,154 | 5,803 | 9,116 | +300 | 500 delta |
-| `@zwire/solid/protocol` | 16,963 | 5,672 | 9,014 | +198 | 500 delta |
-| `@zwire/svelte/protocol` | 16,732 | 5,639 | 8,957 | +141 | 500 delta |
+| `@zwire/core { atom, batch }` | 7,996 | 2,934 | — | — | 3,150 standalone |
+| `@zwire/core { atom, computed, subscribe, batch }` | 12,594 | 4,386 | — | — | 4,600 standalone |
+| `@zwire/core (export *)` | 18,410 | 6,264 | — | — | 6,400 standalone |
+| `@zwire/core/tx` | 21,250 | 7,166 | 9,343 | +3,079 | 4,500 delta |
+| `@zwire/core/collections { createCollection }` | 21,073 | 6,987 | 10,161 | +3,897 | 4,500 delta |
+| `@zwire/core/collections (export *)` | 30,109 | 9,634 | 11,697 | +5,433 | 5,500 delta |
+| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,877 | 3,598 | 6,929 | +665 | 1,500 delta |
+| `@zwire/core/protocol (export *)` | 15,935 | 5,785 | 8,817 | +2,553 | 3,500 delta |
+| `@zwire/core/store { createObjectStore }` | 18,654 | 6,325 | 8,410 | +2,146 | 3,500 delta |
+| `@zwire/core/store { createDeepStore }` | 18,893 | 6,282 | 8,312 | +2,048 | 3,500 delta |
+| `@zwire/core/optics` | 16,487 | 5,693 | 7,742 | +1,478 | 2,500 delta |
+| `@zwire/react` | 12,832 | 4,617 | 7,260 | +996 | 1,500 delta |
+| `@zwire/vue` | 10,633 | 3,909 | 6,889 | +625 | 1,500 delta |
+| `@zwire/solid` | 10,135 | 3,717 | 6,693 | +429 | 1,500 delta |
+| `@zwire/svelte` | 10,499 | 3,849 | 6,807 | +543 | 1,500 delta |
+| `@zwire/react/tx` | 25,566 | 8,726 | 10,484 | +1,141 | 1,300 delta |
+| `@zwire/vue/tx` | 25,696 | 8,750 | 10,508 | +1,165 | 1,300 delta |
+| `@zwire/solid/tx` | 25,345 | 8,636 | 10,392 | +1,049 | 1,300 delta |
+| `@zwire/svelte/tx` | 25,371 | 8,648 | 10,413 | +1,070 | 1,300 delta |
+| `@zwire/react/collections` | 8,723 | 3,275 | 11,885 | +188 | 500 delta |
+| `@zwire/vue/collections` | 9,153 | 3,436 | 12,038 | +341 | 500 delta |
+| `@zwire/solid/collections` | 8,912 | 3,329 | 11,924 | +227 | 500 delta |
+| `@zwire/svelte/collections` | 9,125 | 3,438 | 12,034 | +337 | 500 delta |
+| `@zwire/react/resource` | 9,133 | 3,393 | 7,482 | +279 | 600 delta |
+| `@zwire/vue/resource` | 9,317 | 3,476 | 7,566 | +363 | 600 delta |
+| `@zwire/solid/resource` | 9,423 | 3,483 | 7,548 | +345 | 600 delta |
+| `@zwire/svelte/resource` | 9,205 | 3,418 | 7,516 | +313 | 600 delta |
+| `@zwire/react/protocol` | 8,910 | 3,281 | 8,985 | +168 | 500 delta |
+| `@zwire/vue/protocol` | 9,161 | 3,436 | 9,116 | +299 | 500 delta |
+| `@zwire/solid/protocol` | 8,974 | 3,293 | 8,999 | +182 | 500 delta |
+| `@zwire/svelte/protocol` | 8,762 | 3,214 | 8,943 | +126 | 500 delta |
 
 ---
 
 ## 4. Honest Trade-Offs & Rust Release Benchmarks
 
-1. **Bundle Size Floor vs `@tanstack/store`:** `@zwire/core` (`5.96 KB` gz full / `5.20 KB` gz minimal) is larger than full `@tanstack/store` (`2.29 KB` gz) and minimal `{ createAtom, batch }` (`1.45 KB` gz). That footprint buys zero-global SSR scopes with `dispose()`, monomorphic core fast paths, 2-phase split `effect()`, `watch()`, optional microtask `scheduler` + `flush()`, lexical `Owner` tree (`createRoot`/`onCleanup`/`catchError`), `NotReady` sentinel, `shallowEqual`, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks with activation rollback, and 5 extension slots.
+1. **Bundle Size Floor vs `@tanstack/store`:** With free-function-only `ReactiveScope` tree-shaking, `@zwire/core` scales from **`2.87 KB` gz** (`{ atom, batch }`) and **`4.28 KB` gz** (`{ atom, computed, subscribe, batch }`) to **`6.12 KB` gz** (`export *`), compared to `@tanstack/store` (`1.45 KB` gz minimal / `2.29 KB` gz full). That footprint buys zero-global SSR scopes with `disposeScope()`, monomorphic core fast paths, 2-phase split `effect()`, `watch()`, optional microtask `scheduler` + `flush()`, lexical `Owner` tree (`createRoot`/`onCleanup`/`catchError`), `NotReady` sentinel, `shallowEqual`, `WeakRef`-verified GC-safe unwatched computeds, cycle detection, zero-try exception-safe flush recovery, `undefined`-safe equality, nested duplicate-link prevention, TC39 `onWatched`/`onUnwatched` hooks with activation rollback, and 5 extension slots.
 2. **V8 Deep Diamond Full Propagation (`B3a`):** `@zwire/core` sweeps JSC (`3.82 µs` vs `4.02–4.09 µs`) and V8 `B1`/`B3b`, while on V8 `B3a` is `4.58 µs` vs `4.16–4.53 µs` due to per-evaluation cycle-stamped edge dedup (`_m`) that fixes Gate 12 (where `@tanstack/store` fails with duplicate edges).
 3. **JSC Dictionary Spread on 1:1 Whole-Object Snapshots (`B2b-1`):** Calling whole-object `store.get()` after every single `setKey()` on a 1,000-key dictionary object incurs JSC's `{ ...obj }` spread cost (`35.1 µs` vs `2.00 µs` on V8, though still `3.3x–3.6x` faster than TanStack). All 4 UI adapters route `useSelector` through duck-typed `FieldSubscribable` (`subscribeField`) to avoid whole-object snapshots completely.
 

@@ -1,6 +1,6 @@
 import { createElement as h, useState, type SubmitEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createScope } from '@zwire/core';
+import { createScope, disposeScope } from '@zwire/core';
 import { ScopeProvider, useSignal } from '@zwire/react';
 import { useOptimisticLayer } from '@zwire/react/tx';
 import { hydratable } from '@zwire/core/protocol';
@@ -78,7 +78,7 @@ export function mountBook(container: Element, engine: OrderBook): () => void {
   return () => {
     root.unmount();
     connection.dispose();
-    scope.dispose();
+    disposeScope(scope);
     peer.free();
   };
 }

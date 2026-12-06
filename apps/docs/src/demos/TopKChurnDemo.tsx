@@ -1,4 +1,4 @@
-import { createScope, type ReactiveScope } from "@zwire/core";
+import { createScope, disposeScope, type ReactiveScope } from "@zwire/core";
 import { createCollection, type Collection } from "@zwire/core/collections";
 import { useEffect, useRef, useState } from "react";
 
@@ -50,7 +50,7 @@ export function TopKChurnDemo() {
   const ref = useRef<CollectionState | null>(null);
 
   const rebuild = (count: number) => {
-    ref.current?.scope.dispose();
+    if (ref.current) disposeScope(ref.current.scope);
     const { state, buildMs: ms, top } = createIndexed(count);
     ref.current = state;
     setRowCount(count);
@@ -64,7 +64,7 @@ export function TopKChurnDemo() {
   useEffect(() => {
     rebuild(10_000);
     return () => {
-      ref.current?.scope.dispose();
+      if (ref.current) disposeScope(ref.current.scope);
     };
   }, []);
 

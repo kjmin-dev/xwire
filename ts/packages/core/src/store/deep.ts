@@ -1,10 +1,14 @@
 import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
+  ComputedNode,
   ScopeImpl,
+  createAtom,
   defineProp,
   emitAtom,
   resolveScope,
+  runBatch,
+  runUntracked,
   type DraftStoreTarget,
 } from '../core/internal.ts';
 import type {
@@ -380,7 +384,7 @@ class PathTrieNode {
     this._sc = sc;
     this._pa = pa;
     this._k = k;
-    this._sig = sc.atom(0, {
+    this._sig = createAtom(sc, 0, {
       onUnwatched: () => {
         pruneTrie(this);
       },
@@ -402,7 +406,7 @@ function applyDeepSet<T extends Record<string, any>>(s: DeepStoreImpl<T>, next: 
     rt._sig._version++;
     return;
   }
-  s._sc.batch(() => {
+  runBatch(s._sc, () => {
     diffTrie(rt, prev, next, false);
     if (onSW !== undefined) onSW(s, prev, next);
   });
@@ -439,7 +443,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
   }
 
   peek(): T {
-    return this._sc.untracked(() => this.get());
+    return runUntracked(this._sc, () => this.get());
   }
 
   get(): T {
@@ -512,7 +516,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
       return;
     }
 
-    this._sc.batch(() => {
+    runBatch(this._sc, () => {
       bumpSig(rt._sig);
       if (child !== undefined) {
         diffTrie(child, prevVal, value, !hadKey);
@@ -556,7 +560,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
       return;
     }
 
-    this._sc.batch(() => {
+    runBatch(this._sc, () => {
       bumpSig(rt._sig);
       if (child !== undefined) {
         diffTrie(child, prevVal, undefined, true);
@@ -566,7 +570,8 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
   }
 
   select<R>(selector: (state: T) => R, options?: DeepSelectOptions<R>): Computed<R> {
-    return this._sc.computed(
+    return new ComputedNode(
+      this._sc,
       () => {
         const d = this._sc._draft;
         if (d !== undefined) {

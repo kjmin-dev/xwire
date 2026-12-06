@@ -1,12 +1,15 @@
 import { F_EXTERNAL, F_MUTABLE } from '../core/flags.ts';
 import {
   AtomNode,
+  ComputedNode,
+  createAtom,
   emitAtom,
   endBatch,
   getCommittedVersion,
   linkDep,
   propagate,
   resolveScope,
+  runBatch,
   scheduleFlushHook,
   type DraftStoreTarget,
   type ScopeImpl,
@@ -852,7 +855,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
   _publishBatch(deltas: readonly BatchOp<T, K>[]): void {
     this._ver++;
     if (this._wv.size === 0) return;
-    this._sc.batch(() => {
+    runBatch(this._sc, () => {
       for (const [, old, next, oldIn, newIn] of deltas) {
         if (oldIn || newIn) {
           notifyDelta(
@@ -1199,7 +1202,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
         if (ref.deref() === undefined) map.delete(k);
       }
     }
-    const atom = this._sc.atom(0);
+    const atom = createAtom(this._sc, 0);
     map.set(id, new WeakRef(atom));
     return atom;
   }
@@ -1231,7 +1234,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       super._publish(all, old, next, oldIn, newIn, key);
       return;
     }
-    this._sc.batch(() => {
+    runBatch(this._sc, () => {
       if (revision) emitAtom(revision, this._ver + 1);
       if (hasKeys) {
         if (all) this._bumpAllKeys();
@@ -1252,7 +1255,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       super._publishBatch(deltas);
       return;
     }
-    this._sc.batch(() => {
+    runBatch(this._sc, () => {
       if (revision) emitAtom(revision, this._ver + 1);
       if (hasKeys) {
         for (const [id] of deltas) this._bumpKey(id);
@@ -1262,8 +1265,9 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   }
 
   private query<R>(read: () => R, equals?: (a: R, b: R) => boolean): Computed<R> {
-    const revision = (this._revision ??= this._sc.atom(this._ver));
-    return this._sc.computed(
+    const revision = (this._revision ??= createAtom(this._sc, this._ver));
+    return new ComputedNode(
+      this._sc,
       () => {
         revision.get();
         return read();
@@ -1281,14 +1285,14 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   }
 
   getSignal(id: K): Computed<T | undefined> {
-    return this._sc.computed(() => {
+    return new ComputedNode(this._sc, () => {
       this._keyAtom(id).get();
       return this.get(id);
     });
   }
 
   hasSignal(id: K): Computed<boolean> {
-    return this._sc.computed(() => {
+    return new ComputedNode(this._sc, () => {
       this._keyAtom(id).get();
       return this.has(id);
     });
@@ -1389,7 +1393,7 @@ export function createTransactionalCollection<T, K = number>(
     initial: options.initial,
   });
   const EMPTY_DELTA: ReadonlyMap<K, OverlayEntry<T>> = new Map();
-  const overlay = scope.atom<OverlayState<T, K>>({ rev: base._ver, delta: EMPTY_DELTA });
+  const overlay = createAtom<OverlayState<T, K>>(scope, { rev: base._ver, delta: EMPTY_DELTA });
   let activeUndo: Map<K, OverlayEntry<T>> | undefined;
 
   function captureUndo(keys: readonly K[]): void {
@@ -1428,7 +1432,7 @@ export function createTransactionalCollection<T, K = number>(
         captureUndo(Array.from(delta.keys()));
       }
       if (delta.size === 0) return;
-      scope.batch(() => {
+      runBatch(scope, () => {
         const prevVer = base._ver;
         for (const [k, entry] of delta) {
           if (entry === TOMBSTONE) {
@@ -1516,7 +1520,8 @@ export function createTransactionalCollection<T, K = number>(
       const no = normK(offset);
       const nl = normK(limit);
       const baseView = no === 0 ? base.topK(nl) : base.range(no, nl);
-      return scope.computed(
+      return new ComputedNode(
+        scope,
         () => {
           const draft = scope._draft;
           if (draft !== undefined) {
@@ -1555,7 +1560,7 @@ export function createTransactionalCollection<T, K = number>(
       }
       if (base.has(id) && Object.is(base.get(id), item)) return;
       captureUndo([id]);
-      scope.batch(() => {
+      runBatch(scope, () => {
         base.upsert(item);
         overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
       });
@@ -1595,7 +1600,7 @@ export function createTransactionalCollection<T, K = number>(
       const nextId = getId(row);
       if (Object.is(id, nextId) && Object.is(prev, row)) return;
       captureUndo(Object.is(id, nextId) ? [id] : [id, nextId]);
-      scope.batch(() => {
+      runBatch(scope, () => {
         base.update(id, () => row);
         overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
       });
@@ -1623,7 +1628,7 @@ export function createTransactionalCollection<T, K = number>(
       }
       if (!base.has(id)) return;
       captureUndo([id]);
-      scope.batch(() => {
+      runBatch(scope, () => {
         base.delete(id);
         overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
       });

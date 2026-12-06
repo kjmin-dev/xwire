@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { testBrowserSyncAdapters } from './transports.test.ts';
-import { createScope, type Unsubscribe } from '../packages/core/src/index.ts';
+import {
+  createScope,
+  type Unsubscribe,
+  atom,
+  batch,
+  computed,
+  disposeScope,
+} from '../packages/core/src/index.ts';
 import type { AtomNode, Link, ScopeImpl } from '../packages/core/src/core/internal.ts';
 import {
   StmConflictError,
@@ -118,12 +125,15 @@ function testFromExternalSource(): void {
 
   // Unwatched computed propagates F_EXTERNAL and observes fresh external mutations
   // even across unrelated atom writes
-  const unrelated = scope.atom(0);
+  const unrelated = atom(0, { scope: scope });
   let compRuns = 0;
-  const derived = scope.computed(() => {
-    compRuns++;
-    return `${ext.get().id}:${ext.get().tag}`;
-  });
+  const derived = computed(
+    () => {
+      compRuns++;
+      return `${ext.get().id}:${ext.get().tag}`;
+    },
+    { scope: scope },
+  );
   assert.strictEqual(derived.get(), '1:a');
   assert.strictEqual(compRuns, 1);
 
@@ -194,8 +204,8 @@ function testFromExternalSource(): void {
   // records STM read-set & commit({ verifyReads: true }) detects both watched and unwatched changes
   const extNum = createMockExternalSource(100);
   const extSig = fromExternalSource(extNum.source, scope);
-  const extComp = scope.computed(() => extSig.get() + 1);
-  const target = scope.atom(0);
+  const extComp = computed(() => extSig.get() + 1, { scope: scope });
+  const target = atom(0, { scope: scope });
 
   // 1) Unwatched external read via draft.run() + unwatched mutation before commit -> StmConflictError
   const d1 = createDraft(scope);
@@ -257,8 +267,8 @@ function testCreateSyncBridge(): void {
 
   const user = hydratable('user', 'Ada', { scope });
   const secret = hydratable('internal.secret', 'hidden', { scope });
-  const explicitAtom = scope.atom(1);
-  const rootObj = scope.atom({ title: 'v1', nested: { tag: 't1' }, unrelated: 0 });
+  const explicitAtom = atom(1, { scope: scope });
+  const rootObj = atom({ title: 'v1', nested: { tag: 't1' }, unrelated: 0 }, { scope: scope });
   const titleLens = focus(rootObj, 'title');
   const nestedTagLens = focus(focus(rootObj, 'nested'), 'tag');
   const objStore = createObjectStore(scope, { user: { name: 'Ada' }, count: 1, extra: 'x' });
@@ -266,7 +276,7 @@ function testCreateSyncBridge(): void {
   const deepStore = createDeepStore(scope, { nested: { flag: false }, label: 'init' });
   const deepFlagLens = focus(deepStore, 'nested', 'flag');
   const keyedObj = hydratable(createObjectStore(scope, { k: 1 }), 'keyedObj');
-  const keyedLensRoot = scope.atom({ alias: 'a1' });
+  const keyedLensRoot = atom({ alias: 'a1' }, { scope: scope });
   const keyedLens = hydratable(focus(keyedLensRoot, 'alias'), 'keyedAlias');
 
   let txCount = 0;
@@ -285,13 +295,13 @@ function testCreateSyncBridge(): void {
   });
 
   // Batched local writes coalesce into a single push with one txId; filtered keys excluded
-  scope.batch(() => {
+  batch(() => {
     user.set('Grace');
     user.set('Linus'); // last write wins within batch
     secret.set('still-hidden');
     explicitAtom.set(2);
     assert.strictEqual(bridge.pendingCount, 2);
-  });
+  }, scope);
 
   assert.strictEqual(bridge.pendingCount, 0);
   assert.strictEqual(pushedBatches.length, 1);
@@ -301,7 +311,7 @@ function testCreateSyncBridge(): void {
   ]);
 
   // Outbound local writes for focus() lenses (direct, nested, keyed) & ObjectStore/DeepStore
-  scope.batch(() => {
+  batch(() => {
     titleLens.set('v1-local');
     nestedTagLens.set('t2');
     objStore.setKey('user', { name: 'Grace' });
@@ -309,7 +319,7 @@ function testCreateSyncBridge(): void {
     deepFlagLens.set(true);
     keyedObj.setKey('k', 2);
     keyedLens.set('a2');
-  });
+  }, scope);
   assert.strictEqual(pushedBatches.length, 2);
   assert.deepStrictEqual(pushedBatches[1], [
     { key: 'title', value: 'v1-local', origin: 'local', txId: 'custom_2' },
@@ -347,12 +357,12 @@ function testCreateSyncBridge(): void {
   ]);
 
   // Manual flush() inside a batch pushes immediately
-  scope.batch(() => {
+  batch(() => {
     user.set('Margaret');
     assert.strictEqual(bridge.pendingCount, 1);
     bridge.flush();
     assert.strictEqual(bridge.pendingCount, 0);
-  });
+  }, scope);
   assert.strictEqual(pushedBatches.length, 4);
   assert.deepStrictEqual(pushedBatches[3], [
     { key: 'user', value: 'Margaret', origin: 'local', txId: 'custom_4' },
@@ -421,12 +431,12 @@ function testCreateSyncBridge(): void {
   uUser();
 
   // dispose() cancels pending pushes and tears down instrumentation + remote subscription
-  scope.batch(() => {
+  batch(() => {
     user.set('AfterDisposePending');
     assert.strictEqual(bridge.pendingCount, 1);
     bridge.dispose();
     assert.strictEqual(bridge.pendingCount, 0);
-  });
+  }, scope);
   bridge.dispose(); // idempotent
   assert.strictEqual(pushedBatches.length, 5);
   assert.strictEqual(remoteUnsubCount, 1);
@@ -455,7 +465,7 @@ function testAttachInspectorAndErrorSources(): void {
   });
 
   const a = hydratable('count', 1, { scope });
-  const parity = scope.computed(() => a.get() & 1);
+  const parity = computed(() => a.get() & 1, { scope: scope });
   const seen: number[] = [];
   const uParity = parity.subscribe((v) => seen.push(v));
 
@@ -484,11 +494,14 @@ function testAttachInspectorAndErrorSources(): void {
 
   // Regression (Bug 2): accurate onError source classification ('compute' vs 'effect' vs 'flushHook')
   // 1) Throwing computed during watched flush -> reported ONCE as 'compute' (NOT duplicated as 'effect')
-  const boomFlag = scope.atom(false);
-  const boomComp = scope.computed(() => {
-    if (boomFlag.get()) throw new Error('comp-boom');
-    return 1;
-  });
+  const boomFlag = atom(false, { scope: scope });
+  const boomComp = computed(
+    () => {
+      if (boomFlag.get()) throw new Error('comp-boom');
+      return 1;
+    },
+    { scope: scope },
+  );
   const uBoomComp = boomComp.subscribe(() => {});
   assert.throws(() => boomFlag.set(true), /comp-boom/);
   assert.strictEqual(errors.length, 1);
@@ -497,7 +510,7 @@ function testAttachInspectorAndErrorSources(): void {
   uBoomComp();
 
   // 2) Throwing subscriber listener -> reported as 'effect'
-  const effAtom = scope.atom(0);
+  const effAtom = atom(0, { scope: scope });
   const uEffBoom = effAtom.subscribe((v) => {
     if (v === 1) throw new Error('eff-boom');
   });
@@ -599,7 +612,7 @@ function testAttachInspectorAndErrorSources(): void {
 
 function testKeyReplacementAndInstrumentationDisposal(): void {
   const sc = createScope();
-  const original = sc.atom(0, { key: 'slot' });
+  const original = atom(0, { key: 'slot', scope: sc });
   const keys: (string | undefined)[] = [];
   const pushed: unknown[] = [];
   const detach = attachInspector(sc, { onWrite: (event) => keys.push(event.key) });
@@ -613,7 +626,7 @@ function testKeyReplacementAndInstrumentationDisposal(): void {
     },
   });
   original.set(1);
-  const replacement = sc.atom(2, { key: 'slot' });
+  const replacement = atom(2, { key: 'slot', scope: sc });
   original.set(3);
   replacement.set(4);
   const store = hydratable(createObjectStore(sc, { n: 0 }), 'slot');
@@ -622,7 +635,7 @@ function testKeyReplacementAndInstrumentationDisposal(): void {
 
   assert.deepEqual(keys, ['slot', undefined, 'slot', undefined, 'slot']);
   assert.deepEqual(pushed, [1, 4, { n: 6 }]);
-  sc.dispose();
+  disposeScope(sc);
   detach();
   bridge.dispose();
   store.setKey('n', 7);
@@ -637,7 +650,7 @@ function testSettleInstrumentationPreservation(): void {
   // Regression (Bug 3): attachInspector / createSyncBridge lifecycle inside OptimisticLayer.settle()
   // Case A: inspector attached BEFORE settle() sees writes ONLY on success, never on rollback
   const scA = createScope();
-  const atomA = scA.atom(1);
+  const atomA = atom(1, { scope: scA });
   const writesA: number[] = [];
   const unsubA = attachInspector(scA, {
     onWrite: (e) => writesA.push(e.nextValue as number),
@@ -665,8 +678,8 @@ function testSettleInstrumentationPreservation(): void {
 
   // Case B: inspector attached INSIDE serverUpdate() stays attached AND writes still roll back on throw
   const scB = createScope();
-  const atomB1 = scB.atom(10);
-  const atomB2 = scB.atom(20);
+  const atomB1 = atom(10, { scope: scB });
+  const atomB2 = atom(20, { scope: scB });
   const writesB: number[] = [];
   let unsubLate: Unsubscribe | undefined;
 
@@ -721,8 +734,8 @@ function testSettleInstrumentationPreservation(): void {
 
   // Case E: nested settle() rollback & success propagation
   const scE = createScope();
-  const e1 = scE.atom(1);
-  const e2 = scE.atom(10);
+  const e1 = atom(1, { scope: scE });
+  const e2 = atom(10, { scope: scE });
   const writesE: unknown[] = [];
   const unsubE = attachInspector(scE, {
     onWrite: (ev) => writesE.push([ev.prevValue, ev.nextValue]),

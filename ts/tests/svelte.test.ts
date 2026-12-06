@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { render } from 'svelte/server';
-import { createScope, defaultScope, type ReactiveScope } from '@zwire/core';
+import { createScope, defaultScope, type ReactiveScope, atom } from '@zwire/core';
 import { dehydrate, hydratable } from '@zwire/core/protocol';
 import { toReadable, useSignal, useScope } from '@zwire/svelte';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
@@ -26,8 +26,8 @@ async function testSsrRenderingAndScopeIsolation(): Promise<string> {
   // Requests render against isolated SSR scopes
   const ssr1 = createScope({ mode: 'ssr' });
   const ssr2 = createScope({ mode: 'ssr' });
-  const user1 = ssr1.atom<User>({ name: 'Ada', score: 10 });
-  const user2 = ssr2.atom<User>({ name: 'Grace', score: 20 });
+  const user1 = atom<User>({ name: 'Ada', score: 10 }, { scope: ssr1 });
+  const user2 = atom<User>({ name: 'Grace', score: 20 }, { scope: ssr2 });
   assert.ok(renderProfile(ssr1, user1).includes('<div>Ada:10:10:10:10</div>'));
   assert.ok(renderProfile(ssr2, user2).includes('<div>Grace:20:20:20:20</div>'));
   assert.strictEqual(subLinkCount(user1), 0);
@@ -36,7 +36,7 @@ async function testSsrRenderingAndScopeIsolation(): Promise<string> {
   // A client-mode scope rendered on the server must not retain any subscription either:
   // `createSubscriber` never starts on the server and `$store` reads unsubscribe immediately.
   const clientScope = createScope();
-  const clientUser = clientScope.atom<User>({ name: 'Linus', score: 30 });
+  const clientUser = atom<User>({ name: 'Linus', score: 30 }, { scope: clientScope });
   assert.ok(renderProfile(clientScope, clientUser).includes('<div>Linus:30:30:30:30</div>'));
   assert.ok(renderProfile(undefined, clientUser).includes('<div>Linus:30:30:30:30</div>'));
   assert.strictEqual(subLinkCount(clientUser), 0);

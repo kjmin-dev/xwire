@@ -13,6 +13,8 @@ import {
 import {
   createChildScope,
   defaultScope,
+  disposeScope,
+  subscribe,
   type EqualityFn,
   type FieldSubscribable,
   type ReactiveScope,
@@ -53,7 +55,9 @@ export const ScopeContext: Context<ReactiveScope> =
 export function ScopeProvider(props: ScopeProviderProps): SolidElement {
   const parent = useContext(ScopeContext);
   let owned: ReactiveScope | undefined;
-  onCleanup(() => owned?.dispose());
+  onCleanup(() => {
+    if (owned) disposeScope(owned);
+  });
   return createComponent(ScopeContext, {
     get value(): ReactiveScope {
       const given = props.scope;
@@ -96,7 +100,7 @@ export function useSignal<T>(
   };
 
   if (typeof signal !== 'function') {
-    onCleanup(activeScope.subscribe(signal, notify));
+    onCleanup(subscribe(signal, notify, activeScope));
     return () => {
       version();
       return signal.get();
@@ -105,7 +109,7 @@ export function useSignal<T>(
 
   const current = createMemo(() => {
     const active = signal();
-    onCleanup(activeScope.subscribe(active, notify));
+    onCleanup(subscribe(active, notify, activeScope));
     return active;
   });
   return () => {
@@ -134,7 +138,7 @@ export function useSelector<T, S>(
   const subscribeTo = (sig: ReadableSignal<T>): (() => void) =>
     isFieldSubscribable(sig)
       ? sig.subscribeField(selector, notify, { equals: eq })
-      : activeScope.subscribe(sig, notify);
+      : subscribe(sig, notify, activeScope);
 
   if (typeof source !== 'function') {
     onCleanup(subscribeTo(source));

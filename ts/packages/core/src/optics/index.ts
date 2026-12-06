@@ -3,6 +3,7 @@ import {
   AtomNode,
   ComputedNode,
   ScopeImpl,
+  createAtom,
   defaultScope,
   defineProp,
   registerScopeCleanup,
@@ -195,7 +196,7 @@ function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
       opts.onUnwatched = onIdle;
     }
   }
-  atom = m._sc.atom(init, opts);
+  atom = createAtom(m._sc, init, opts);
   m._m.set(key, atom);
   enforceMaxEntries(m, key);
   return atom;

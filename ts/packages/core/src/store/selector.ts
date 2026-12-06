@@ -1,10 +1,14 @@
+import { subscribe } from '../core/computed.ts';
 import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
   ScopeImpl,
+  createAtom,
   registerScopeCleanup,
   resolveDepNode,
   resolveScope,
+  runBatch,
+  runUntracked,
 } from '../core/internal.ts';
 import type {
   ReactiveScope,
@@ -15,7 +19,7 @@ import type {
 } from '../core/types.ts';
 
 function readUntracked<T>(source: ReadableSignal<T>, sc: ScopeImpl): T {
-  return source.peek !== undefined ? source.peek() : sc.untracked(() => source.get());
+  return source.peek !== undefined ? source.peek() : runUntracked(sc, () => source.get());
 }
 
 class SelectorAtom<T> implements ReadonlyAtom<boolean> {
@@ -91,19 +95,23 @@ export function createSelector<T>(
   const ensureSub = (): void => {
     if (unsub !== undefined) return;
     current = readUntracked(source, sc);
-    unsub = sc.subscribe(source, (next) => {
-      if (Object.is(current, next)) return;
-      const prev = current;
-      current = next;
-      const prevEntry = map.get(prev);
-      const nextEntry = map.get(next);
-      if (prevEntry !== undefined || nextEntry !== undefined) {
-        sc.batch(() => {
-          prevEntry?._atom.setValue(false);
-          nextEntry?._atom.setValue(true);
-        });
-      }
-    });
+    unsub = subscribe(
+      source,
+      (next) => {
+        if (Object.is(current, next)) return;
+        const prev = current;
+        current = next;
+        const prevEntry = map.get(prev);
+        const nextEntry = map.get(next);
+        if (prevEntry !== undefined || nextEntry !== undefined) {
+          runBatch(sc, () => {
+            prevEntry?._atom.setValue(false);
+            nextEntry?._atom.setValue(true);
+          });
+        }
+      },
+      sc,
+    );
   };
 
   const syncIfUnwatched = (atom: AtomNode<boolean>, key: T): void => {
@@ -122,7 +130,7 @@ export function createSelector<T>(
 
     const live = unsub !== undefined ? current : readUntracked(source, sc);
     let entry!: SelectorAtom<T>;
-    const atom = sc.atom(Object.is(live, key), {
+    const atom = createAtom(sc, Object.is(live, key), {
       onWatched: () => {
         ensureSub();
         map.set(key, entry);

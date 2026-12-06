@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import type { ReactiveScope, ReadableSignal, WritableSignal } from '@zwire/core';
+import { atom, type ReactiveScope, type ReadableSignal, type WritableSignal } from '@zwire/core';
 import { createCollection } from '@zwire/core/collections';
 import type { OptimisticTx } from '@zwire/core/tx';
 
@@ -59,7 +59,7 @@ export function describeState(state: {
 
 /** Exercises the same public workflow against each framework's mounted component. */
 export function transactionFixture(scope: ReactiveScope) {
-  const count = scope.atom(1);
+  const count = atom(1, { scope: scope });
   const rows = createCollection({
     scope,
     getId: (row: number) => row,

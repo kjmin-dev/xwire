@@ -19,6 +19,10 @@ import {
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
+  atom,
+  batch,
+  computed,
+  disposeScope,
 } from '@zwire/core';
 import { hydratable, hydrate } from '@zwire/core/protocol';
 import { createOptimisticLayer } from '@zwire/core/tx';
@@ -114,8 +118,8 @@ try {
   assert.strictEqual(useScope(), defaultScope);
 
   // 2) useSignal: reactive updates, batch coalescing into one template run, computed sources
-  const count = sc1.atom(1);
-  const doubled = sc1.computed(() => count.get() * 2);
+  const count = atom(1, { scope: sc1 });
+  const doubled = computed(() => count.get() * 2, { scope: sc1 });
   let signalRuns = 0;
   const signalView = provided(sc1, components.SignalView, {
     count,
@@ -125,11 +129,11 @@ try {
   assert.strictEqual(signalView.el.textContent, '1/2');
   assert.strictEqual(subLinkCount(count), 2);
   const runsBeforeBatch = signalRuns;
-  sc1.batch(() => {
+  batch(() => {
     count.set(2);
     count.set(3);
     count.set(4);
-  });
+  }, sc1);
   flushSync();
   assert.strictEqual(signalView.el.textContent, '4/8');
   assert.strictEqual(signalRuns, runsBeforeBatch + 1);
@@ -139,7 +143,7 @@ try {
 
   // 3) useSelector: custom equals skips unrelated updates and keeps the slice reference
   type ProfileState = { user: { name: string }; unrelated: number };
-  const profile = sc1.atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 });
+  const profile = atom<ProfileState>({ user: { name: 'Ada' }, unrelated: 0 }, { scope: sc1 });
   const prefix = box('');
   const seenSlices: { name: string }[] = [];
   const selectorView = render(components.SelectorView, {
@@ -171,8 +175,8 @@ try {
   assert.strictEqual(subLinkCount(profile), 0);
 
   // 4) Reactive sources: a getter argument switches the subscription
-  const left = sc1.atom('left-1');
-  const right = sc1.atom('right-1');
+  const left = atom('left-1', { scope: sc1 });
+  const right = atom('right-1', { scope: sc1 });
   const active = box<Atom<string>>(left);
   const sourceView = render(components.SourceView, { active });
   assert.strictEqual(sourceView.el.textContent, 'left-1|LEFT-1');
@@ -194,7 +198,7 @@ try {
   assert.strictEqual(subLinkCount(right), 0);
 
   // 5) useAtom: two-way `bind:value`, including function-valued atoms
-  const draft = sc1.atom('a');
+  const draft = atom('a', { scope: sc1 });
   let model!: AtomRef<string>;
   const modelView = render(components.ModelView, {
     draft,
@@ -219,14 +223,14 @@ try {
   await modelView.destroy();
   assert.strictEqual(subLinkCount(draft), 0);
 
-  const handler = sc1.atom<() => string>(first);
+  const handler = atom<() => string>(first, { scope: sc1 });
   const handlerModel = useAtom(handler);
   handlerModel.current = second;
   assert.strictEqual(handler.get(), second);
   assert.strictEqual(handlerModel.current, second);
 
   // 6) Store contract: `$store` auto-subscription + writable `bind:value={$store}`
-  const stored = sc1.atom(5);
+  const stored = atom(5, { scope: sc1 });
   const storeView = render(components.StoreView, { count: stored });
   assert.strictEqual(storeView.el.textContent, '5:5');
   stored.set(6);
@@ -255,7 +259,7 @@ try {
   assert.strictEqual(subLinkCount(stored), 0);
 
   // 7) Untracked reads (event handlers, plain modules) read through without subscribing
-  const base = sc1.atom(2);
+  const base = atom(2, { scope: sc1 });
   const plain: ReadableSignal<number> = { get: () => base.get() * 100 };
   const plainRef = useSignal(plain, { scope: sc1 });
   const plainSlice = useSelector(
@@ -274,8 +278,8 @@ try {
 
   // 8) Object / deep stores + tearing-freedom across sibling consumers and optimistic layers
   const tearScope = createScope();
-  const baseNum = tearScope.atom(1);
-  const scaled = tearScope.computed(() => baseNum.get() * 10);
+  const baseNum = atom(1, { scope: tearScope });
+  const scaled = computed(() => baseNum.get() * 10, { scope: tearScope });
   const tearStore = createObjectStore(tearScope, { v: 1, tag: 'ok' });
   const deepStore = createDeepStore(tearScope, { nested: { v: 1 } });
   const tearView = provided(tearScope, components.TearView, {
@@ -292,26 +296,26 @@ try {
   };
   assertNoTearing();
   for (let step = 2; step <= 8; step++) {
-    tearScope.batch(() => {
+    batch(() => {
       baseNum.set(step);
       tearStore.setKey('v', step);
       deepStore.setKey('nested', { v: step });
-    });
+    }, tearScope);
     flushSync();
     assertNoTearing();
   }
   const layer = createOptimisticLayer(tearScope);
-  tearScope.batch(() => {
+  batch(() => {
     layer.update(baseNum, (n) => n + 5);
     layer.update(tearStore.field('v'), (n) => n + 5);
     deepStore.setKey('nested', { v: 13 });
-  });
+  }, tearScope);
   flushSync();
   assert.strictEqual(tearView.el.textContent, '13|130|130|130');
-  tearScope.batch(() => {
+  batch(() => {
     layer.revert();
     deepStore.setKey('nested', { v: 8 });
-  });
+  }, tearScope);
   flushSync();
   assert.strictEqual(tearView.el.textContent, '8|80|80|80');
   await tearView.destroy();
@@ -355,7 +359,7 @@ try {
   //     and toReadable() must clean up its subscription if the initial `run()` throws.
   {
     const fifoScope = createScope();
-    const fifoProfile = fifoScope.atom({ user: { name: 'Ada' }, unrelated: 0 });
+    const fifoProfile = atom({ user: { name: 'Ada' }, unrelated: 0 }, { scope: fifoScope });
     const fifoPrefix = box('');
     let exposedRef!: { readonly current: { name: string } };
     const earlyReads: string[] = [];
@@ -382,7 +386,7 @@ try {
     stopEarly();
     assert.strictEqual(subLinkCount(fifoProfile), 0);
 
-    const errAtom = fifoScope.atom(1);
+    const errAtom = atom(1, { scope: fifoScope });
     const errReadable = toReadable(errAtom, { scope: fifoScope });
     assert.throws(() => {
       errReadable.subscribe(() => {
@@ -420,12 +424,12 @@ try {
     assert.deepStrictEqual(seen, [1, 8]);
     assert.ok(selCalls > baseSelCalls);
     await fieldView.destroy();
-    fScope.dispose();
+    disposeScope(fScope);
   }
 
   // ScopeProvider / provideScope() without a scope, useScoped, option objects, misuse errors
   {
-    const scopedModel = scoped((scope) => ({ scope, n: scope.atom(1) }));
+    const scopedModel = scoped((scope) => ({ scope, n: atom(1, { scope: scope }) }));
     const scopesSeen: ReactiveScope[] = [];
     const childProps = {
       model: scopedModel,
@@ -474,14 +478,14 @@ try {
     });
     assert.strictEqual(scopesSeen.at(-1), returned[0]);
     assert.notStrictEqual(returned[0], parent);
-    parent.dispose();
+    disposeScope(parent);
     assert.strictEqual(returned[0]!.disposed, true, 'disposing the enclosing scope cascades');
     await selfView.destroy();
     assert.throws(
       () => provided(parent, components.ScopedView, childProps),
       /\[@zwire\/svelte\] provideScope\(\) received a disposed scope/,
     );
-    outer.dispose();
+    disposeScope(outer);
   }
 
   // Collections, resources and hydration through the mirror subpaths
@@ -503,7 +507,7 @@ try {
       },
       unmount: () => flowView.destroy(),
     });
-    flow.scope.dispose();
+    disposeScope(flow.scope);
 
     // The same snapshot object is applied to a scope at most once; a new object applies again
     const hydScope = createScope();
@@ -517,7 +521,7 @@ try {
     useHydrate({ title: 'two' }, { scope: hydScope });
     assert.strictEqual(hydratedTitle.get(), 'two');
     useHydrate(undefined, { scope: hydScope });
-    hydScope.dispose();
+    disposeScope(hydScope);
   }
 
   // Svelte's development build must not have reported any warning (hydration mismatch, ...)

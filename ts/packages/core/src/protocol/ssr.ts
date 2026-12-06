@@ -1,6 +1,7 @@
 import {
   AtomNode,
   ScopeImpl,
+  createAtom,
   defineProp,
   endBatch,
   readSignalCommitted,
@@ -34,7 +35,8 @@ export function hydratable<T>(
 ): Atom<T> | WritableSignal<any> {
   if (typeof keyOrSignal === 'string') {
     const sc = resolveScope(options?.scope);
-    return sc.atom(
+    return createAtom(
+      sc,
       initialOrKey as T,
       options === undefined ? { key: keyOrSignal } : { ...options, key: keyOrSignal },
     );

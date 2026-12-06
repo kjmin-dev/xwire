@@ -13,6 +13,11 @@ import {
   scoped,
   shallowEqual,
   watch,
+  atom,
+  computed,
+  flush,
+  subscribe,
+  disposeScope,
 } from '../packages/core/src/index.ts';
 import { createInspectableScope } from '../packages/core/src/devtools/index.ts';
 import { focus, lens } from '../packages/core/src/optics/index.ts';
@@ -43,30 +48,33 @@ function testHierarchyAndPeek(): void {
   const child = createChildScope(parent);
   const grandchild = createChildScope(child);
   const early = createChildScope(parent);
-  const outside = parent.atom(1);
+  const outside = atom(1, { scope: parent });
   const watched: number[] = [];
-  early.subscribe(outside, (value) => watched.push(value));
+  subscribe(outside, (value) => watched.push(value), early);
   outside.set(2);
-  early.dispose();
+  disposeScope(early);
   outside.set(3);
   assert.deepEqual(watched, [2]);
 
-  const a = child.atom(1);
-  const d = child.computed(() => a.get() * 2);
+  const a = atom(1, { scope: child });
+  const d = computed(() => a.get() * 2, { scope: child });
   const s = createObjectStore({ n: 1 }, child);
   const deep = createDeepStore({ n: 2 }, child);
-  const tick = child.atom(0);
+  const tick = atom(0, { scope: child });
   const seen: number[] = [];
-  child.effect(() => {
-    seen.push(tick.get() + a.peek() + d.peek() + s.peek().n + deep.peek().n);
-  });
+  effect(
+    () => {
+      seen.push(tick.get() + a.peek() + d.peek() + s.peek().n + deep.peek().n);
+    },
+    { scope: child },
+  );
   a.set(5);
   s.setKey('n', 3);
   deep.setKey('n', 4);
   assert.deepEqual(seen, [6]);
   tick.set(1);
   assert.deepEqual(seen, [6, 23]);
-  parent.dispose();
+  disposeScope(parent);
   assert.equal(child.disposed && grandchild.disposed, true);
   assert.throws(() => createChildScope(parent), /disposed/);
   tick.set(2);
@@ -74,18 +82,18 @@ function testHierarchyAndPeek(): void {
 
   const ssr = createScope({ mode: 'ssr' });
   assert.equal(createChildScope(ssr).mode, 'ssr');
-  ssr.dispose();
+  disposeScope(ssr);
 }
 
 function testLensAndGraph(): void {
   const scope = createInspectableScope();
-  const source = scope.atom({ nested: { n: 1 }, other: true }, { label: 'source' });
+  const source = atom({ nested: { n: 1 }, other: true }, { label: 'source', scope: scope });
   const nested = lens(source, {
     get: (root) => root.nested,
     set: (root, value) => ({ ...root, nested: value }),
   });
   const n = lens(nested, { get: (v) => v.n, set: (v, next) => ({ ...v, n: next }) });
-  const plus = scope.computed(() => n.get() + 1, { label: 'next' });
+  const plus = computed(() => n.get() + 1, { label: 'next', scope: scope });
   const stop = plus.subscribe(() => {});
   const snapshot = scope.inspectGraph();
   const raw = snapshot.find((v) => v.label === 'source')!;
@@ -127,7 +135,7 @@ function testLensAndGraph(): void {
   assert.equal(operations.at(-1)?.value, 12);
   bridge.dispose();
   detachInspector();
-  scope.atom(0, { label: 'after detach' });
+  atom(0, { label: 'after detach', scope: scope });
   assert.ok(scope.inspectGraph().some((node) => node.label === 'after detach'));
   assert.equal(scope.inspectGraph().find((v) => v.id === raw.id)?.optimisticLayers.length, 0);
   stop();
@@ -135,7 +143,7 @@ function testLensAndGraph(): void {
     scope.inspectGraph().some((v) => v.kind === 'subscription'),
     false,
   );
-  scope.dispose();
+  disposeScope(scope);
   const late: unknown[] = [];
   attachInspector(scope, { onWrite: (event) => late.push(event) });
   source.set({ nested: { n: 0 }, other: false });
@@ -145,8 +153,8 @@ function testLensAndGraph(): void {
 
 async function testResource(): Promise<void> {
   const scope = createScope();
-  const key = scope.atom('first');
-  const ignored = scope.atom(0);
+  const key = atom('first', { scope: scope });
+  const ignored = atom(0, { scope: scope });
   const requests: {
     key: string;
     signal: AbortSignal;
@@ -198,7 +206,7 @@ async function testResource(): Promise<void> {
   );
   key.set('fourth');
   assert.equal(user.read(), 'current');
-  scope.dispose();
+  disposeScope(scope);
   assert.equal(requests[3]!.signal.aborted, true);
   requests[3]!.resolve('disposed');
   await Promise.resolve();
@@ -206,7 +214,7 @@ async function testResource(): Promise<void> {
   assert.throws(() => user.read(), /disposed/);
 
   const ssr = createScope({ mode: 'ssr' });
-  const count = ssr.atom(1);
+  const count = atom(1, { scope: ssr });
   const once = resource(() => Promise.resolve(count.get()), { scope: ssr });
   const waiting = once.state.peek();
   assert.ok(waiting.status === 'pending');
@@ -217,11 +225,11 @@ async function testResource(): Promise<void> {
   await Promise.resolve();
   assert.equal(once.read(), 2);
   once.dispose();
-  ssr.dispose();
+  disposeScope(ssr);
 
   // initialValue (defined & undefined), refetch(), and mutate()
   const sc2 = createScope();
-  const tag = sc2.atom('v1');
+  const tag = atom('v1', { scope: sc2 });
   const pending: {
     tag: string;
     signal: AbortSignal;
@@ -286,7 +294,7 @@ async function testResource(): Promise<void> {
   assert.deepEqual(undefSeed.state.peek(), { status: 'refreshing', value: undefined });
   assert.equal(undefSeed.read(), undefined);
   undefSeed.dispose();
-  sc2.dispose();
+  disposeScope(sc2);
 }
 
 function testShallowEqual(): void {
@@ -370,13 +378,14 @@ function testCreateSelector(): void {
   const scope = createScope();
   let sourceWatched = 0;
   let sourceUnwatched = 0;
-  const selected = scope.atom<number>(0, {
+  const selected = atom<number>(0, {
     onWatched: () => {
       sourceWatched++;
     },
     onUnwatched: () => {
       sourceUnwatched++;
     },
+    scope: scope,
   });
   const isSelected = createSelector(selected, scope);
   assert.equal(sourceWatched, 0);
@@ -413,9 +422,12 @@ function testCreateSelector(): void {
   const key7 = isSelected(7);
   selected.set(12);
   const seen: boolean[] = [];
-  const stopRewatch = scope.effect(() => {
-    seen.push(key7.get());
-  });
+  const stopRewatch = effect(
+    () => {
+      seen.push(key7.get());
+    },
+    { scope: scope },
+  );
   assert.deepEqual(seen, [false]);
   selected.set(7);
   assert.deepEqual(seen, [false, true]);
@@ -425,16 +437,19 @@ function testCreateSelector(): void {
   // Overload createSelector(scope, source)
   const isSelected2 = createSelector(scope, selected);
   assert.equal(isSelected2(7).get(), true);
-  scope.dispose();
+  disposeScope(scope);
 }
 
 function testFocusTrieAndSetValue(): void {
   const scope = createScope();
-  const root = scope.atom<{ a: { b: number }; arr: number[]; '0': string }>({
-    a: { b: 1 },
-    arr: [10, 20],
-    '0': 'str-key',
-  });
+  const root = atom<{ a: { b: number }; arr: number[]; '0': string }>(
+    {
+      a: { b: 1 },
+      arr: [10, 20],
+      '0': 'str-key',
+    },
+    { scope: scope },
+  );
   const ab1 = focus(root, 'a', 'b');
   const ab2 = focus(root, 'a', 'b');
   assert.strictEqual(ab1, ab2);
@@ -467,26 +482,26 @@ function testFocusTrieAndSetValue(): void {
   assert.equal(ab1.get(), 50);
 
   // Pruning when cache exceeds 256 unwatched paths
-  const wide = scope.atom<Record<string, number>>({});
+  const wide = atom<Record<string, number>>({}, { scope: scope });
   for (let i = 0; i < 270; i++) {
     focus(wide, `k${i}`);
   }
   const f = focus(wide, 'k269');
   f.setValue(7);
   assert.equal(wide.get().k269, 7);
-  scope.dispose();
+  disposeScope(scope);
 }
 
 async function testSplitEffectWatchAndScheduler(): Promise<void> {
   // 1. Split effect: pure tracked compute with equality cutoff -> untracked apply + cleanup
   const scope = createScope();
-  const count = scope.atom(1);
-  const side = scope.atom(100);
+  const count = atom(1, { scope: scope });
+  const side = atom(100, { scope: scope });
   let computeRuns = 0;
   const applyLog: [number, number | undefined, number][] = [];
   const cleanLog: number[] = [];
 
-  const stopSplit = scope.effect<number>(
+  const stopSplit = effect<number>(
     (prev) => {
       computeRuns++;
       return prev === undefined ? count.get() & 1 : count.get() & 1;
@@ -498,6 +513,7 @@ async function testSplitEffectWatchAndScheduler(): Promise<void> {
         cleanLog.push(val);
       };
     },
+    { scope: scope },
   );
   assert.equal(computeRuns, 1);
   assert.deepEqual(applyLog, [[1, undefined, 100]]);
@@ -529,7 +545,7 @@ async function testSplitEffectWatchAndScheduler(): Promise<void> {
   assert.equal(computeRuns, 3);
 
   // Split effect custom equals + standalone effect overload
-  const obj = scope.atom({ id: 1, label: 'a' });
+  const obj = atom({ id: 1, label: 'a' }, { scope: scope });
   const ids: number[] = [];
   const stopStandalone = effect(
     () => ({ id: obj.get().id, label: obj.get().label }),
@@ -546,13 +562,17 @@ async function testSplitEffectWatchAndScheduler(): Promise<void> {
   stopStandalone();
 
   // 2. watch(): lazy by default, immediate option, equals option, onCleanup
-  const val = scope.atom(10);
+  const val = atom(10, { scope: scope });
   const watchLog: [number, number | undefined][] = [];
   const watchCleans: number[] = [];
-  const stopW1 = scope.watch(val, (next, prev, onClean) => {
-    watchLog.push([next, prev]);
-    onClean(() => watchCleans.push(next));
-  });
+  const stopW1 = watch(
+    val,
+    (next, prev, onClean) => {
+      watchLog.push([next, prev]);
+      onClean(() => watchCleans.push(next));
+    },
+    { scope: scope },
+  );
   assert.deepEqual(watchLog, []);
   val.set(20);
   assert.deepEqual(watchLog, [[20, 10]]);
@@ -582,13 +602,13 @@ async function testSplitEffectWatchAndScheduler(): Promise<void> {
     [40, 30],
   ]);
   stopW2();
-  scope.dispose();
+  disposeScope(scope);
 
   // 3. scheduler: 'microtask' + scope.flush() + custom scheduler
   const microScope = createScope({ scheduler: 'microtask' });
-  const ma = microScope.atom(0);
+  const ma = atom(0, { scope: microScope });
   const mSeen: number[] = [];
-  microScope.subscribe(ma, (v) => mSeen.push(v));
+  subscribe(ma, (v) => mSeen.push(v), microScope);
 
   ma.set(1);
   ma.set(2);
@@ -599,36 +619,36 @@ async function testSplitEffectWatchAndScheduler(): Promise<void> {
   // Explicit flush() drains immediately; subsequent microtask is a no-op
   ma.set(3);
   assert.deepEqual(mSeen, [2]);
-  microScope.flush();
+  flush(microScope);
   assert.deepEqual(mSeen, [2, 3]);
   await Promise.resolve();
   assert.deepEqual(mSeen, [2, 3]);
-  microScope.dispose();
+  disposeScope(microScope);
 
   // Custom scheduler
   const pendingFlushes: (() => void)[] = [];
   const customScope = createScope({
-    scheduler: (flush) => {
-      pendingFlushes.push(flush);
+    scheduler: (runFlush) => {
+      pendingFlushes.push(runFlush);
     },
   });
-  const ca = customScope.atom('init');
+  const ca = atom('init', { scope: customScope });
   const cSeen: string[] = [];
-  customScope.subscribe(ca, (v) => cSeen.push(v));
+  subscribe(ca, (v) => cSeen.push(v), customScope);
   ca.set('a');
   ca.set('b');
   assert.equal(pendingFlushes.length, 1);
   assert.deepEqual(cSeen, []);
   pendingFlushes.shift()!();
   assert.deepEqual(cSeen, ['b']);
-  customScope.dispose();
+  disposeScope(customScope);
 }
 
 function testOwnershipTree(): void {
   const scope = createScope();
   const events: string[] = [];
-  const outer = scope.atom(1);
-  const inner = scope.atom(10);
+  const outer = atom(1, { scope: scope });
+  const inner = atom(10, { scope: scope });
 
   // onCleanup outside any owner is a safe no-op
   onCleanup(() => events.push('should-not-run'), scope);
@@ -644,14 +664,20 @@ function testOwnershipTree(): void {
     onCleanup(() => events.push('root-1'));
     onCleanup(() => events.push('root-2'));
 
-    scope.effect(() => {
-      const o = outer.get();
-      onCleanup(() => events.push(`outer-${o}`));
-      scope.effect(() => {
-        const i = inner.get();
-        onCleanup(() => events.push(`inner-${o}-${i}`));
-      });
-    });
+    effect(
+      () => {
+        const o = outer.get();
+        onCleanup(() => events.push(`outer-${o}`));
+        effect(
+          () => {
+            const i = inner.get();
+            onCleanup(() => events.push(`inner-${o}-${i}`));
+          },
+          { scope: scope },
+        );
+      },
+      { scope: scope },
+    );
 
     return { dispose };
   }, scope);
@@ -692,13 +718,16 @@ function testOwnershipTree(): void {
   assert.equal(syncRes, undefined);
   assert.deepEqual(caught, ['sync-err']);
 
-  const trigger = scope.atom(0);
+  const trigger = atom(0, { scope: scope });
   createRoot((dispose) => {
     catchError(
       () => {
-        scope.effect(() => {
-          if (trigger.get() === 1) throw new Error('reactive-err');
-        });
+        effect(
+          () => {
+            if (trigger.get() === 1) throw new Error('reactive-err');
+          },
+          { scope: scope },
+        );
       },
       (err) => caught.push((err as Error).message),
       scope,
@@ -714,16 +743,16 @@ function testOwnershipTree(): void {
     return 42;
   });
   assert.equal(val, 42);
-  scope.dispose();
+  disposeScope(scope);
 }
 
 function testProjectionAndReconcile(): void {
   const scope = createScope();
 
   // 1. createProjection O(changed) per-key notifications
-  const a = scope.atom(1);
-  const b = scope.atom(10);
-  const flag = scope.atom(true);
+  const a = atom(1, { scope: scope });
+  const b = atom(10, { scope: scope });
+  const flag = atom(true, { scope: scope });
   const proj = createProjection<{ x: number; y: number; extra?: string }>(
     (draft) => {
       draft.x = a.get() * 2;
@@ -850,7 +879,7 @@ function testProjectionAndReconcile(): void {
   sT();
   sM();
   sI();
-  scope.dispose();
+  disposeScope(scope);
 }
 
 async function testAsyncErgonomics(): Promise<void> {
@@ -867,7 +896,7 @@ async function testAsyncErgonomics(): Promise<void> {
       { scope: owner, lazy: true },
     );
     const statuses: string[] = [];
-    const stop = observer.subscribe(lazy.state, (st) => statuses.push(st.status));
+    const stop = subscribe(lazy.state, (st) => statuses.push(st.status), observer);
     assert.strictEqual(lazy.state.peek().status, 'pending');
     finish(1);
     await new Promise((res) => setTimeout(res, 0));
@@ -875,8 +904,8 @@ async function testAsyncErgonomics(): Promise<void> {
     lazy.refetch();
     assert.deepStrictEqual(statuses, ['ready', 'refreshing']);
     stop();
-    owner.dispose();
-    observer.dispose();
+    disposeScope(owner);
+    disposeScope(observer);
   }
   const scope = createScope();
 
@@ -886,11 +915,14 @@ async function testAsyncErgonomics(): Promise<void> {
     onError: (err) => errors.push(err),
   });
 
-  const ready = scope.atom(false);
-  const data = scope.computed(() => {
-    if (!ready.get()) throw new NotReady();
-    return 'loaded';
-  });
+  const ready = atom(false, { scope: scope });
+  const data = computed(
+    () => {
+      if (!ready.get()) throw new NotReady();
+      return 'loaded';
+    },
+    { scope: scope },
+  );
   assert.throws(
     () => data.get(),
     (e) => isNotReady(e),
@@ -903,15 +935,18 @@ async function testAsyncErgonomics(): Promise<void> {
   assert.equal(data.get(), 'loaded');
 
   // Real errors STILL trigger onError
-  const failing = scope.computed(() => {
-    throw new Error('real-failure');
-  });
+  const failing = computed(
+    () => {
+      throw new Error('real-failure');
+    },
+    { scope: scope },
+  );
   assert.throws(() => failing.get(), /real-failure/);
   assert.equal(errors.length, 1);
   detach();
 
   // 2. resolve() with reactive NotReady (no promise) and NotReady(promise)
-  const gate = scope.atom<string | undefined>(undefined);
+  const gate = atom<string | undefined>(undefined, { scope: scope });
   const resolvedPromise = resolveAsync(() => {
     const v = gate.get();
     if (v === undefined) throw new NotReady();
@@ -988,7 +1023,7 @@ async function testAsyncErgonomics(): Promise<void> {
   assert.equal(lazy3.read(), 'lazy-refetch');
 
   // 4. Resource 'pending' ordering hazard: reactive deps captured even when subscriber reacts synchronously
-  const query = scope.atom('q1');
+  const query = atom('q1', { scope: scope });
   const seenQueries: string[] = [];
   const resOrd = resource(
     () => {
@@ -1014,15 +1049,15 @@ async function testAsyncErgonomics(): Promise<void> {
   assert.equal(isPending(resOrd), true);
   stopOrd();
 
-  scope.dispose();
+  disposeScope(scope);
 }
 
 function testScopedDefinitions(): void {
   let builds = 0;
   const counter = scoped((scope) => {
     builds++;
-    const count = scope.atom(1);
-    return { scope, count, doubled: scope.computed(() => count.get() * 2) };
+    const count = atom(1, { scope: scope });
+    return { scope, count, doubled: computed(() => count.get() * 2, { scope: scope }) };
   });
 
   // One instance per scope, built on first use; omitting the scope resolves the default scope
@@ -1045,26 +1080,32 @@ function testScopedDefinitions(): void {
 
   // First use inside a computation is untracked and detached from that computation's owner
   const c = createScope();
-  const trigger = c.atom(0);
+  const trigger = atom(0, { scope: c });
   let ticks = 0;
   let cleaned = 0;
   const ticking = scoped((scope) => {
-    const source = scope.atom(0);
-    scope.effect(() => {
-      source.get();
-      ticks++;
-      return () => {
-        cleaned++;
-      };
-    });
+    const source = atom(0, { scope: scope });
+    effect(
+      () => {
+        source.get();
+        ticks++;
+        return () => {
+          cleaned++;
+        };
+      },
+      { scope: scope },
+    );
     return source;
   });
   let runs = 0;
-  const stop = c.effect(() => {
-    trigger.get();
-    ticking(c).peek();
-    runs++;
-  });
+  const stop = effect(
+    () => {
+      trigger.get();
+      ticking(c).peek();
+      runs++;
+    },
+    { scope: c },
+  );
   assert.strictEqual(runs, 1);
   assert.strictEqual(ticks, 1);
   ticking(c).set(1);
@@ -1079,7 +1120,7 @@ function testScopedDefinitions(): void {
   stop();
   ticking(c).set(3);
   assert.strictEqual(ticks, 4);
-  c.dispose();
+  disposeScope(c);
 
   // Disposed scopes, self re-entry and a failing factory
   assert.throws(() => counter(c), /\[@zwire\/core\] scoped\(\): scope is disposed/);
@@ -1096,11 +1137,45 @@ function testScopedDefinitions(): void {
   assert.strictEqual(flaky(a), 2);
   assert.strictEqual(flaky(a), 2);
 
-  a.dispose();
-  b.dispose();
+  disposeScope(a);
+  disposeScope(b);
+}
+
+function testFreeFunctionScopeHandle(): void {
+  const sc = createScope({ scheduler: 'microtask' });
+  for (const method of [
+    'atom',
+    'computed',
+    'subscribe',
+    'effect',
+    'watch',
+    'batch',
+    'untracked',
+    'flush',
+    'dispose',
+  ]) {
+    assert.strictEqual(
+      method in sc,
+      false,
+      `ReactiveScope must not expose prototype method ${method}`,
+    );
+  }
+  const a = atom(1, { scope: sc });
+  const seen: number[] = [];
+  subscribe(a, (v) => seen.push(v), sc);
+  a.set(2);
+  assert.deepStrictEqual(seen, []);
+  flush(sc);
+  assert.deepStrictEqual(seen, [2]);
+  disposeScope(sc);
+  assert.strictEqual(sc.disposed, true);
+  a.set(3);
+  flush(sc);
+  assert.deepStrictEqual(seen, [2]);
 }
 
 export async function testCorePrimitives(): Promise<void> {
+  testFreeFunctionScopeHandle();
   testScopedDefinitions();
   testHierarchyAndPeek();
   testLensAndGraph();

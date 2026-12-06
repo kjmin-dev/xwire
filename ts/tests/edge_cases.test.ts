@@ -8,6 +8,11 @@ import {
   subscribe,
   type Atom,
   type WritableSignal,
+  atom,
+  batch,
+  computed,
+  untracked,
+  disposeScope,
 } from '../packages/core/src/index.ts';
 import {
   scheduleFlushHook,
@@ -83,13 +88,16 @@ function testOpticsEdgeCasesAndTypes(): void {
   const scope = createScope();
 
   // Array focus: in-bounds Array.with, out-of-bounds append, structural sharing, equal no-op
-  const listRoot = scope.atom({
-    rows: [
-      { id: 1, title: 'a' },
-      { id: 2, title: 'b' },
-    ],
-    untouched: { keep: true },
-  });
+  const listRoot = atom(
+    {
+      rows: [
+        { id: 1, title: 'a' },
+        { id: 2, title: 'b' },
+      ],
+      untouched: { keep: true },
+    },
+    { scope: scope },
+  );
   const row0Title = focus(listRoot, 'rows', 0, 'title');
   const prevRow1 = listRoot.get().rows[1];
   const prevUntouched = listRoot.get().untouched;
@@ -105,7 +113,7 @@ function testOpticsEdgeCasesAndTypes(): void {
   assert.strictEqual(listRoot.get().untouched, prevUntouched);
 
   // Out-of-bounds index write & nested intermediate auto-vivification
-  const sparseRoot = scope.atom<{ nested?: { arr?: string[] } }>({});
+  const sparseRoot = atom<{ nested?: { arr?: string[] } }>({}, { scope: scope });
   const item2Lens = focus(sparseRoot, 'nested', 'arr', 2);
   assert.strictEqual(item2Lens.get(), undefined);
   item2Lens.set('hello');
@@ -117,7 +125,7 @@ function testOpticsEdgeCasesAndTypes(): void {
     Object.create(null) as Record<string, unknown>,
     { a: 1 },
   );
-  const nullRoot = scope.atom<Record<string, unknown>>(nullProto);
+  const nullRoot = atom<Record<string, unknown>>(nullProto, { scope: scope });
   const protoLens = focus<Record<string, unknown>, string>(nullRoot, '__proto__');
   protoLens.set('safe');
   assert.strictEqual(Object.getPrototypeOf(nullRoot.get()), null);
@@ -125,7 +133,7 @@ function testOpticsEdgeCasesAndTypes(): void {
   assert.strictEqual(protoLens.get(), 'safe');
 
   // Nested focus(focus(...)) + setValue(fn) + chained _lift with OptimisticLayer
-  const deep = scope.atom({ a: { b: { fn: returnOne, count: 10 } } });
+  const deep = atom({ a: { b: { fn: returnOne, count: 10 } } }, { scope: scope });
   const aLens = focus(deep, 'a');
   const bLens = focus(aLens, 'b');
   const countLens = focus(bLens, 'count');
@@ -146,7 +154,7 @@ function testOpticsEdgeCasesAndTypes(): void {
   assert.strictEqual(countLens.get(), 25);
 
   // Focus cache eviction beyond MAX_FOCUS_CACHE (256) preserves watched lenses
-  const wide = scope.atom<Record<string, number>>({ watched: 1 });
+  const wide = atom<Record<string, number>>({ watched: 1 }, { scope: scope });
   const watchedLens = focus(wide, 'watched');
   const stopWatched = watchedLens.subscribe(() => {});
   const unwatchedFirst = focus(wide, 'k0');
@@ -248,7 +256,7 @@ function testCollectionsEdgeCases(): void {
 
   // Unwatched topK read inside Draft with STM verifyReads detects collection mutation!
   const top1 = col.topK(1);
-  const sink = scope.atom('none');
+  const sink = atom('none', { scope: scope });
   const draft = createDraft(scope);
   const currentLeader = draft.run(() => top1.get()[0]?.id ?? '');
   assert.strictEqual(currentLeader, 'd');
@@ -635,7 +643,7 @@ function testScopedStoreInteropDraftAndHydratable(): void {
   const srv = createScope({ mode: 'ssr' });
   const srvObj = hydratable(createObjectStore(srv, { theme: 'light', n: 1 }), 'obj');
   const srvDeep = hydratable(createDeepStore(srv, { nested: { flag: false } }), 'deep');
-  const srvRoot = srv.atom({ profile: { name: 'Init' } });
+  const srvRoot = atom({ profile: { name: 'Init' } }, { scope: srv });
   const srvLens = hydratable(focus(srvRoot, 'profile', 'name'), 'userName');
 
   let customSrvVal = 'srv-0';
@@ -667,7 +675,7 @@ function testScopedStoreInteropDraftAndHydratable(): void {
 
   const cliObj = hydratable(createObjectStore(cli, { theme: 'light', n: 0 }), 'obj');
   const cliDeep = hydratable(createDeepStore(cli, { nested: { flag: false } }), 'deep');
-  const cliRoot = cli.atom({ profile: { name: '' } });
+  const cliRoot = atom({ profile: { name: '' } }, { scope: cli });
   const cliLens = hydratable(focus(cliRoot, 'profile', 'name'), 'userName');
   let customCliVal = 'cli-0';
   const cliCustom: WritableSignal<string> = {
@@ -721,7 +729,7 @@ function testThrowingErrorReporterIsolation(): void {
   //    and rethrow the original effect error.
   {
     const scope = createScope();
-    const a = scope.atom(1);
+    const a = atom(1, { scope: scope });
     const seen: number[] = [];
     const reported: string[] = [];
 
@@ -732,12 +740,20 @@ function testThrowingErrorReporterIsolation(): void {
       },
     });
 
-    const stop1 = scope.subscribe(a, (v) => {
-      if (v === 2) throw new Error('effect-boom');
-    });
-    const stop2 = scope.subscribe(a, (v) => {
-      seen.push(v);
-    });
+    const stop1 = subscribe(
+      a,
+      (v) => {
+        if (v === 2) throw new Error('effect-boom');
+      },
+      scope,
+    );
+    const stop2 = subscribe(
+      a,
+      (v) => {
+        seen.push(v);
+      },
+      scope,
+    );
 
     assert.throws(() => a.set(2), /effect-boom/);
     assert.deepStrictEqual(seen, [2]);
@@ -756,9 +772,9 @@ function testThrowingErrorReporterIsolation(): void {
   //    (both standalone read and inside flushScope with sibling effects).
   {
     const scope = createScope();
-    const a = scope.atom(1);
+    const a = atom(1, { scope: scope });
     let failEq = false;
-    const derived = scope.computed(
+    const derived = computed(
       () => {
         const v = a.get();
         if (v === 0) throw new Error('compute-boom');
@@ -769,6 +785,7 @@ function testThrowingErrorReporterIsolation(): void {
           if (failEq) throw new Error('eq-boom');
           return Object.is(prev, next);
         },
+        scope: scope,
       },
     );
     assert.strictEqual(derived.get(), 10);
@@ -783,8 +800,8 @@ function testThrowingErrorReporterIsolation(): void {
       },
     });
 
-    const stopD = scope.subscribe(derived, (v) => derivedSeen.push(v));
-    const stopS = scope.subscribe(a, (v) => siblingSeen.push(v));
+    const stopD = subscribe(derived, (v) => derivedSeen.push(v), scope);
+    const stopS = subscribe(a, (v) => siblingSeen.push(v), scope);
 
     // Compute throws during flush while reporter also throws
     assert.throws(() => a.set(0), /compute-boom/);
@@ -816,7 +833,7 @@ function testThrowingErrorReporterIsolation(): void {
   // 3. Throwing onError reporter during flushHook failure must still drain queued effects.
   {
     const scope = createScope();
-    const a = scope.atom(1);
+    const a = atom(1, { scope: scope });
     const seen: number[] = [];
     const reported: string[] = [];
     const stopInspector = attachInspector(scope, {
@@ -825,15 +842,15 @@ function testThrowingErrorReporterIsolation(): void {
         throw new Error('reporter-boom');
       },
     });
-    const stopSub = scope.subscribe(a, (v) => seen.push(v));
+    const stopSub = subscribe(a, (v) => seen.push(v), scope);
 
     assert.throws(() => {
-      scope.batch(() => {
+      batch(() => {
         scheduleFlushHook(scope as ScopeImpl, () => {
           throw new Error('hook-boom');
         });
         a.set(2);
-      });
+      }, scope);
     }, /hook-boom/);
 
     assert.deepStrictEqual(seen, [2]);
@@ -848,9 +865,9 @@ function testP0CoreAndSubpathDefectRegressions(): void {
   // 1. Unwatched single-root cache (_r) must clear across watched -> unwatched dynamic dep expansion
   {
     const sc = createScope();
-    const a = sc.atom(1);
-    const b = sc.atom(10);
-    const c = sc.computed(() => (a.get() === 1 ? 100 : b.get()));
+    const a = atom(1, { scope: sc });
+    const b = atom(10, { scope: sc });
+    const c = computed(() => (a.get() === 1 ? 100 : b.get()), { scope: sc });
     assert.strictEqual(c.get(), 100); // caches _r = a
     const stop = c.subscribe(() => {});
     a.set(2); // watched recompute expands deps to [a, b]
@@ -863,19 +880,22 @@ function testP0CoreAndSubpathDefectRegressions(): void {
   // 2. propagate() error recovery over a deep diamond DAG stays O(V+E) linear (no 2^D blowup)
   {
     const sc = createScope();
-    const a = sc.atom(1);
+    const a = atom(1, { scope: sc });
     let fail = false;
-    const errNode = sc.computed(() => {
-      const v = a.get();
-      if (fail) throw new Error('diamond-boom');
-      return v;
-    });
-    let prev: ReturnType<typeof sc.computed<number>> = errNode;
+    const errNode = computed(
+      () => {
+        const v = a.get();
+        if (fail) throw new Error('diamond-boom');
+        return v;
+      },
+      { scope: sc },
+    );
+    let prev: ReturnType<typeof computed<number>> = errNode;
     for (let i = 0; i < 30; i++) {
       const p = prev;
-      const l = sc.computed(() => p.get() + 1);
-      const r = sc.computed(() => p.get() + 2);
-      prev = sc.computed(() => l.get() + r.get());
+      const l = computed(() => p.get() + 1, { scope: sc });
+      const r = computed(() => p.get() + 2, { scope: sc });
+      prev = computed(() => l.get() + r.get(), { scope: sc });
     }
     const seen: number[] = [];
     const stop = prev.subscribe((v) => seen.push(v));
@@ -893,7 +913,7 @@ function testP0CoreAndSubpathDefectRegressions(): void {
   // 3. OptimisticLayer.update() remains revertible when a subscriber throws during flush
   {
     const sc = createScope();
-    const a = sc.atom(0);
+    const a = atom(0, { scope: sc });
     let throwSub = true;
     const stop = a.subscribe((v) => {
       if (throwSub && v === 1) throw new Error('opt-sub-boom');
@@ -927,8 +947,8 @@ function testP0CoreAndSubpathDefectRegressions(): void {
   // 5. linkSub attaches subscriber before firing onWatched hooks; self-removing onWatched does not skip siblings
   {
     const sc = createScope();
-    const a = sc.atom(1);
-    const c = sc.computed(() => a.get() * 10);
+    const a = atom(1, { scope: sc });
+    const c = computed(() => a.get() * 10, { scope: sc });
     const events: string[] = [];
     let rmSelf: (() => void) | undefined;
     rmSelf = onWatched(c, () => {
@@ -959,7 +979,7 @@ function testP0CoreAndSubpathDefectRegressions(): void {
     const sc = createScope();
     const store = createObjectStore(sc, { a: 1 });
     const fieldA = store.field('a');
-    const unwatchedComp = sc.computed(() => fieldA.get() * 10);
+    const unwatchedComp = computed(() => fieldA.get() * 10, { scope: sc });
     assert.strictEqual(unwatchedComp.get(), 10);
     let observed = -1;
     const stop = store.subscribe(() => {
@@ -988,13 +1008,14 @@ function testP0CoreAndSubpathDefectRegressions(): void {
     assert.strictEqual(store.get().a, 1);
     assert.strictEqual(store.get().b, 2);
 
-    const x = sc.atom(1);
+    const x = atom(1, { scope: sc });
     let failEq = false;
-    const y = sc.atom(10, {
+    const y = atom(10, {
       equals(prev, next) {
         if (failEq) throw new Error('draft-eq-boom');
         return Object.is(prev, next);
       },
+      scope: sc,
     });
     const draft = createDraft(sc);
     draft.set(x, 2);
@@ -1033,10 +1054,10 @@ function testP1LifecycleEffectsAndGuards(): void {
   //    early cutoff, self-disposal, SSR no-op, and instrumentation classification ('effect', no onCompute)
   {
     const sc = createScope();
-    const flag = sc.atom(true);
-    const a = sc.atom(1);
-    const b = sc.atom(10);
-    const parity = sc.computed(() => a.get() % 2);
+    const flag = atom(true, { scope: sc });
+    const a = atom(1, { scope: sc });
+    const b = atom(10, { scope: sc });
+    const parity = computed(() => a.get() % 2, { scope: sc });
     const events: string[] = [];
     const computes: unknown[] = [];
     const errors: Array<{ source: string; msg: string }> = [];
@@ -1071,10 +1092,10 @@ function testP1LifecycleEffectsAndGuards(): void {
     assert.deepStrictEqual(events, ['run:A:1']);
 
     // Batch coalescing + LIFO cleanup order (returned cleanup runs first, then c2, then c1)
-    sc.batch(() => {
+    batch(() => {
       a.set(4);
       a.set(6);
-    });
+    }, sc);
     assert.deepStrictEqual(events, ['run:A:1', 'ret:1', 'c2:1', 'c1:1', 'run:A:0']);
 
     // Dynamic dependency switch: switch to `b`; mutating `a` must no longer re-run effect
@@ -1092,27 +1113,33 @@ function testP1LifecycleEffectsAndGuards(): void {
     assert.strictEqual(events[events.length - 1], 'c1:10');
 
     // Self-disposal inside effect run + immediate cleanup execution
-    const trig = sc.atom(0);
+    const trig = atom(0, { scope: sc });
     const selfLog: string[] = [];
     let stopSelf!: () => void;
-    stopSelf = sc.effect((onCleanup) => {
-      const v = trig.get();
-      selfLog.push(`self:${v}`);
-      if (v === 1) {
-        stopSelf();
-        onCleanup(() => selfLog.push('immediate-after-stop'));
-      }
-      return () => selfLog.push(`ret:${v}`);
-    });
+    stopSelf = effect(
+      (onCleanup) => {
+        const v = trig.get();
+        selfLog.push(`self:${v}`);
+        if (v === 1) {
+          stopSelf();
+          onCleanup(() => selfLog.push('immediate-after-stop'));
+        }
+        return () => selfLog.push(`ret:${v}`);
+      },
+      { scope: sc },
+    );
     trig.set(1);
     trig.set(2);
     assert.deepStrictEqual(selfLog, ['self:0', 'ret:0', 'self:1', 'immediate-after-stop', 'ret:1']);
 
     // Effect error classification is 'effect' (not 'compute')
-    const boom = sc.atom(false);
-    const stopBoom = sc.effect(() => {
-      if (boom.get()) throw new Error('user-effect-boom');
-    });
+    const boom = atom(false, { scope: sc });
+    const stopBoom = effect(
+      () => {
+        if (boom.get()) throw new Error('user-effect-boom');
+      },
+      { scope: sc },
+    );
     assert.throws(() => boom.set(true), /user-effect-boom/);
     assert.deepStrictEqual(errors, [{ source: 'effect', msg: 'user-effect-boom' }]);
     stopBoom();
@@ -1121,9 +1148,12 @@ function testP1LifecycleEffectsAndGuards(): void {
     // SSR mode effect is a silent no-op
     const ssr = createScope({ mode: 'ssr' });
     let ssrRuns = 0;
-    const stopSsr = ssr.effect(() => {
-      ssrRuns++;
-    });
+    const stopSsr = effect(
+      () => {
+        ssrRuns++;
+      },
+      { scope: ssr },
+    );
     assert.strictEqual(ssrRuns, 0);
     stopSsr();
   }
@@ -1140,12 +1170,15 @@ function testP1LifecycleEffectsAndGuards(): void {
     });
     const rmU = onUnwatched(a, () => log.push('unwatched'));
     const subSeen: number[] = [];
-    sc.subscribe(a, (v) => subSeen.push(v));
-    sc.effect((onCleanup) => {
-      const v = a.get();
-      log.push(`eff:${v}`);
-      onCleanup(() => log.push(`eff-clean:${v}`));
-    });
+    subscribe(a, (v) => subSeen.push(v), sc);
+    effect(
+      (onCleanup) => {
+        const v = a.get();
+        log.push(`eff:${v}`);
+        onCleanup(() => log.push(`eff-clean:${v}`));
+      },
+      { scope: sc },
+    );
 
     // AtomMap with TTL, SyncBridge, and Inspector should all detach on scope.dispose()
     const map = createAtomMap(sc, () => 0, { ttl: 60_000 });
@@ -1163,8 +1196,8 @@ function testP1LifecycleEffectsAndGuards(): void {
     assert.ok(scImpl._inst !== undefined);
     assert.strictEqual(sc.disposed, false);
 
-    sc.dispose();
-    sc.dispose(); // idempotent
+    disposeScope(sc);
+    disposeScope(sc); // idempotent
     assert.strictEqual(sc.disposed, true);
     assert.strictEqual(scImpl._inst, undefined);
     assert.strictEqual(bridgeUnsubCount, 1);
@@ -1175,11 +1208,14 @@ function testP1LifecycleEffectsAndGuards(): void {
 
     // Subsequent writes and subscriptions after dispose are silent no-ops
     let postSubCalls = 0;
-    const postStop = sc.subscribe(a, () => postSubCalls++);
+    const postStop = subscribe(a, () => postSubCalls++, sc);
     let postEffCalls = 0;
-    const postEffStop = sc.effect(() => {
-      postEffCalls++;
-    });
+    const postEffStop = effect(
+      () => {
+        postEffCalls++;
+      },
+      { scope: sc },
+    );
     a.set(99);
     assert.deepStrictEqual(subSeen, []);
     assert.strictEqual(postSubCalls, 0);
@@ -1191,13 +1227,16 @@ function testP1LifecycleEffectsAndGuards(): void {
 
     // Disposing scope during initial effect run must not leave orphan subscription
     const sc2 = createScope();
-    const x = sc2.atom(1);
+    const x = atom(1, { scope: sc2 });
     const cleaned: string[] = [];
-    sc2.effect((onCleanup) => {
-      void x.get();
-      onCleanup(() => cleaned.push('ran'));
-      sc2.dispose();
-    });
+    effect(
+      (onCleanup) => {
+        void x.get();
+        onCleanup(() => cleaned.push('ran'));
+        disposeScope(sc2);
+      },
+      { scope: sc2 },
+    );
     assert.strictEqual(sc2.disposed, true);
     assert.strictEqual(subLinkCount(x), 0);
     assert.deepStrictEqual(cleaned, ['ran']);
@@ -1207,8 +1246,8 @@ function testP1LifecycleEffectsAndGuards(): void {
   {
     const scA = createScope();
     const scB = createScope();
-    const atomB = scB.atom(1);
-    const compB = scB.computed(() => atomB.get() * 2);
+    const atomB = atom(1, { scope: scB });
+    const compB = computed(() => atomB.get() * 2, { scope: scB });
     const storeB = createObjectStore(scB, { k: 1 });
 
     const layerA = createOptimisticLayer(scA);
@@ -1237,8 +1276,8 @@ function testP1LifecycleEffectsAndGuards(): void {
   {
     const outer = createScope();
     const inner = createScope();
-    const outerA = outer.atom(0);
-    const innerA = inner.atom(0);
+    const outerA = atom(0, { scope: outer });
+    const innerA = atom(0, { scope: inner });
     const outerErrors: string[] = [];
     const innerErrors: string[] = [];
 
@@ -1253,23 +1292,27 @@ function testP1LifecycleEffectsAndGuards(): void {
       },
     });
 
-    const stopInnerSub = inner.subscribe(innerA, () => {});
-    const stopOuterSub = outer.subscribe(outerA, (v) => {
-      if (v === 1) {
-        // Trigger a flushHook error in inner scope inside outer's effect
-        try {
-          inner.batch(() => {
-            scheduleFlushHook(inner as ScopeImpl, () => {
-              throw new Error('inner-hook-boom');
-            });
-            innerA.set(1);
-          });
-        } catch {
-          // swallow inner error
+    const stopInnerSub = subscribe(innerA, () => {}, inner);
+    const stopOuterSub = subscribe(
+      outerA,
+      (v) => {
+        if (v === 1) {
+          // Trigger a flushHook error in inner scope inside outer's effect
+          try {
+            batch(() => {
+              scheduleFlushHook(inner as ScopeImpl, () => {
+                throw new Error('inner-hook-boom');
+              });
+              innerA.set(1);
+            }, inner);
+          } catch {
+            // swallow inner error
+          }
+          throw new Error('outer-effect-boom');
         }
-        throw new Error('outer-effect-boom');
-      }
-    });
+      },
+      outer,
+    );
 
     assert.throws(() => outerA.set(1), /outer-effect-boom/);
     assert.deepStrictEqual(innerErrors, ['flushHook']);
@@ -1286,9 +1329,9 @@ function testP0CoreStoreAndTxRegressions(): void {
   // 1) Single-root `_r` / `_rv` stale-read regression (Path 1: watched -> unwatched dep expansion)
   {
     const sc = createScope();
-    const flag = sc.atom(true);
-    const b = sc.atom(10);
-    const c = sc.computed(() => (flag.get() ? 1 : b.get()));
+    const flag = atom(true, { scope: sc });
+    const b = atom(10, { scope: sc });
+    const c = computed(() => (flag.get() ? 1 : b.get()), { scope: sc });
     assert.strictEqual(c.get(), 1); // unwatched: caches _r = flag
     const stop = c.subscribe(() => {});
     flag.set(false); // watched: expands deps to [flag, b]
@@ -1302,10 +1345,10 @@ function testP0CoreStoreAndTxRegressions(): void {
   // 2) Single-root `_r` / `_rv` stale-read regression (Path 2: pure unwatched transitive multi-root)
   {
     const sc = createScope();
-    const a = sc.atom(1);
-    const b = sc.atom(1);
-    const c1 = sc.computed(() => (a.get() > 0 ? 1 : b.get()));
-    const c2 = sc.computed(() => c1.get());
+    const a = atom(1, { scope: sc });
+    const b = atom(1, { scope: sc });
+    const c1 = computed(() => (a.get() > 0 ? 1 : b.get()), { scope: sc });
+    const c2 = computed(() => c1.get(), { scope: sc });
     assert.strictEqual(c2.get(), 1); // c1._r = a, c2._r = a
     a.set(0);
     assert.strictEqual(c1.get(), 1); // c1 expands to [a, b] with early cutoff (version unchanged)
@@ -1317,9 +1360,9 @@ function testP0CoreStoreAndTxRegressions(): void {
   // 3) Rollback ABA version collision: unwatched computed read mid-failed-settle must never go stale
   {
     const sc = createScope();
-    const a = sc.atom(1);
-    const b = sc.atom(10);
-    const cb = sc.computed(() => b.get() * 2);
+    const a = atom(1, { scope: sc });
+    const b = atom(10, { scope: sc });
+    const cb = computed(() => b.get() * 2, { scope: sc });
     const seenB: number[] = [];
     const stopB = b.subscribe((v) => seenB.push(v));
 
@@ -1348,21 +1391,24 @@ function testP0CoreStoreAndTxRegressions(): void {
   // 4) propagate() F_ERROR diamond recovery stays O(V+E), never exponential O(2^D)
   {
     const sc = createScope();
-    const src = sc.atom(1);
-    const flaky = sc.computed(() => {
-      const v = src.get();
-      if (v === 0) throw new Error('boom');
-      return v;
-    });
+    const src = atom(1, { scope: sc });
+    const flaky = computed(
+      () => {
+        const v = src.get();
+        if (v === 0) throw new Error('boom');
+        return v;
+      },
+      { scope: sc },
+    );
     let left = flaky;
     let right = flaky;
     for (let i = 0; i < 32; i++) {
       const l = left;
       const r = right;
-      left = sc.computed(() => l.get() + r.get() - r.get());
-      right = sc.computed(() => r.get() + l.get() - l.get());
+      left = computed(() => l.get() + r.get() - r.get(), { scope: sc });
+      right = computed(() => r.get() + l.get() - l.get(), { scope: sc });
     }
-    const tail = sc.computed(() => left.get() + right.get());
+    const tail = computed(() => left.get() + right.get(), { scope: sc });
     const seen: number[] = [];
     const stop = tail.subscribe((v) => seen.push(v));
     assert.throws(() => src.set(0), /boom/);
@@ -1375,8 +1421,8 @@ function testP0CoreStoreAndTxRegressions(): void {
   // 5) Throwing onUnwatched hooks & self-unregistering onWatched hooks never corrupt/leak links
   {
     const sc = createScope();
-    const a = sc.atom(1);
-    const b = sc.atom(2);
+    const a = atom(1, { scope: sc });
+    const b = atom(2, { scope: sc });
     let watchedOrder: string[] = [];
     let stopW1!: () => void;
     stopW1 = onWatched(a, () => {
@@ -1392,15 +1438,16 @@ function testP0CoreStoreAndTxRegressions(): void {
     stopW2();
 
     // Throwing onUnwatched on dep `a` must still unlink sibling dep `b` and fire comp's own hook
-    const flag = sc.atom(true);
+    const flag = atom(true, { scope: sc });
     let compUnwatched = false;
     const stopBadA = onUnwatched(a, () => {
       throw new Error('unwatch-a-boom');
     });
-    const c = sc.computed(() => (flag.get() ? a.get() + b.get() : 42), {
+    const c = computed(() => (flag.get() ? a.get() + b.get() : 42), {
       onUnwatched: () => {
         compUnwatched = true;
       },
+      scope: sc,
     });
     const stopC = c.subscribe(() => {});
     assert.throws(() => stopC(), /unwatch-a-boom/);
@@ -1457,7 +1504,7 @@ function testP0CoreStoreAndTxRegressions(): void {
   {
     const sc = createScope();
     const other = createScope();
-    const foreign = other.atom(1);
+    const foreign = atom(1, { scope: other });
     const store = createObjectStore(sc, { a: 1, b: 2 });
     const aField = store.field('a');
 
@@ -1485,18 +1532,24 @@ function testP0CoreStoreAndTxRegressions(): void {
     assert.throws(() => d2.commit({ verifyReads: true }), StmConflictError);
 
     // Diamond computed inside Draft evaluates each node once (not O(2^D))
-    const root = sc.atom(1);
+    const root = atom(1, { scope: sc });
     let evals = 0;
-    let cur = sc.computed(() => {
-      evals++;
-      return root.get();
-    });
+    let cur = computed(
+      () => {
+        evals++;
+        return root.get();
+      },
+      { scope: sc },
+    );
     for (let i = 0; i < 20; i++) {
       const prev = cur;
-      cur = sc.computed(() => {
-        evals++;
-        return prev.get() + prev.get() - prev.get();
-      });
+      cur = computed(
+        () => {
+          evals++;
+          return prev.get() + prev.get() - prev.get();
+        },
+        { scope: sc },
+      );
     }
     const dDia = createDraft(sc);
     dDia.set(root, 7);
@@ -1506,13 +1559,14 @@ function testP0CoreStoreAndTxRegressions(): void {
     dDia.discard();
 
     // Draft commit rolls back atomically if a mid-commit write throws
-    const okAtom = sc.atom(1);
+    const okAtom = atom(1, { scope: sc });
     let boomEq = false;
-    const badAtom = sc.atom(1, {
+    const badAtom = atom(1, {
       equals(x, y) {
         if (boomEq) throw new Error('commit-eq-boom');
         return Object.is(x, y);
       },
+      scope: sc,
     });
     const dRollback = createDraft(sc);
     dRollback.set(okAtom, 100);
@@ -1529,7 +1583,7 @@ function testP0CoreStoreAndTxRegressions(): void {
     const sc = createScope();
     const obj = createObjectStore(sc, { v: 1 });
     const deep = createDeepStore(sc, { nested: { v: 10 } });
-    const flag = sc.atom(0);
+    const flag = atom(0, { scope: sc });
     const layer = createOptimisticLayer(sc);
     layer.update(flag, (n) => n + 1);
     assert.throws(() => {
@@ -1552,7 +1606,7 @@ function testP0CoreStoreAndTxRegressions(): void {
     let runs = 0;
     const sel = deep.select((s) => {
       runs++;
-      const y = sc.untracked(() => s.ignored.y);
+      const y = untracked(() => s.ignored.y, sc);
       return s.tracked.x + y;
     });
     const stop = sel.subscribe(() => {});
@@ -1592,7 +1646,7 @@ function testP0CoreStoreAndTxRegressions(): void {
     assert.strictEqual(map.has(Number.NaN), false);
     assert.notStrictEqual(map.get(Number.NaN), nanAtom);
 
-    const arrAtom = sc.atom<unknown[]>([1, 2]);
+    const arrAtom = atom<unknown[]>([1, 2], { scope: sc });
     const protoLens = focus(arrAtom, '__proto__' as unknown as number);
     protoLens.set({ polluted: true });
     assert.strictEqual(Array.isArray(arrAtom.get()), true);

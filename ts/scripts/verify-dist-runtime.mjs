@@ -137,7 +137,9 @@ async function verifyRuntimeExportsAndSmoke() {
         'createChildScope',
         'createScope',
         'defaultScope',
+        'disposeScope',
         'effect',
+        'flush',
         'onUnwatched',
         'onWatched',
         'scoped',
@@ -274,34 +276,38 @@ async function verifyRuntimeExportsAndSmoke() {
 
   // 1) @zwire/core
   const scope = core.createScope();
-  const count = scope.atom(2);
-  const doubled = scope.computed(() => count.get() * 2);
+  const count = core.atom(2, { scope });
+  const doubled = core.computed(() => count.get() * 2, { scope });
   const seen = [];
   const stopDoubled = doubled.subscribe((v) => seen.push(v));
   assert.strictEqual(doubled.get(), 4);
-  scope.batch(() => {
+  core.batch(() => {
     count.set(3);
     count.set(5);
-  });
+  }, scope);
   assert.strictEqual(doubled.get(), 10);
   assert.deepStrictEqual(seen, [10]);
   stopDoubled();
 
   const tempScope = core.createScope();
-  const tempAtom = tempScope.atom(1);
+  const tempAtom = core.atom(1, { scope: tempScope });
   const effectLog = [];
-  tempScope.effect((onCleanup) => {
-    const val = tempAtom.get();
-    effectLog.push(`run:${val}`);
-    onCleanup(() => effectLog.push(`clean:${val}`));
-  });
+  core.effect(
+    (onCleanup) => {
+      const val = tempAtom.get();
+      effectLog.push(`run:${val}`);
+      onCleanup(() => effectLog.push(`clean:${val}`));
+    },
+    { scope: tempScope },
+  );
   tempAtom.set(2);
-  tempScope.dispose();
+  core.flush(tempScope);
+  core.disposeScope(tempScope);
   assert.strictEqual(tempScope.disposed, true);
   assert.deepStrictEqual(effectLog, ['run:1', 'clean:1', 'run:2', 'clean:2']);
 
   // 2) @zwire/core/tx
-  const likes = scope.atom(10);
+  const likes = core.atom(10, { scope });
   const layer = tx.createOptimisticLayer(scope);
   layer.update(likes, (n) => n + 1);
   likes.set(15); // auto-rebase
@@ -401,7 +407,7 @@ async function verifyRuntimeExportsAndSmoke() {
   const fields = optics.createAtomMap(scope, () => '');
   fields.set('email', 'ada@example.com');
   assert.strictEqual(fields.get('email').get(), 'ada@example.com');
-  const form = scope.atom({ user: { name: 'Ada' } });
+  const form = core.atom({ user: { name: 'Ada' } }, { scope });
   const nameLens = optics.focus(form, 'user', 'name');
   const lensSeen = [];
   const stopLens = nameLens.subscribe((v) => lensSeen.push(v));
@@ -410,18 +416,18 @@ async function verifyRuntimeExportsAndSmoke() {
   stopLens();
 
   const debugScope = devtools.createInspectableScope();
-  const seed = debugScope.atom(1, { label: 'seed' });
+  const seed = core.atom(1, { label: 'seed', scope: debugScope });
   assert.equal(debugScope.inspectGraph()[0].label, 'seed');
   const child = core.createChildScope(debugScope);
   const result = asyncReads.resource(() => Promise.resolve(seed.peek()), { scope: child });
   await result.state.get().promise;
   assert.equal(result.read(), 1);
-  debugScope.dispose();
+  core.disposeScope(debugScope);
   assert.equal(result.state.get().status, 'disposed');
 
   // 7) @zwire/react (SSR renderToString)
   const reactSsrScope = core.createScope({ mode: 'ssr' });
-  const reactUser = reactSsrScope.atom({ name: 'Ada', score: 42 });
+  const reactUser = core.atom({ name: 'Ada', score: 42 }, { scope: reactSsrScope });
   function ProfileView() {
     const activeScope = react.useScope();
     assert.strictEqual(activeScope, reactSsrScope);
@@ -437,7 +443,7 @@ async function verifyRuntimeExportsAndSmoke() {
 
   // 8) @zwire/vue (SSR renderToString)
   const vueSsrScope = core.createScope({ mode: 'ssr' });
-  const vueUser = vueSsrScope.atom({ name: 'Ada', score: 42 });
+  const vueUser = core.atom({ name: 'Ada', score: 42 }, { scope: vueSsrScope });
   const VueProfile = defineComponent({
     setup() {
       assert.strictEqual(vue.useScope(), vueSsrScope);
@@ -456,7 +462,7 @@ async function verifyRuntimeExportsAndSmoke() {
 
   // 9) @zwire/svelte (server runtime: read-through refs + store contract)
   const svelteScope = core.createScope();
-  const svelteUser = svelteScope.atom({ name: 'Ada', score: 42 });
+  const svelteUser = core.atom({ name: 'Ada', score: 42 }, { scope: svelteScope });
   assert.strictEqual(svelte.useScope(), core.defaultScope);
   assert.strictEqual(svelte.useSignal(svelteUser).current.score, 42);
   assert.strictEqual(svelte.useSelector(svelteUser, (u) => u.name).current, 'Ada');
@@ -476,7 +482,7 @@ async function verifyRuntimeExportsAndSmoke() {
     const { createComponent } = await import('solid-js');
     const { renderToString: renderSolidToString } = await import('@solidjs/web');
     const solidSsrScope = core.createScope({ mode: 'ssr' });
-    const solidUser = solidSsrScope.atom({ name: 'Ada', score: 42 });
+    const solidUser = core.atom({ name: 'Ada', score: 42 }, { scope: solidSsrScope });
     const SolidProfile = () => {
       assert.strictEqual(solid.useScope(), solidSsrScope);
       const full = solid.useSignal(solidUser);
