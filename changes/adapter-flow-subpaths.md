@@ -1,0 +1,5 @@
+- **Adapters** — **Breaking:** remove the `/hooks` subpath from `@zwire/{react,vue,solid,svelte}`. `useCollectionTopK` moves to a new `/collections` subpath and takes an options object (`{ filter, scope }`).
+- **Adapters** — Add `useCollectionRange`, `useCollectionItem`, and `useCollectionSize` to `/collections`; the hooks keep one reactive view per argument change and accept `QueryCollection` or, for ranges, `TransactionalCollection`.
+- **Adapters** — Add a `/resource` subpath: `useResource(resource)` reads `status` / `data` / `error` / `pending` with `refetch` and `mutate` and never suspends, and `useSuspenseResource(resource)` integrates with React Suspense and error boundaries and with Solid 2 `<Loading>` / `<Errored>`.
+- **Adapters** — Add a `/protocol` subpath: `useHydrate(state)` applies a dehydrated snapshot to the active scope before descendants read and at most once per snapshot object, with a `HydrationBoundary` component for React, Vue, and Solid.
+- **Resource** — Fix a `lazy` resource's `state` never notifying subscribers that subscribed through a scope other than the resource's own.

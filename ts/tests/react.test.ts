@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { useCollectionTopK } from '@zwire/react/hooks';
+import {
+  useCollectionItem,
+  useCollectionRange,
+  useCollectionSize,
+  useCollectionTopK,
+} from '@zwire/react/collections';
+import { HydrationBoundary, useHydrate } from '@zwire/react/protocol';
+import { useResource, useSuspenseResource } from '@zwire/react/resource';
+import { describeFlow, flowFixture, flowModel } from './adapters/flows.ts';
+import { resource } from '@zwire/core/resource';
 import { useDraft, useOptimisticAction, useOptimisticLayer } from '@zwire/react/tx';
 import {
   assertControllerCopiesMatch,
@@ -9,12 +18,16 @@ import {
 import { testTxControllers } from './adapters/tx-controller.ts';
 import fs from 'node:fs';
 import {
+  Component,
   StrictMode,
+  Suspense,
   act,
   createElement,
   startTransition,
   useInsertionEffect,
+  useState,
   type ReactElement,
+  type ReactNode,
 } from 'react';
 import { renderToString } from 'react-dom/server';
 import { Window } from 'happy-dom';
@@ -765,6 +778,126 @@ async function testClientHooksWithDom(): Promise<void> {
       );
       parent.dispose();
       outer.dispose();
+    }
+
+    // 10. Collections, resources and hydration through the mirror subpaths
+    {
+      const flow = flowFixture(createScope());
+      function Flow(): ReactElement {
+        const [offset, setOffset] = useState(0);
+        const remoteProfile = useResource(flow.profile);
+        const { refetch, mutate } = remoteProfile;
+        useInsertionEffect(() => flow.expose({ setOffset, refetch, mutate }));
+        return createElement(
+          'span',
+          null,
+          describeFlow({
+            top: useCollectionTopK(flow.orders, 2),
+            page: useCollectionRange(flow.orders, offset, 2),
+            item: useCollectionItem(flow.orders, 1),
+            size: useCollectionSize(flow.orders),
+            ledger: useCollectionRange(flow.ledger, 0, 5),
+            status: remoteProfile.status,
+            data: remoteProfile.data,
+            error: remoteProfile.error,
+            pending: remoteProfile.pending,
+            title: useSignal(useScoped(flowModel).title),
+          }),
+        );
+      }
+      const flowContainer = win.document.createElement('div');
+      const flowRoot = createRoot(flowContainer as unknown as Element);
+      await act(async () => {
+        flowRoot.render(
+          createElement(
+            StrictMode,
+            null,
+            createElement(
+              ScopeProvider,
+              { scope: flow.scope },
+              createElement(HydrationBoundary, { state: flow.state }, createElement(Flow)),
+            ),
+          ),
+        );
+      });
+      await flow.exercise({
+        text: () => flowContainer.textContent,
+        apply: (change) => act(async () => change?.()),
+        unmount: () => act(async () => flowRoot.unmount()),
+      });
+      flow.scope.dispose();
+
+      // A later snapshot object is applied after commit; the same object never twice
+      const hydScope = createScope();
+      const hydContainer = win.document.createElement('div');
+      const hydRoot = createRoot(hydContainer as unknown as Element);
+      function Title(props: { state: { title: string } }): ReactElement {
+        useHydrate(props.state, { scope: hydScope });
+        return createElement('b', null, useSignal(flowModel(hydScope).title));
+      }
+      const firstState = { title: 'one' };
+      await act(async () => hydRoot.render(createElement(Title, { state: firstState })));
+      assert.strictEqual(hydContainer.textContent, 'one');
+      await act(async () => hydRoot.render(createElement(Title, { state: { title: 'two' } })));
+      assert.strictEqual(hydContainer.textContent, 'two');
+      await act(async () => hydRoot.render(createElement(Title, { state: firstState })));
+      assert.strictEqual(hydContainer.textContent, 'two');
+      await act(async () => hydRoot.unmount());
+      hydScope.dispose();
+
+      // useSuspenseResource: fallback on the first load, last value while refreshing, error boundary
+      const susScope = createScope();
+      const loads: { resolve(v: string): void; reject(e: unknown): void }[] = [];
+      const remote = resource(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            loads.push({ resolve, reject });
+          }),
+        { scope: susScope, lazy: true },
+      );
+      class Boundary extends Component<{ children?: ReactNode }, { message?: string }> {
+        override state: { message?: string } = {};
+        static getDerivedStateFromError(err: Error): { message: string } {
+          return { message: err.message };
+        }
+        override render(): ReactNode {
+          return this.state.message === undefined
+            ? this.props.children
+            : createElement('i', null, this.state.message);
+        }
+      }
+      function Remote(): ReactElement {
+        return createElement('b', null, useSuspenseResource(remote));
+      }
+      const susContainer = win.document.createElement('div');
+      const susRoot = createRoot(susContainer as unknown as Element);
+      const errors = console.error;
+      console.error = () => {};
+      try {
+        await act(async () => {
+          susRoot.render(
+            createElement(
+              Boundary,
+              null,
+              createElement(Suspense, { fallback: 'loading' }, createElement(Remote)),
+            ),
+          );
+        });
+        assert.strictEqual(susContainer.textContent, 'loading');
+        await act(async () => loads.shift()!.resolve('v1'));
+        assert.strictEqual(susContainer.textContent, 'v1');
+        await act(async () => remote.refetch());
+        assert.strictEqual(susContainer.textContent, 'v1', 'refreshing keeps the last value');
+        await act(async () => loads.shift()!.resolve('v2'));
+        assert.strictEqual(susContainer.textContent, 'v2');
+        await act(async () => remote.refetch());
+        await act(async () => loads.shift()!.reject(new Error('down')));
+        assert.strictEqual(susContainer.textContent, 'down');
+        await act(async () => susRoot.unmount());
+      } finally {
+        console.error = errors;
+      }
+      susScope.dispose();
     }
   } finally {
     for (const key of domKeys) {

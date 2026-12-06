@@ -1,6 +1,14 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
-import { useCollectionTopK } from '@zwire/vue/hooks';
+import {
+  useCollectionItem,
+  useCollectionRange,
+  useCollectionSize,
+  useCollectionTopK,
+} from '@zwire/vue/collections';
+import { HydrationBoundary, useHydrate } from '@zwire/vue/protocol';
+import { useResource } from '@zwire/vue/resource';
+import { describeFlow, flowFixture, flowModel } from './flows.ts';
 import { useDraft, useOptimisticAction, useOptimisticLayer } from '@zwire/vue/tx';
 import { describeState, transactionFixture } from './transactions.ts';
 import {
@@ -571,6 +579,93 @@ try {
       /\[@zwire\/vue\] provideScope\(\) received a disposed scope/,
     );
     outer.dispose();
+  }
+
+  // Collections, resources and hydration through the mirror subpaths
+  {
+    const flow = flowFixture(createScope());
+    const Flow = defineComponent({
+      setup() {
+        const offset = ref(0);
+        const top = useCollectionTopK(flow.orders, 2);
+        const page = useCollectionRange(flow.orders, offset, 2);
+        const item = useCollectionItem(flow.orders, 1);
+        const size = useCollectionSize(flow.orders);
+        const ledger = useCollectionRange(flow.ledger, 0, 5);
+        const remoteProfile = useResource(flow.profile);
+        const title = useSignal(useScoped(flowModel).title);
+        flow.expose({
+          setOffset: (next) => {
+            offset.value = next;
+          },
+          refetch: remoteProfile.refetch,
+          mutate: remoteProfile.mutate,
+        });
+        return () =>
+          h(
+            'span',
+            describeFlow({
+              top: top.value,
+              page: page.value,
+              item: item.value,
+              size: size.value,
+              ledger: ledger.value,
+              status: remoteProfile.status.value,
+              data: remoteProfile.data.value,
+              error: remoteProfile.error.value,
+              pending: remoteProfile.pending.value,
+              title: title.value,
+            }),
+          );
+      },
+    });
+    const flowView = mountInto({
+      render: () =>
+        h(ScopeProvider, { scope: flow.scope }, () =>
+          h(HydrationBoundary, { state: flow.state }, () => h(Flow)),
+        ),
+    });
+    await flow.exercise({
+      text: () => flowView.el.textContent,
+      async apply(change): Promise<void> {
+        change?.();
+        await nextTick();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await nextTick();
+      },
+      async unmount(): Promise<void> {
+        flowView.unmount();
+      },
+    });
+    flow.scope.dispose();
+
+    // A later snapshot is applied when the source changes; the same object never twice
+    const hydScope = createScope();
+    const firstState = { title: 'one' };
+    const incoming = shallowRef<{ title: string }>(firstState);
+    const hydView = mountInto(
+      defineComponent({
+        setup() {
+          useHydrate(incoming, { scope: hydScope });
+          const title = useSignal(flowModel(hydScope).title);
+          return () => h('b', title.value);
+        },
+      }),
+    );
+    assert.strictEqual(hydView.el.textContent, 'one');
+    incoming.value = { title: 'two' };
+    await nextTick();
+    assert.strictEqual(hydView.el.textContent, 'two');
+    incoming.value = firstState;
+    await nextTick();
+    assert.strictEqual(hydView.el.textContent, 'two');
+    hydView.unmount();
+    hydScope.dispose();
+    assert.throws(() => useHydrate(firstState), /\[@zwire\/vue\] useHydrate\(\) must be called/);
+    assert.throws(
+      () => useCollectionRange(flow.orders, 0, 1),
+      /\[@zwire\/vue\] useCollectionRange\(\) must be called/,
+    );
   }
 
   // Vue's development build must not have reported any warning (hydration mismatch, misuse, ...)

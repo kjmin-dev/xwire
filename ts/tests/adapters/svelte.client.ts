@@ -1,6 +1,8 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
 import { describeState, transactionFixture } from './transactions.ts';
+import { describeFlow, flowFixture, flowModel } from './flows.ts';
+import { useHydrate } from '@zwire/svelte/protocol';
 import {
   flushSync,
   hydrate as hydrateComponent,
@@ -480,6 +482,42 @@ try {
       /\[@zwire\/svelte\] provideScope\(\) received a disposed scope/,
     );
     outer.dispose();
+  }
+
+  // Collections, resources and hydration through the mirror subpaths
+  {
+    const flow = flowFixture(createScope());
+    const flowView = render(components.Hydrator, {
+      state: flow.state,
+      scope: flow.scope,
+      Child: components.Flow,
+      childProps: { ...flow, offset: box(0), describe: describeFlow, model: flowModel },
+    });
+    await flow.exercise({
+      text: () => flowView.el.textContent,
+      async apply(change): Promise<void> {
+        change?.();
+        flushSync();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        flushSync();
+      },
+      unmount: () => flowView.destroy(),
+    });
+    flow.scope.dispose();
+
+    // The same snapshot object is applied to a scope at most once; a new object applies again
+    const hydScope = createScope();
+    const firstState = { title: 'one' };
+    useHydrate(firstState, { scope: hydScope });
+    const hydratedTitle = flowModel(hydScope).title;
+    assert.strictEqual(hydratedTitle.get(), 'one');
+    hydratedTitle.set('edited');
+    useHydrate(firstState, { scope: hydScope });
+    assert.strictEqual(hydratedTitle.get(), 'edited');
+    useHydrate({ title: 'two' }, { scope: hydScope });
+    assert.strictEqual(hydratedTitle.get(), 'two');
+    useHydrate(undefined, { scope: hydScope });
+    hydScope.dispose();
   }
 
   // Svelte's development build must not have reported any warning (hydration mismatch, ...)

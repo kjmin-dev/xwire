@@ -183,8 +183,11 @@ export function resource<T>(
     }
   }
 
-  const exposedState: ReadonlyAtom<ResourceState<T>> = isLazy
+  // `_dep` lets subscribers resolve the scope that owns the state, so a subscription made
+  // through another scope still tracks it.
+  const exposedState: ReadonlyAtom<ResourceState<T>> & { readonly _dep?: unknown } = isLazy
     ? {
+        _dep: state,
         get(): ResourceState<T> {
           activate();
           return state.get();
