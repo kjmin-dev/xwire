@@ -12,7 +12,7 @@ import {
 } from 'react';
 import { renderToString } from 'react-dom/server';
 import { Window } from 'happy-dom';
-import { createScope, defaultScope, type Atom, type ReactiveScope } from '@zwire/core';
+import { createScope, defaultScope, scoped, type Atom, type ReactiveScope } from '@zwire/core';
 import type { AtomNode, Link } from '../packages/core/src/core/internal.ts';
 import { dehydrate, hydratable, hydrate } from '@zwire/core/protocol';
 import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
@@ -21,12 +21,11 @@ import {
   ScopeProvider,
   SelectorStabilizer,
   useAtom,
-  useAtomValue,
-  useDeferredAtomValue,
+  useSignal,
   useDeferredSignal,
   useSelector,
-  useSignal,
-  useStoreScope,
+  useScope,
+  useScoped,
 } from '@zwire/react';
 
 function subLinkCount(node: unknown): number {
@@ -48,10 +47,10 @@ function SsrProfile(props: {
   user: Atom<{ name: string; score: number }>;
   expectedScope: ReactiveScope;
 }): ReactElement {
-  const activeScope = useStoreScope();
+  const activeScope = useScope();
   assert.strictEqual(activeScope, props.expectedScope);
-  const full = useAtomValue(props.user);
-  const deferred = useDeferredAtomValue(props.user);
+  const full = useSignal(props.user);
+  const deferred = useDeferredSignal(props.user);
   const name = useSelector(props.user, (u) => u.name);
   return createElement(
     'div',
@@ -153,7 +152,7 @@ async function testClientHooksWithDom(): Promise<void> {
     await act(async () => root.render(null));
     fixture.verifyUnmount();
 
-    // 1) ScopeProvider, useStoreScope (default, nested, override), useSignal & batch coalescing
+    // 1) ScopeProvider, useScope (default, nested, override), useSignal & batch coalescing
     const sc1 = createScope();
     const sc2 = createScope();
     const count = sc1.atom(1);
@@ -164,9 +163,10 @@ async function testClientHooksWithDom(): Promise<void> {
 
     function ScopeAndSignalView(props: { overrideScope?: ReactiveScope }): ReactElement {
       signalRenders++;
-      observedScopes.push(useStoreScope(props.overrideScope));
+      const provided = useScope();
+      observedScopes.push(props.overrideScope ?? provided);
       const c = useSignal(count);
-      const d = useAtomValue(doubled);
+      const d = useSignal(doubled);
       return createElement('span', { id: 'sig' }, `${c}/${d}`);
     }
 
@@ -646,6 +646,106 @@ async function testClientHooksWithDom(): Promise<void> {
         fRoot.unmount();
       });
       fScope.dispose();
+    }
+
+    // 9. ScopeProvider without a scope, useScoped, option objects and misuse errors
+    {
+      const model = scoped((scope) => ({ scope, n: scope.atom(1) }));
+      const seen: ReactiveScope[] = [];
+      function ModelView(props: { override?: ReactiveScope }): ReactElement {
+        const m = useScoped(model, { scope: props.override });
+        seen.push(m.scope);
+        const n = useSignal(m.n, { scope: props.override });
+        const twice = useSelector(m.n, (v) => v * 2, { equals: Object.is });
+        const [, setN] = useAtom(m.n, {});
+        return createElement('span', { onClick: () => setN((v) => v + 1) }, `${n}:${twice}`);
+      }
+      const oContainer = win.document.createElement('div');
+      win.document.body.appendChild(oContainer);
+      const oRoot = createRoot(oContainer as unknown as Element);
+      await act(async () => {
+        oRoot.render(
+          createElement(
+            StrictMode,
+            null,
+            createElement(ScopeProvider, null, createElement(ModelView)),
+          ),
+        );
+      });
+      const owned = seen.at(-1)!;
+      assert.notStrictEqual(owned, defaultScope);
+      assert.strictEqual(owned.mode, 'client');
+      await Promise.resolve();
+      assert.strictEqual(owned.disposed, false, 'StrictMode effect replay must not dispose');
+      await act(async () => {
+        model(owned).n.set(2);
+      });
+      assert.strictEqual(oContainer.textContent, '2:4');
+      await act(async () => oRoot.render(null));
+      await Promise.resolve();
+      assert.strictEqual(owned.disposed, true, 'final unmount disposes the owned scope');
+
+      // The owned scope follows `mode`, and disposing the enclosing scope disposes it
+      const parent = createScope();
+      const outer = createScope();
+      await act(async () => {
+        oRoot.render(
+          createElement(
+            ScopeProvider,
+            { scope: parent },
+            createElement(ScopeProvider, { mode: 'ssr' }, createElement(ModelView)),
+          ),
+        );
+      });
+      const nested = seen.at(-1)!;
+      assert.strictEqual(nested.mode, 'ssr');
+      assert.notStrictEqual(nested, parent);
+      await act(async () => {
+        oRoot.render(
+          createElement(
+            ScopeProvider,
+            { scope: parent },
+            createElement(ScopeProvider, null, createElement(ModelView, { override: outer })),
+          ),
+        );
+      });
+      assert.strictEqual(seen.at(-1), outer, 'options.scope overrides the provided scope');
+      await Promise.resolve();
+      assert.strictEqual(nested.disposed, true, 'a replaced owned scope is disposed');
+      await act(async () => {
+        oRoot.render(
+          createElement(
+            ScopeProvider,
+            { scope: parent },
+            createElement(ScopeProvider, null, createElement(ModelView)),
+          ),
+        );
+      });
+      const cascaded = seen.at(-1)!;
+      assert.strictEqual(cascaded.mode, 'client');
+      await act(async () => oRoot.unmount());
+      const kept = createScope();
+      const keptContainer = win.document.createElement('div');
+      const keptRoot = createRoot(keptContainer as unknown as Element);
+      await act(async () => {
+        keptRoot.render(
+          createElement(
+            ScopeProvider,
+            { scope: kept },
+            createElement(ScopeProvider, null, createElement(ModelView)),
+          ),
+        );
+      });
+      const child = seen.at(-1)!;
+      kept.dispose();
+      assert.strictEqual(child.disposed, true, 'disposing the enclosing scope cascades');
+      await act(async () => keptRoot.unmount());
+      assert.throws(
+        () => renderToString(createElement(ScopeProvider, { scope: kept })),
+        /\[@zwire\/react\] ScopeProvider received a disposed scope/,
+      );
+      parent.dispose();
+      outer.dispose();
     }
   } finally {
     for (const key of domKeys) {

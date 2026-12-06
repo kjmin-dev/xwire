@@ -11,11 +11,14 @@ import {
   type Element as SolidElement,
 } from 'solid-js';
 import {
+  createChildScope,
   defaultScope,
   type EqualityFn,
   type FieldSubscribable,
   type ReactiveScope,
   type ReadableSignal,
+  type ScopeMode,
+  type Scoped,
   type WritableSignal,
 } from '@zwire/core';
 
@@ -23,8 +26,20 @@ function isFieldSubscribable<T>(s: ReadableSignal<T>): s is FieldSubscribable<T>
   return typeof (s as Partial<FieldSubscribable<T>>).subscribeField === 'function';
 }
 
+/** Options shared by every primitive; `scope` overrides the scope provided by `ScopeProvider`. */
+export interface HookOptions {
+  scope?: ReactiveScope;
+}
+
+export interface SelectorOptions<S> extends HookOptions {
+  equals?: EqualityFn<S>;
+}
+
 export interface ScopeProviderProps {
-  scope: ReactiveScope;
+  /** Scope to provide. When omitted the provider creates one and disposes it with its owner. */
+  scope?: ReactiveScope;
+  /** Mode of the scope the provider creates; defaults to the mode of the enclosing scope. */
+  mode?: ScopeMode;
   children?: SolidElement;
 }
 
@@ -36,9 +51,17 @@ export const ScopeContext: Context<ReactiveScope> =
   /* @__PURE__ */ createContext<ReactiveScope>(defaultScope);
 
 export function ScopeProvider(props: ScopeProviderProps): SolidElement {
+  const parent = useContext(ScopeContext);
+  let owned: ReactiveScope | undefined;
+  onCleanup(() => owned?.dispose());
   return createComponent(ScopeContext, {
     get value(): ReactiveScope {
-      return props.scope;
+      const given = props.scope;
+      if (given === undefined) {
+        return (owned ??= createChildScope(parent, { mode: untrack(() => props.mode) }));
+      }
+      if (given.disposed) throw new Error('[@zwire/solid] ScopeProvider received a disposed scope');
+      return given;
     },
     get children(): SolidElement {
       return props.children;
@@ -46,8 +69,14 @@ export function ScopeProvider(props: ScopeProviderProps): SolidElement {
   });
 }
 
-export function useStoreScope(override?: ReactiveScope): ReactiveScope {
-  return override ?? useContext(ScopeContext);
+/** The scope provided by the nearest `ScopeProvider`, or `defaultScope`. */
+export function useScope(): ReactiveScope {
+  return useContext(ScopeContext);
+}
+
+/** The instance of a `scoped()` definition for the active scope. */
+export function useScoped<T>(definition: Scoped<T>, options?: HookOptions): T {
+  return definition(options?.scope ?? useContext(ScopeContext));
 }
 
 /**
@@ -57,9 +86,9 @@ export function useStoreScope(override?: ReactiveScope): ReactiveScope {
  */
 export function useSignal<T>(
   signal: MaybeAccessor<ReadableSignal<T>>,
-  scope?: ReactiveScope,
+  options?: HookOptions,
 ): Accessor<T> {
-  const activeScope = useStoreScope(scope);
+  const activeScope = options?.scope ?? useContext(ScopeContext);
   // Notifications arrive from zwire's flush, which may run inside a Solid-owned scope.
   const [version, setVersion] = createSignal(0, { ownedWrite: true });
   const notify = (): void => {
@@ -85,8 +114,6 @@ export function useSignal<T>(
   };
 }
 
-export const useAtomValue: typeof useSignal = useSignal;
-
 /**
  * Derives a slice of `source`. Dependents re-run only when `equals` reports a changed slice, and
  * an equal slice keeps its previous reference.
@@ -94,11 +121,11 @@ export const useAtomValue: typeof useSignal = useSignal;
 export function useSelector<T, S>(
   source: MaybeAccessor<ReadableSignal<T>>,
   selector: (value: T) => S,
-  equals?: EqualityFn<S>,
-  scope?: ReactiveScope,
+  equalsOrOptions?: EqualityFn<S> | SelectorOptions<S>,
 ): Accessor<S> {
-  const activeScope = useStoreScope(scope);
-  const eq = equals ?? Object.is;
+  const opts = typeof equalsOrOptions === 'function' ? undefined : equalsOrOptions;
+  const activeScope = opts?.scope ?? useContext(ScopeContext);
+  const eq = (typeof equalsOrOptions === 'function' ? equalsOrOptions : opts?.equals) ?? Object.is;
   const [version, setVersion] = createSignal(0, { ownedWrite: true });
   const notify = (): void => {
     setVersion((v) => v + 1);
@@ -137,8 +164,8 @@ export function useSelector<T, S>(
 /** The setter resolves the latest source when an accessor switches atoms. */
 export function useAtom<T>(
   signal: MaybeAccessor<WritableSignal<T>>,
-  scope?: ReactiveScope,
+  options?: HookOptions,
 ): readonly [Accessor<T>, WritableSignal<T>['set']] {
-  const value = useSignal(signal, scope);
+  const value = useSignal(signal, options);
   return [value, (next) => (typeof signal === 'function' ? untrack(signal) : signal).set(next)];
 }

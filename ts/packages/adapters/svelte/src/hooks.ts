@@ -1,7 +1,7 @@
 import { onDestroy } from 'svelte';
 import type { SignalRef } from './index.ts';
 import type { ReactiveScope, ReadableSignal } from '@zwire/core';
-import { useSignal, useStoreScope, type MaybeGetter } from './index.ts';
+import { useScope, useSignal, type MaybeGetter } from './index.ts';
 
 type TransactionHandle =
   | { readonly active: boolean; revert(): void }
@@ -11,7 +11,7 @@ function useTransactionHandle<H extends TransactionHandle>(
   create: (scope: ReactiveScope) => H,
   scope?: ReactiveScope,
 ): () => H {
-  const activeScope = useStoreScope(scope);
+  const activeScope = scope ?? useScope();
   let current: H | undefined;
   let disposed = false;
   onDestroy(() => {
@@ -49,8 +49,11 @@ export function useCollectionTopK<T>(
   k: MaybeGetter<number>,
   scope?: ReactiveScope,
 ): SignalRef<readonly T[]> {
-  return useSignal(() => {
-    const active = typeof collection === 'function' ? collection() : collection;
-    return active.topK(typeof k === 'function' ? k() : k);
-  }, scope);
+  return useSignal(
+    () => {
+      const active = typeof collection === 'function' ? collection() : collection;
+      return active.topK(typeof k === 'function' ? k() : k);
+    },
+    { scope },
+  );
 }

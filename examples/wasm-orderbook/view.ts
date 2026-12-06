@@ -18,8 +18,8 @@ export function mountBook(container: Element, engine: OrderBook): () => void {
   let reservation: OptimisticLayer | undefined;
 
   function Book() {
-    const available = useSignal(balance, scope);
-    const bid = useSignal(best, scope);
+    const available = useSignal(balance, { scope });
+    const bid = useSignal(best, { scope });
     const [held, setHeld] = useState(false);
     const [ack, setAck] = useState('');
     return h(

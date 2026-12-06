@@ -1,9 +1,10 @@
-import type { ReactiveScope } from '@zwire/core';
+import type { ReactiveScope, ScopeMode } from '@zwire/core';
 import type { Component, Snippet } from 'svelte';
 import Provider from './ScopeProvider.svelte';
 
 export interface ScopeProviderProps {
-  scope: ReactiveScope;
+  scope?: ReactiveScope;
+  mode?: ScopeMode;
   children?: Snippet;
 }
 

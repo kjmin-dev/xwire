@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { render } from 'svelte/server';
 import { createScope, defaultScope, type ReactiveScope } from '@zwire/core';
 import { dehydrate, hydratable } from '@zwire/core/protocol';
-import { toReadable, useSignal, useStoreScope } from '@zwire/svelte';
+import { toReadable, useSignal, useScope } from '@zwire/svelte';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 import { loadFixtures } from './adapters/svelte-fixtures.ts';
 
@@ -42,7 +42,7 @@ async function testSsrRenderingAndScopeIsolation(): Promise<string> {
   assert.strictEqual(subLinkCount(clientUser), 0);
 
   // Outside component initialisation the adapter still reads through
-  assert.strictEqual(useStoreScope(), defaultScope);
+  assert.strictEqual(useScope(), defaultScope);
   assert.strictEqual(useSignal(clientUser).current.name, 'Linus');
   const seen: string[] = [];
   toReadable(clientUser).subscribe((u) => seen.push(u.name))();

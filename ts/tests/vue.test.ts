@@ -2,14 +2,7 @@ import assert from 'node:assert/strict';
 import { createSSRApp, defineComponent, h, type PropType } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import { createScope, defaultScope, type Atom, type ReactiveScope } from '@zwire/core';
-import {
-  ScopeProvider,
-  useAtom,
-  useAtomValue,
-  useSelector,
-  useSignal,
-  useStoreScope,
-} from '@zwire/vue';
+import { ScopeProvider, useAtom, useSignal, useSelector, useScope } from '@zwire/vue';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 
 type User = { name: string; score: number };
@@ -20,8 +13,8 @@ const SsrProfile = defineComponent({
     expectedScope: { type: Object as PropType<ReactiveScope>, required: true },
   },
   setup(props) {
-    assert.strictEqual(useStoreScope(), props.expectedScope);
-    const full = useAtomValue(props.user);
+    assert.strictEqual(useScope(), props.expectedScope);
+    const full = useSignal(props.user);
     const name = useSelector(props.user, (u) => u.name);
     const model = useAtom(props.user);
     return () => h('div', `${name.value}:${full.value.score}:${model.value.score}`);
@@ -63,8 +56,8 @@ async function testSsrRenderingAndScopeIsolation(): Promise<void> {
   // Without a provider the default scope is injected
   const Probe = defineComponent({
     setup() {
-      assert.strictEqual(useStoreScope(), defaultScope);
-      const value = useSignal(clientUser, clientScope);
+      assert.strictEqual(useScope(), defaultScope);
+      const value = useSignal(clientUser, { scope: clientScope });
       return () => h('p', value.value.name);
     },
   });

@@ -13,6 +13,7 @@ import { get } from 'svelte/store';
 import {
   createScope,
   defaultScope,
+  scoped,
   type Atom,
   type ReactiveScope,
   type ReadableSignal,
@@ -26,7 +27,7 @@ import {
   useAtom,
   useSelector,
   useSignal,
-  useStoreScope,
+  useScope,
   type AtomRef,
 } from '@zwire/svelte';
 import { captureDiagnostics, subLinkCount } from './harness.ts';
@@ -100,8 +101,7 @@ try {
   assert.strictEqual(observed.at(-1), sc2);
   await switching.destroy();
 
-  assert.strictEqual(useStoreScope(), defaultScope);
-  assert.strictEqual(useStoreScope(sc2), sc2);
+  assert.strictEqual(useScope(), defaultScope);
 
   // 2) useSignal: reactive updates, batch coalescing into one template run, computed sources
   const count = sc1.atom(1);
@@ -247,7 +247,7 @@ try {
   // 7) Untracked reads (event handlers, plain modules) read through without subscribing
   const base = sc1.atom(2);
   const plain: ReadableSignal<number> = { get: () => base.get() * 100 };
-  const plainRef = useSignal(plain, sc1);
+  const plainRef = useSignal(plain, { scope: sc1 });
   const plainSlice = useSelector(
     base,
     (n) => ({ parity: n % 2 }),
@@ -373,7 +373,7 @@ try {
     assert.strictEqual(subLinkCount(fifoProfile), 0);
 
     const errAtom = fifoScope.atom(1);
-    const errReadable = toReadable(errAtom, fifoScope);
+    const errReadable = toReadable(errAtom, { scope: fifoScope });
     assert.throws(() => {
       errReadable.subscribe(() => {
         throw new Error('initial-run-boom');
@@ -411,6 +411,67 @@ try {
     assert.ok(selCalls > baseSelCalls);
     await fieldView.destroy();
     fScope.dispose();
+  }
+
+  // ScopeProvider / provideScope() without a scope, useScoped, option objects, misuse errors
+  {
+    const scopedModel = scoped((scope) => ({ scope, n: scope.atom(1) }));
+    const scopesSeen: ReactiveScope[] = [];
+    const childProps = {
+      model: scopedModel,
+      report: (scope: ReactiveScope) => scopesSeen.push(scope),
+    };
+    const ownedView = render(components.OwnedProvider, {
+      Child: components.ScopedView,
+      childProps,
+    });
+    const ownedScope = scopesSeen.at(-1)!;
+    assert.notStrictEqual(ownedScope, defaultScope);
+    assert.strictEqual(ownedScope.mode, 'client');
+    scopedModel(ownedScope).n.set(2);
+    flushSync();
+    assert.strictEqual(ownedView.el.textContent, '2:4');
+    await ownedView.destroy();
+    assert.strictEqual(
+      ownedScope.disposed,
+      true,
+      'destroying the provider disposes the ownedScope scope',
+    );
+
+    const ssrView = render(components.OwnedProvider, {
+      mode: 'ssr',
+      Child: components.ScopedView,
+      childProps,
+    });
+    assert.strictEqual(scopesSeen.at(-1)!.mode, 'ssr');
+    await ssrView.destroy();
+
+    const outer = createScope();
+    const overrideView = render(components.OwnedProvider, {
+      Child: components.ScopedView,
+      childProps: { ...childProps, override: outer },
+    });
+    assert.strictEqual(scopesSeen.at(-1), outer);
+    await overrideView.destroy();
+
+    // provideScope() returns the scope it created under the enclosing one
+    const parent = createScope();
+    const returned: ReactiveScope[] = [];
+    const selfView = provided(parent, components.SelfProvider, {
+      report: (scope: ReactiveScope) => returned.push(scope),
+      Child: components.ScopedView,
+      childProps,
+    });
+    assert.strictEqual(scopesSeen.at(-1), returned[0]);
+    assert.notStrictEqual(returned[0], parent);
+    parent.dispose();
+    assert.strictEqual(returned[0]!.disposed, true, 'disposing the enclosing scope cascades');
+    await selfView.destroy();
+    assert.throws(
+      () => provided(parent, components.ScopedView, childProps),
+      /\[@zwire\/svelte\] provideScope\(\) received a disposed scope/,
+    );
+    outer.dispose();
   }
 
   // Svelte's development build must not have reported any warning (hydration mismatch, ...)

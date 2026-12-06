@@ -14,7 +14,7 @@ This document specifies the **3-Layer Star-Topology Architecture** implemented i
 4. **Strict 2-Tier Star Topology (0B Extension Overhead in Core):**
    - Core (`ts/packages/core/src/core/*`, `rust/crates/zwire-core/*`) never imports any companion subpath, adapter, or crate.
    - Companion subpaths and crates never import each other; cross-feature composition (`ObjectStore.field(k)` + `OptimisticLayer`, `focus()` + `Draft`, `Collection.topK(k)` + `batch()`, `SyncBridge` + `OptimisticLayer`) occurs solely through 5 lazy extension slots (`ts/packages/core/src/core/internal.ts`, `zwire_core::internal`).
-   - UI framework adapters live in `ts/packages/adapters/{react,vue,solid,svelte}/` and import only `@zwire/core`'s public entrypoint, keeping `@zwire/core` free of UI framework peer dependencies, compiler constraints, and version coupling.
+   - UI framework adapters live in `ts/packages/adapters/{react,vue,solid,svelte}/` and depend only on published `@zwire/core` entry points. An adapter's root entry imports `@zwire/core` alone; an adapter subpath `@zwire/<fw>/<x>` may additionally import its mirror `@zwire/core/<x>` and nothing else from core. Adapters never import `core/internal.ts`, another core subpath, or another adapter, which keeps `@zwire/core` free of UI framework peer dependencies, compiler constraints, and version coupling ([ADR-002](ADR-002-adapter-ergonomics.md)).
 
 ---
 

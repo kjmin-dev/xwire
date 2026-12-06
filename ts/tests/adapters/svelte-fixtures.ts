@@ -39,9 +39,9 @@ const COMPONENTS = {
 `,
   ScopeProbe: `
 <script>
-  import { useStoreScope } from '$ADAPTER';
+  import { useScope } from '$ADAPTER';
   let { override = undefined, report } = $props();
-  report(useStoreScope(override));
+  report(override ?? useScope());
 </script>
 `,
   Provider: `
@@ -51,12 +51,38 @@ const COMPONENTS = {
 </script>
 <ScopeProvider scope={activeScope?.value ?? scope}><Child {...childProps} /></ScopeProvider>
 `,
+  OwnedProvider: `
+<script>
+  import ScopeProvider from './ScopeProvider.js';
+  let { mode = undefined, Child, childProps = {} } = $props();
+</script>
+<ScopeProvider {mode}><Child {...childProps} /></ScopeProvider>
+`,
+  SelfProvider: `
+<script>
+  import { provideScope } from '$ADAPTER';
+  let { report, Child, childProps = {} } = $props();
+  report(provideScope());
+</script>
+<Child {...childProps} />
+`,
+  ScopedView: `
+<script>
+  import { useScoped, useSelector, useSignal } from '$ADAPTER';
+  let { model, report, override = undefined } = $props();
+  const m = useScoped(model, { scope: override });
+  report(m.scope);
+  const n = useSignal(m.n, { scope: override });
+  const twice = useSelector(m.n, (v) => v * 2, { equals: Object.is });
+</script>
+<span>{n.current}:{twice.current}</span>
+`,
   SignalView: `
 <script>
-  import { useAtomValue, useSignal } from '$ADAPTER';
+  import { useSignal } from '$ADAPTER';
   let { count, doubled, onrun = () => {} } = $props();
   const c = useSignal(count);
-  const d = useAtomValue(doubled);
+  const d = useSignal(doubled);
   const label = () => {
     onrun();
     return c.current + '/' + d.current;
@@ -122,7 +148,7 @@ const COMPONENTS = {
 <script>
   import { useSelector } from '$ADAPTER';
   let { store, selector, scope, onread = () => {} } = $props();
-  const val = useSelector(store, selector, undefined, scope);
+  const val = useSelector(store, selector, { scope });
   $effect(() => {
     onread(val.current);
   });
@@ -131,10 +157,10 @@ const COMPONENTS = {
 `,
   Profile: `
 <script>
-  import { toReadable, useAtom, useAtomValue, useSelector, useSignal, useStoreScope } from '$ADAPTER';
+  import { toReadable, useAtom, useSignal, useSelector, useScope } from '$ADAPTER';
   let { user, report = () => {} } = $props();
-  report(useStoreScope());
-  const full = useAtomValue(user);
+  report(useScope());
+  const full = useSignal(user);
   const name = useSelector(user, (u) => u.name);
   const dynamic = useSignal(() => user);
   const model = useAtom(user);

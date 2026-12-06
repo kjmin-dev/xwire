@@ -75,6 +75,7 @@ Library signals implement `peek(): T`. It reads the current value, including any
 | `untracked` | `untracked<R>(fn: () => R, scope?: ReactiveScope): R` | Evaluates `fn` without recording dependencies in any enclosing `computed()` or `effect()`. |
 | `shallowEqual` | `shallowEqual(a: unknown, b: unknown): boolean` | Zero-allocation shallow equality helper for primitives (`Object.is`), `Date`, `RegExp`, `Map`, `Set`, `.equals()` protocol, and plain objects (prototype + own string/symbol keys). |
 | `watch` | `watch<T>(source: ReadableSignal<T>, cb: WatchCallback<T>, options?: WatchOptions<T>, scope?): Unsubscribe` | Observes `source` with `(next, prev, onCleanup)` and optional `{ immediate, equals }` cutoff; also available as `scope.watch(...)`. |
+| `scoped` | `scoped<T>(factory: (scope: ReactiveScope) => T): Scoped<T>` | Defines state once at module level and instantiates it lazily per scope: `definition(scope?)` runs the factory on first use for that scope (untracked, detached from the calling owner) and returns the same instance afterwards. Omitting `scope` resolves `defaultScope`; a disposed scope throws. A child scope gets its own instance. |
 | `createRoot` / `onCleanup` / `getOwner` / `runWithOwner` / `catchError` | Scoped lexical ownership tree primitives | Per-scope intrusive `Owner` tree (`scope._owner`) for automatic bottom-up LIFO cascade disposal of nested effects/subscriptions and scoped error boundaries without sacrificing `F_UNWATCHED` GC safety. |
 | `NotReady` / `isNotReady` | `class NotReady extends Error` / `isNotReady(err): err is NotReady` | Suspense / async not-ready sentinel handled inside `computed` without firing `onError` (zero overhead on synchronous paths). |
 
@@ -195,7 +196,11 @@ TypeScript-specific fine-grained keyed atom maps and type-safe subscribable lens
 
 ## 7. UI Framework Adapter Packages
 
-All 4 UI adapter packages depend strictly on `@zwire/core`'s public entrypoint (`peerDependencies: { "@zwire/core": "^0.3.0" }`), share the `useSignal` / `useSelector` / `useStoreScope` vocabulary, read through to `signal.get()`, and release subscriptions with their owning component or SSR request.
+All 4 UI adapter packages depend only on published `@zwire/core` entry points (`peerDependencies: { "@zwire/core": "^0.3.0" }`): the root entry imports `@zwire/core` alone and a subpath `@zwire/<fw>/<x>` may additionally import its mirror `@zwire/core/<x>`. They share the `useSignal` / `useAtom` / `useSelector` / `useScope` / `useScoped` vocabulary, read through to `signal.get()`, and release subscriptions with their owning component or SSR request.
+
+Every hook takes an optional options object as its last parameter; `{ scope }` overrides the scope provided by `ScopeProvider`. `useSelector` also accepts a bare equality function there: `useSelector(user, pick, shallowEqual)` or `useSelector(user, pick, { equals, scope })`. `useScoped(definition, options?)` returns the instance of a core `scoped()` definition for the active scope.
+
+`ScopeProvider` accepts an optional `scope`. Given one, it provides it and never disposes it. Without one it creates a scope under the enclosing scope, provides it, and disposes it when the provider unmounts; `mode` (`'client' | 'ssr'`) overrides the inherited mode. Misuse that cannot work throws an error prefixed with the package name, such as `[@zwire/react] ScopeProvider received a disposed scope`.
 
 Each adapter exports transaction and collection hooks from its `/hooks` subpath. Pass the factory from `@zwire/core/tx` to `useOptimistic(createOptimisticLayer, scope?)` or `useDraft(createDraft, scope?)` during component setup. Call the returned accessor in an event handler to open a handle in the active scope. Calls reuse the open handle until it settles, reverts, commits or discards. Unmount reverts a pending layer and discards a pending draft. React callers should pass stable factory references.
 
@@ -207,25 +212,27 @@ React 18/19 Compiler-safe hooks (`peerDependencies: { "@zwire/core": "^0.3.0", "
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `ScopeProvider` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant hooks. |
-| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Returns `override`, nearest `ScopeProvider` scope, or `defaultScope`. |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: ReadableSignal<T>, scope?): T` | Urgent tearing-free `useSyncExternalStore` read. |
-| `useAtom` | `useAtom(signal, scope?)` | Returns a read-through value and stable setter tuple. The setter accepts a value or an updater. |
-| `useDeferredSignal` / `useDeferredAtomValue` | `useDeferredSignal<T>(signal: ReadableSignal<T>, scope?): DeferredSignalResult<T>` | Concurrent `useDeferredValue`-backed read returning `{ value, isPending }` with zero tearing. |
-| `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equals?: EqualityFn<S>, scope?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect`. |
+| `ScopeProvider` | `<ScopeProvider scope?={scope} mode?={mode}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant hooks. A scope it creates is disposed once the unmount is final, so StrictMode effect replay never hands children a disposed scope. |
+| `useScope` | `useScope(): ReactiveScope` | Nearest `ScopeProvider` scope, or `defaultScope`. |
+| `useScoped` | `useScoped<T>(definition: Scoped<T>, options?): T` | Instance of a `scoped()` definition for the active scope. |
+| `useSignal` | `useSignal<T>(signal: ReadableSignal<T>, options?): T` | Urgent tearing-free `useSyncExternalStore` read. |
+| `useAtom` | `useAtom(signal, options?)` | Returns a read-through value and stable setter tuple. The setter accepts a value or an updater. |
+| `useDeferredSignal` | `useDeferredSignal<T>(signal: ReadableSignal<T>, options?): DeferredSignalResult<T>` | Concurrent `useDeferredValue`-backed read returning `{ value, isPending }` with zero tearing. |
+| `useSelector` | `useSelector<T, S>(signal: ReadableSignal<T>, selector: (v: T) => S, equalsOrOptions?): S` | Memoized fine-grained selector backed by `SelectorStabilizer` + `useInsertionEffect`. |
 | `SelectorStabilizer` | `class SelectorStabilizer<T, S>` | Pure state holder separating render-phase snapshot memoization from committed subscription comparison. |
 
 ### 7.2 `@zwire/vue`
 
-Vue 3.5+ composables (`peerDependencies: { "@zwire/core": "^0.3.0", "vue": ">=3.5.0" }`).
+Vue 3.5+ composables (`peerDependencies: { "@zwire/core": "^0.3.0", "vue": ">=3.5.0" }`). `useSignal`, `useAtom` and `useSelector` throw when called outside `setup()` or an effect scope, where the returned ref could never update.
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `ScopeProvider` / `provideScope` / `ScopeKey` | `<ScopeProvider :scope="scope">` / `provideScope(scope)` / `app.provide(ScopeKey, scope)` | Scope provision at component or app level. |
-| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Resolves active scope (safe outside injection context). |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeRefOrGetter<ReadableSignal<T>>, scope?): Readonly<Ref<T>>` | Read-through `customRef` (unwraps signals via `toRaw`). |
-| `useAtom` | `useAtom<T>(signal: MaybeRefOrGetter<WritableSignal<T>>, scope?): Ref<T>` | Two-way ref for `v-model` (stores values literally, functions included). |
-| `useSelector` | `useSelector<T, S>(source, selector, equals?, scope?): ComputedRef<S>` | Lazy `computed` slice with early cutoff. |
+| `ScopeProvider` / `provideScope` / `ScopeKey` | `<ScopeProvider :scope="scope">` / `provideScope(scope?, { mode }?)` / `app.provide(ScopeKey, scope)` | Scope provision at component or app level. `provideScope()` returns the scope it provides, creating one when called without a scope. |
+| `useScope` | `useScope(): ReactiveScope` | Resolves the active scope (safe outside an injection context). |
+| `useScoped` | `useScoped<T>(definition: Scoped<T>, options?): T` | Instance of a `scoped()` definition for the active scope. |
+| `useSignal` | `useSignal<T>(signal: MaybeRefOrGetter<ReadableSignal<T>>, options?): Readonly<Ref<T>>` | Read-through `customRef` (unwraps signals via `toRaw`). |
+| `useAtom` | `useAtom<T>(signal: MaybeRefOrGetter<WritableSignal<T>>, options?): Ref<T>` | Two-way ref for `v-model` (stores values literally, functions included). |
+| `useSelector` | `useSelector<T, S>(source, selector, equalsOrOptions?): ComputedRef<S>` | Lazy `computed` slice with early cutoff. |
 
 ### 7.3 `@zwire/solid`
 
@@ -235,11 +242,12 @@ This adapter targets Solid 2’s callable context providers and owned writes. So
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `ScopeProvider` / `ScopeContext` | `<ScopeProvider scope={scope}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant primitives. |
-| `useStoreScope` | `useStoreScope(override?: ReactiveScope): ReactiveScope` | Resolves active scope. |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, scope?): Accessor<T>` | Read-through accessor with owner-scoped `onCleanup` and `ownedWrite` signal. |
-| `useAtom` | `useAtom(signalOrAccessor, scope?)` | Returns an accessor and setter tuple. Writes target the current signal. |
-| `useSelector` | `useSelector<T, S>(source, selector, equals?, scope?): Accessor<S>` | `createMemo` slice with custom `equals`. |
+| `ScopeProvider` / `ScopeContext` | `<ScopeProvider scope?={scope} mode?={mode}>{children}</ScopeProvider>` | Provides a `ReactiveScope` to descendant primitives. |
+| `useScope` | `useScope(): ReactiveScope` | Resolves the active scope. |
+| `useScoped` | `useScoped<T>(definition: Scoped<T>, options?): T` | Instance of a `scoped()` definition for the active scope. |
+| `useSignal` | `useSignal<T>(signal: MaybeAccessor<ReadableSignal<T>>, options?): Accessor<T>` | Read-through accessor with owner-scoped `onCleanup` and `ownedWrite` signal. |
+| `useAtom` | `useAtom(signalOrAccessor, options?)` | Returns an accessor and setter tuple. Writes target the current signal. |
+| `useSelector` | `useSelector<T, S>(source, selector, equalsOrOptions?): Accessor<S>` | `createMemo` slice with custom `equals`. |
 
 ### 7.4 `@zwire/svelte`
 
@@ -248,11 +256,12 @@ Svelte 5.7+ runes-compatible refs and store adapters (`peerDependencies: { "@zwi
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `ScopeProvider` | `<ScopeProvider {scope}>{children}</ScopeProvider>` | Native Svelte component. Import its default from `@zwire/svelte/ScopeProvider.svelte` or the named export from `@zwire/svelte` with the `svelte` export condition. Replacing the scope remounts the child subtree. |
-| `provideScope` / `useStoreScope` | `provideScope(scope)` / `useStoreScope(override?)` | Svelte context-based scope provision and resolution. |
-| `useSignal` / `useAtomValue` | `useSignal<T>(signal: MaybeGetter<ReadableSignal<T>>, scope?): SignalRef<T>` | `{ readonly current }` backed by `createSubscriber` (never attaches on server). |
-| `useAtom` | `useAtom<T>(signal: MaybeGetter<WritableSignal<T>>, scope?): AtomRef<T>` | `{ current }` with setter for `bind:value={ref.current}`. |
-| `useSelector` | `useSelector<T, S>(source, selector, equals?, scope?): SignalRef<S>` | Slice ref with `equals` cutoff. |
-| `toReadable` / `toWritable` | `toReadable(signal, scope?)` / `toWritable(signal, scope?)` | Svelte store contract (`$store`, `bind:value={$store}`). |
+| `provideScope` / `useScope` | `provideScope(scope?, { mode }?)` / `useScope()` | Svelte context-based scope provision and resolution. `provideScope()` returns the scope it provides, creating one when called without a scope. |
+| `useScoped` | `useScoped<T>(definition: Scoped<T>, options?): T` | Instance of a `scoped()` definition for the active scope. |
+| `useSignal` | `useSignal<T>(signal: MaybeGetter<ReadableSignal<T>>, options?): SignalRef<T>` | `{ readonly current }` backed by `createSubscriber` (never attaches on server). |
+| `useAtom` | `useAtom<T>(signal: MaybeGetter<WritableSignal<T>>, options?): AtomRef<T>` | `{ current }` with setter for `bind:value={ref.current}`. |
+| `useSelector` | `useSelector<T, S>(source, selector, equalsOrOptions?): SignalRef<S>` | Slice ref with `equals` cutoff. |
+| `toReadable` / `toWritable` | `toReadable(signal, options?)` / `toWritable(signal, options?)` | Svelte store contract (`$store`, `bind:value={$store}`). |
 
 ---
 
