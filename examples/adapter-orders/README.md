@@ -27,11 +27,12 @@ From the repository root, with the pinned toolchains installed:
 
 ```sh
 (cd ts && npm ci --ignore-scripts && npm --prefix bench ci)
+mise run build:ts
 mise run test:adapter-examples
 python3 -m http.server 8080 --bind 127.0.0.1 --directory examples/adapter-orders/dist
 ```
 
-Open `http://127.0.0.1:8080/vue/`, `/solid/` or `/svelte/`. The task builds the packages, bundles the three views into `dist/`, and runs [`smoke.mjs`](smoke.mjs), which mounts each view in happy-dom and drives the six steps above through the DOM.
+Open `http://127.0.0.1:8080/vue/`, `/solid/` or `/svelte/`. The second task bundles the three views into `dist/` and runs [`smoke.mjs`](smoke.mjs), which mounts each view in happy-dom and drives the six steps above through the DOM.
 
 ## How it is built
 

@@ -73,21 +73,20 @@ cargo test --workspace --doc
 """
 
 [tasks."test:examples"]
-description = "Run the Rust <-> TypeScript sync demo and the Vue, Solid and Svelte order boards"
-depends = ["test:adapter-examples"]
+description = "Run the cross-language Rust server <-> TypeScript client sync demo"
 run = "node ./examples/rust-ts-sync/run.ts"
 
 [tasks."test:adapter-examples"]
-description = "Build and exercise the Vue, Solid and Svelte order boards (requires ts and ts/bench dependencies)"
+description = "Bundle and exercise the Vue, Solid and Svelte order boards (requires `mise run build:ts` and ts/bench dependencies)"
+# Reads ts/packages/**/dist like test:ts does; it does not rebuild it, so the two can run in parallel.
 run = """
-npm --prefix ts run build
 node ./examples/adapter-orders/build.mjs
 node ./examples/adapter-orders/smoke.mjs
 """
 
 [tasks.test]
 description = "Run TypeScript, Rust, bridge, and cross-language example test suites"
-depends = ["test:ts", "test:rust", "test:bridges", "test:examples"]
+depends = ["test:ts", "test:rust", "test:bridges", "test:examples", "test:adapter-examples"]
 
 [tasks."check:docs"]
 description = "Verify docs/API.md matches built TS exports, Rust crate exports, and spec version"

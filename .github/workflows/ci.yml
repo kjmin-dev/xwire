@@ -216,7 +216,9 @@ jobs:
           mise run test:wasm
 
       - name: Exercise the Vue, Solid and Svelte order boards
-        run: mise run test:adapter-examples
+        run: |
+          npm --prefix ts run build
+          mise run test:adapter-examples
 
   verify-cross-platform:
     name: Verify Cross-Platform (${{ matrix.os }})

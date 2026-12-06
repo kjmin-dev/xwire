@@ -33,7 +33,7 @@
 - Unified task runner (`mise.toml`):
   - `mise run check` (`check:spec`, `check:changelog`, `check:ts`, `check:rust`, `check:bridges`)
   - `mise run build:ts` (`build`, `verify:dist`, `verify:dist:bun`, `verify:dist:runtime`), then `mise run check:docs`
-  - `mise run test` (`test:ts`, `test:rust`, `test:bridges`, `test:examples`)
+  - `mise run test` (`test:ts`, `test:rust`, `test:bridges`, `test:examples`, `test:adapter-examples`)
 - Additional TS bench/bundle checks (`cd ts`): `npm run typecheck:bench`, `node ./bench/run_precision_bench.ts --check-bundles`, `bun ./bench/run_precision_bench.ts --check-bundles`.
 - Additional Rust packaging check (`cd rust`): `cargo package --offline --workspace` + local-registry test (see `.github/workflows/ci.yml`).
 
