@@ -1,7 +1,8 @@
 // Per-route adjustments for Starlight pages:
+// - Scope the sidebar and Previous/Next pagination to the active documentation track
+//   (Core & Guides, TypeScript, Rust, or Protocol & Arch).
 // - Advertise the plain-Markdown `.md` copy of every English page for agents and text clients.
 // - Apply search, social, hreflang, fallback `noindex`, and JSON-LD rules from `scripts/seo.ts`.
-// - Keep Previous/Next pagination inside the docs site by skipping external sidebar links.
 
 /// <reference types="@astrojs/starlight" />
 
@@ -10,6 +11,7 @@ import { defineRouteMiddleware, type StarlightRouteData } from "@astrojs/starlig
 import { readWorkspaceVersion } from "../../../scripts/changelog.ts";
 import { isEnglishDoc } from "../scripts/plain-markdown.ts";
 import { applyRouteSeo, docsRoot, translatedKoPaths } from "../scripts/seo.ts";
+import { getTrackMeta, trackForPathname } from "../scripts/tracks.ts";
 
 type Entry = StarlightRouteData["sidebar"][number];
 type Link = Extract<Entry, { type: "link" }>;
@@ -33,8 +35,31 @@ function loadSiteMeta() {
 }
 
 export const onRequest = defineRouteMiddleware(async ({ locals, site, url }) => {
-  const { entry, head, isFallback, lang, locale, pagination, sidebar } = locals.starlightRoute;
+  const route = locals.starlightRoute;
+  const { entry, head, isFallback, lang, locale, pagination, sidebar } = route;
   const { translatedKo, version } = await loadSiteMeta();
+
+  // Filter sidebar to the active track's inner groups and scope pagination within that track.
+  const activeTrack = trackForPathname(url.pathname);
+  const trackMeta = getTrackMeta(activeTrack);
+  const matchedGroup = sidebar.find(
+    (item) =>
+      item.type === "group" &&
+      (item.label === trackMeta.label.en || item.label === trackMeta.label.ko),
+  );
+  if (matchedGroup?.type === "group") {
+    route.sidebar = matchedGroup.entries;
+  }
+
+  const trackPages = links(route.sidebar).filter((link) => !isExternal(link));
+  const current = trackPages.findIndex((link) => link.isCurrent);
+  if (current !== -1) {
+    pagination.prev = trackPages[current - 1];
+    pagination.next = trackPages[current + 1];
+  } else {
+    if (isExternal(pagination.prev)) pagination.prev = undefined;
+    if (isExternal(pagination.next)) pagination.next = undefined;
+  }
 
   // Advertise the plain-Markdown copy of every English page for agents and text clients.
   if (locale === undefined && entry && isEnglishDoc(entry.id)) {
@@ -70,11 +95,4 @@ export const onRequest = defineRouteMiddleware(async ({ locals, site, url }) => 
       version,
     });
   }
-
-  if (!isExternal(pagination.prev) && !isExternal(pagination.next)) return;
-  const pages = links(sidebar).filter((link) => !isExternal(link));
-  const current = pages.findIndex((link) => link.isCurrent);
-  if (current === -1) return;
-  if (isExternal(pagination.prev)) pagination.prev = pages[current - 1];
-  if (isExternal(pagination.next)) pagination.next = pages[current + 1];
 });

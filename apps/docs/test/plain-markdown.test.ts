@@ -82,3 +82,16 @@ test("plainMarkdown turns Starlight Tabs into Markdown subsections", () => {
     ].join("\n"),
   );
 });
+
+test("plainMarkdown converts TrackCards into plain Markdown ecosystem links", () => {
+  const body = [
+    'import TrackCards from "../../components/TrackCards.astro";',
+    "",
+    '<TrackCards lang="en" />',
+  ].join("\n");
+  const out = plainMarkdown(body);
+  assert.ok(out.includes("## Documentation Tracks"));
+  assert.ok(out.includes("[@zwire/core](/typescript/core/)"));
+  assert.ok(out.includes("[zwire Facade](/rust/overview/)"));
+  assert.ok(!out.includes("<TrackCards"));
+});

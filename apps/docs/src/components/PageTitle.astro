@@ -1,0 +1,20 @@
+---
+import Default from "@astrojs/starlight/components/PageTitle.astro";
+import { getTrackMeta, trackForPathname } from "../../scripts/tracks.ts";
+
+const { entry, lang } = Astro.locals.starlightRoute;
+const isSplash = entry?.data.template === "splash";
+const track = trackForPathname(Astro.url.pathname);
+const meta = getTrackMeta(track);
+const localeKey = lang === "ko" ? "ko" : "en";
+---
+
+{
+  !isSplash && (
+    <p class="zw-eyebrow" data-track={track}>
+      <span class="zw-eyebrow__dot" aria-hidden="true" />
+      {meta.eyebrow[localeKey]}
+    </p>
+  )
+}
+<Default {...Astro.props} />

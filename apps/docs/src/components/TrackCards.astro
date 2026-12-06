@@ -1,0 +1,49 @@
+---
+interface Props {
+  lang?: "en" | "ko";
+}
+const { lang = "en" } = Astro.props;
+const isKo = lang === "ko";
+---
+
+<div class="zw-track-cards">
+  <section class="zw-track-card" data-track="ts">
+    <div class="zw-track-card__head">
+      <span class="zw-track-card__pill">TypeScript · npm</span>
+      <code class="zw-track-card__pkg">@zwire/*</code>
+    </div>
+    <h3>{isKo ? "TypeScript & UI 어댑터" : "TypeScript & UI Adapters"}</h3>
+    <p>
+      {
+        isKo
+          ? "제로 의존성 @zwire/core와 React, Vue, Solid, Svelte 4개 공식 어댑터. 미사용 서브패스 0B 트리쉐이킹."
+          : "Zero-dependency @zwire/core with official React, Vue, Solid, and Svelte adapters. 0 B tree-shaken cost for unused subpaths."
+      }
+    </p>
+    <div class="zw-track-card__links">
+      <a href="/typescript/core/">{isKo ? "코어 패키지" : "@zwire/core"} →</a>
+      <a href="/typescript/react/">{isKo ? "UI 어댑터" : "UI Adapters"} →</a>
+      <a href="/reference/ts-core/">{isKo ? "TS API 레퍼런스" : "TS API"} →</a>
+    </div>
+  </section>
+
+  <section class="zw-track-card" data-track="rust">
+    <div class="zw-track-card__head">
+      <span class="zw-track-card__pill">Rust · crates.io</span>
+      <code class="zw-track-card__pkg">zwire*</code>
+    </div>
+    <h3>{isKo ? "Rust 1.100 & WASM 크레이트" : "Rust 1.100 & WASM Crates"}</h3>
+    <p>
+      {
+        isKo
+          ? "#![forbid(unsafe_code)] · #![no_std] 제로 의존성 워크스페이스. 멀티스레드 SyncScope와 zwire-wasm·zwire-serde 브릿지."
+          : "#![forbid(unsafe_code)] and #![no_std] zero-dependency workspace with multi-threaded SyncScope, zwire-wasm, and zwire-serde."
+      }
+    </p>
+    <div class="zw-track-card__links">
+      <a href="/rust/overview/">{isKo ? "Rust 개요" : "zwire Facade"} →</a>
+      <a href="/reference/rust/">{isKo ? "Rust API 레퍼런스" : "Rust API"} →</a>
+      <a href="https://docs.rs/zwire" rel="noopener noreferrer">docs.rs ↗</a>
+    </div>
+  </section>
+</div>

@@ -101,3 +101,201 @@
   font-size: 0.85rem;
   white-space: pre;
 }
+
+/* Sidebar track switcher (Core & Guides / TypeScript / Rust / Protocol & Arch) */
+.zw-tracks {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.35rem;
+  padding-bottom: 0.85rem;
+  margin-bottom: 0.85rem;
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+.zw-track-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.5rem;
+  text-decoration: none;
+  color: var(--sl-color-gray-2);
+  background: transparent;
+  font-size: 0.82rem;
+  font-weight: 600;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.zw-track-link:hover {
+  color: var(--sl-color-white);
+  border-color: var(--sl-color-gray-4);
+}
+
+.zw-track-link__badge {
+  font: 600 0.68rem/1 var(--sl-font-mono);
+  padding: 0.2rem 0.42rem;
+  border-radius: 999px;
+  border: 1px solid var(--sl-color-hairline);
+  color: var(--sl-color-gray-3);
+}
+
+.zw-track-link[data-track="guides"][aria-current="true"],
+.zw-track-link[data-track="guides"]:hover {
+  border-color: #06b6d4;
+}
+.zw-track-link[data-track="ts"][aria-current="true"],
+.zw-track-link[data-track="ts"]:hover {
+  border-color: #3b82f6;
+}
+.zw-track-link[data-track="rust"][aria-current="true"],
+.zw-track-link[data-track="rust"]:hover {
+  border-color: #ea580c;
+}
+.zw-track-link[data-track="protocol"][aria-current="true"],
+.zw-track-link[data-track="protocol"]:hover {
+  border-color: #10b981;
+}
+
+.zw-track-link[aria-current="true"] {
+  background: var(--zw-track-bg, rgba(6, 182, 212, 0.14));
+  color: var(--sl-color-white);
+}
+
+.zw-track-link[aria-current="true"] .zw-track-link__badge {
+  border-color: var(--zw-track-border, var(--sl-color-accent));
+  color: var(--zw-track-accent, var(--sl-color-accent-high));
+}
+
+/* Page header ecosystem eyebrow badge */
+.zw-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0 0 0.35rem;
+  padding: 0.24rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--zw-track-border, var(--sl-color-accent));
+  background: var(--zw-track-bg, rgba(6, 182, 212, 0.14));
+  color: var(--zw-track-accent, var(--sl-color-accent-high));
+  font: 600 0.74rem/1.2 var(--sl-font-mono);
+  letter-spacing: 0.01em;
+}
+
+.zw-eyebrow__dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 999px;
+  background: var(--zw-track-border, var(--sl-color-accent));
+}
+
+/* Homepage dual-track TypeScript / Rust entry cards */
+.zw-track-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+  gap: 1rem;
+  margin-block: 1.5rem 2rem;
+}
+
+.zw-track-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 1.2rem 1.25rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--sl-color-bg-nav);
+}
+
+.zw-track-card[data-track="ts"] {
+  border-top: 3px solid #3b82f6;
+}
+
+.zw-track-card[data-track="rust"] {
+  border-top: 3px solid #ea580c;
+}
+
+.zw-track-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.zw-track-card__pill {
+  font: 600 0.72rem/1 var(--sl-font-mono);
+  padding: 0.24rem 0.52rem;
+  border-radius: 999px;
+}
+
+.zw-track-card[data-track="ts"] .zw-track-card__pill {
+  background: rgba(59, 130, 246, 0.16);
+  color: #7dd3fc;
+  border: 1px solid #3b82f6;
+}
+
+:root[data-theme="light"] .zw-track-card[data-track="ts"] .zw-track-card__pill {
+  background: rgba(29, 78, 216, 0.1);
+  color: #1d4ed8;
+}
+
+.zw-track-card[data-track="rust"] .zw-track-card__pill {
+  background: rgba(234, 88, 12, 0.16);
+  color: #fdba74;
+  border: 1px solid #ea580c;
+}
+
+:root[data-theme="light"] .zw-track-card[data-track="rust"] .zw-track-card__pill {
+  background: rgba(194, 65, 12, 0.1);
+  color: #c2410c;
+}
+
+.zw-track-card__pkg {
+  font: 600 0.8rem/1 var(--sl-font-mono);
+  color: var(--sl-color-gray-3);
+}
+
+.zw-track-card h3 {
+  margin: 0.15rem 0 0;
+  font-size: 1.12rem;
+  color: var(--sl-color-white);
+}
+
+.zw-track-card p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--sl-color-gray-2);
+}
+
+.zw-track-card__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.4rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--sl-color-hairline);
+  font: 600 0.84rem/1.2 var(--sl-font-mono);
+}
+
+.zw-track-card[data-track="ts"] .zw-track-card__links a {
+  color: #7dd3fc;
+  text-decoration: none;
+}
+
+:root[data-theme="light"] .zw-track-card[data-track="ts"] .zw-track-card__links a {
+  color: #1d4ed8;
+}
+
+.zw-track-card[data-track="rust"] .zw-track-card__links a {
+  color: #fdba74;
+  text-decoration: none;
+}
+
+:root[data-theme="light"] .zw-track-card[data-track="rust"] .zw-track-card__links a {
+  color: #c2410c;
+}
+
+.zw-track-card__links a:hover {
+  text-decoration: underline;
+}
