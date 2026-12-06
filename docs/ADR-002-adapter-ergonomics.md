@@ -198,7 +198,7 @@ const reserve = useOptimisticAction(
 * `concurrency: 'parallel'` gives every call its own layer; layers rebase in creation order. `'latest'` aborts the calls still in flight when a new one starts. `'drop'` ignores `run` while a call is in flight, and `runAsync` returns the in-flight promise.
 * `error` is cleared when a call starts and by `reset()`. Aborts (superseded by `'latest'`, `abortOnUnmount`, scope disposal) are not recorded as `error`; the matching `runAsync` promise rejects with the abort reason.
 * Unmount does not abort by default: the request finishes and the layer settles or reverts, and only the component's state updates stop. A request already sent may have been applied by the server, and reverting locally would leave the screen out of step until the next sync. `abortOnUnmount: true` opts into aborting. Disposing the scope always aborts.
-* `fn` and `settle` are read at call time, so React callers do not need to memoize them.
+* Each call uses the `fn` and `options` of the latest committed render, so React callers do not need to memoize them.
 
 ```ts
 function useDraft(options?: { base?: 'committed' | 'effective'; scope?: ReactiveScope }): DraftHandle;
@@ -345,7 +345,7 @@ Bundle budgets (gzip, measured as today's adapter rows are). The root stays at i
 | Entry | Budget |
 | :--- | ---: |
 | `@zwire/<fw>` | 1500 |
-| `@zwire/<fw>/tx` | 1300 (provisional) |
+| `@zwire/<fw>/tx` | 1300 (measured 1074 to 1190, over core plus `@zwire/core/tx`) |
 | `@zwire/<fw>/collections` | 500 (provisional) |
 | `@zwire/<fw>/resource` | 600 (provisional) |
 | `@zwire/<fw>/protocol` | 500 (provisional) |

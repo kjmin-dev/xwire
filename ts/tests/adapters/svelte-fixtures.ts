@@ -28,14 +28,24 @@ const COMPONENTS = {
   Managed: `
 <script>
   import { useAtom } from '$ADAPTER';
-  import { useDraft, useOptimistic, useCollectionTopK } from '$ADAPTER/hooks';
-  import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
-  let { count, rows, expose } = $props();
+  import { useCollectionTopK } from '$ADAPTER/hooks';
+  import { useDraft, useOptimisticAction, useOptimisticLayer } from '$ADAPTER/tx';
+  let { count, rows, expose, actionFn, actionOptions, describe } = $props();
   const model = useAtom(count);
   const top = useCollectionTopK(rows, 1);
-  expose({ layer: useOptimistic(createOptimisticLayer), draft: useDraft(createDraft), set: (n) => { model.current = n; } });
+  const layer = useOptimisticLayer();
+  const draft = useDraft();
+  const action = useOptimisticAction(actionFn, actionOptions);
+  expose({ layer, draft, action, set: (n) => { model.current = n; } });
 </script>
-<span>{model.current}:{top.current.join()}</span>
+<span>{describe({
+  value: model.current,
+  top: top.current,
+  active: layer.active,
+  draft: draft.open ? draft.get(count) : undefined,
+  pending: action.pending,
+  error: action.error,
+})}</span>
 `,
   ScopeProbe: `
 <script>

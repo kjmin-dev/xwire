@@ -228,7 +228,13 @@ async function verifyRuntimeExportsAndSmoke() {
       expectedExports.push({
         pkgName,
         mod: await import(pkgName),
-        names: ['useOptimistic', 'useDraft', 'useCollectionTopK'],
+        names: ['useCollectionTopK'],
+      });
+      const txName = `@zwire/${name}/tx`;
+      expectedExports.push({
+        pkgName: txName,
+        mod: await import(txName),
+        names: ['useOptimisticLayer', 'useOptimisticAction', 'useDraft'],
       });
     }),
   );

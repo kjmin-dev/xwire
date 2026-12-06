@@ -42,6 +42,10 @@
       "types": "./dist/provider.d.ts",
       "default": "./dist/ScopeProvider.svelte"
     },
+    "./tx": {
+      "types": "./dist/tx.d.ts",
+      "default": "./dist/tx.js"
+    },
     "./hooks": {
       "types": "./dist/hooks.d.ts",
       "default": "./dist/hooks.js"

@@ -1,8 +1,8 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
-import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
-import { useDraft, useOptimistic, useCollectionTopK } from '@zwire/vue/hooks';
-import { transactionFixture } from './transactions.ts';
+import { useCollectionTopK } from '@zwire/vue/hooks';
+import { useDraft, useOptimisticAction, useOptimisticLayer } from '@zwire/vue/tx';
+import { describeState, transactionFixture } from './transactions.ts';
 import {
   createApp,
   createSSRApp,
@@ -60,24 +60,45 @@ try {
             setup() {
               const model = useAtom(fixture.count);
               const top = useCollectionTopK(fixture.rows, 1);
+              const layer = useOptimisticLayer();
+              const draft = useDraft();
+              const action = useOptimisticAction(fixture.actionFn, fixture.actionOptions);
               fixture.expose({
-                layer: useOptimistic(createOptimisticLayer),
-                draft: useDraft(createDraft),
+                layer,
+                draft,
+                action,
                 set: (value) => {
                   model.value = value;
                 },
               });
-              return () => h('span', `${model.value}:${top.value.join()}`);
+              return () =>
+                h(
+                  'span',
+                  describeState({
+                    value: model.value,
+                    top: top.value,
+                    active: layer.active.value,
+                    draft: draft.open.value ? draft.get(fixture.count) : undefined,
+                    pending: action.pending.value,
+                    error: action.error.value,
+                  }),
+                );
             },
           }),
         ),
       ),
   });
-  fixture.exercise();
-  await nextTick();
-  assert.strictEqual(managed.el.textContent, '10:7');
-  managed.unmount();
-  fixture.verifyUnmount();
+  await fixture.exercise({
+    text: () => managed.el.textContent,
+    async apply(change): Promise<void> {
+      change?.();
+      await nextTick();
+      await nextTick();
+    },
+    async unmount(): Promise<void> {
+      managed.unmount();
+    },
+  });
 
   // 1) Scope resolution: default, ScopeProvider, provideScope(), app.provide(ScopeKey), override
   const sc1 = createScope();
@@ -85,24 +106,30 @@ try {
   const ownerScope = shallowRef(sc1);
   const firstCount = sc1.atom(1);
   const nextCount = sc2.atom(2);
-  let acquire!: () => ReturnType<typeof createOptimisticLayer>;
+  let held!: ReturnType<typeof useOptimisticLayer>;
   const TransactionProbe = defineComponent({
     setup() {
-      acquire = useOptimistic(createOptimisticLayer);
+      held = useOptimisticLayer();
       return () => null;
     },
   });
   const owned = mountInto({
     render: () => h(ScopeProvider, { scope: ownerScope.value }, () => h(TransactionProbe)),
   });
-  acquire().update(firstCount, (n) => n * 3);
+  held.update(firstCount, (n) => n * 3);
+  assert.strictEqual(held.active.value, true);
   ownerScope.value = sc2;
   await nextTick();
-  assert.equal(firstCount.get(), 1);
-  acquire().update(nextCount, (n) => n * 3);
+  assert.equal(firstCount.get(), 1, 'replacing the provided scope reverts the open layer');
+  assert.strictEqual(held.active.value, false);
+  held.update(nextCount, (n) => n * 3);
   assert.equal(nextCount.get(), 6);
   owned.unmount();
   assert.equal(nextCount.get(), 2);
+  assert.throws(
+    () => useOptimisticLayer(),
+    /\[@zwire\/vue\] useOptimisticLayer\(\) must be called/,
+  );
 
   const observed: ReactiveScope[] = [];
   const ScopeProbe = defineComponent({

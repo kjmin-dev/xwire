@@ -1,7 +1,8 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
-import { useDraft, useOptimistic, useCollectionTopK } from '@zwire/solid/hooks';
-import { transactionFixture } from './transactions.ts';
+import { useCollectionTopK } from '@zwire/solid/hooks';
+import { useDraft, useOptimisticAction, useOptimisticLayer } from '@zwire/solid/tx';
+import { describeState, transactionFixture } from './transactions.ts';
 import {
   DEV,
   createComponent,
@@ -23,7 +24,7 @@ import {
   type ReactiveScope,
   type ReadableSignal,
 } from '@zwire/core';
-import { createDraft, createOptimisticLayer } from '@zwire/core/tx';
+import { createOptimisticLayer } from '@zwire/core/tx';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
 import {
   ScopeContext,
@@ -81,20 +82,35 @@ try {
       createComponent(() => {
         const [value, set] = useAtom(() => fixture.count);
         const top = useCollectionTopK(fixture.rows, 1);
-        fixture.expose({
-          layer: useOptimistic(createOptimisticLayer),
-          draft: useDraft(createDraft),
-          set,
-        });
-        return text(() => `${value()}:${top().join()}`);
+        const layer = useOptimisticLayer();
+        const draft = useDraft();
+        const action = useOptimisticAction(fixture.actionFn, fixture.actionOptions);
+        fixture.expose({ layer, draft, action, set });
+        return text(() =>
+          describeState({
+            value: value(),
+            top: top(),
+            active: layer.active(),
+            draft: draft.open() ? draft.get(fixture.count) : undefined,
+            pending: action.pending(),
+            error: action.error(),
+          }),
+        );
       }, {}),
     ),
   );
-  fixture.exercise();
-  flush();
-  assert.strictEqual(managed.el.textContent, '10:7');
-  managed.dispose();
-  fixture.verifyUnmount();
+  await fixture.exercise({
+    text: () => managed.el.textContent,
+    async apply(change): Promise<void> {
+      change?.();
+      flush();
+      await Promise.resolve();
+      flush();
+    },
+    async unmount(): Promise<void> {
+      managed.dispose();
+    },
+  });
 
   // 1) Scope resolution: default, ScopeProvider, ScopeContext as its own provider, override
   const sc1 = createScope();
