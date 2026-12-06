@@ -23,6 +23,8 @@ pub mod store;
 
 #[cfg(feature = "derive")]
 pub use zwire_derive::ReactiveStore;
+#[cfg(all(feature = "derive", feature = "sync"))]
+pub use zwire_derive::SyncReactiveStore;
 
 #[cfg(feature = "collections")]
 pub use zwire_collections as collections;
@@ -64,6 +66,8 @@ pub use transactional_collection::{RowEdit, TransactionalCollection};
 pub mod prelude {
     #[cfg(feature = "derive")]
     pub use crate::ReactiveStore;
+    #[cfg(all(feature = "derive", feature = "sync"))]
+    pub use crate::SyncReactiveStore;
     #[cfg(all(feature = "tx", feature = "collections"))]
     pub use crate::TransactionalCollection;
     #[cfg(feature = "collections")]
