@@ -382,6 +382,37 @@ try {
     assert.strictEqual(subLinkCount(errAtom), 0);
   }
 
+  // useSelector with ObjectStore uses subscribeField & caches nextSel (1 eval per change)
+  {
+    const fScope = createScope();
+    const fStore = createObjectStore({ a: 1, b: 'init' }, fScope);
+    let selCalls = 0;
+    const seen: number[] = [];
+    const fieldView = render(components.FieldSelectorView, {
+      store: fStore,
+      selector: (s: { a: number; b: string }) => {
+        selCalls++;
+        return s.a;
+      },
+      scope: fScope,
+      onread: (v: number) => seen.push(v),
+    });
+    assert.strictEqual(fieldView.el.textContent, '1');
+    assert.deepStrictEqual(seen, [1]);
+    const baseSelCalls = selCalls;
+    fStore.setKey('b', 'changed');
+    flushSync();
+    assert.deepStrictEqual(seen, [1]);
+    assert.strictEqual(selCalls, baseSelCalls);
+    fStore.setKey('a', 8);
+    flushSync();
+    assert.strictEqual(fieldView.el.textContent, '8');
+    assert.deepStrictEqual(seen, [1, 8]);
+    assert.ok(selCalls > baseSelCalls);
+    await fieldView.destroy();
+    fScope.dispose();
+  }
+
   // Svelte's development build must not have reported any warning (hydration mismatch, ...)
   assert.deepStrictEqual(diagnostics.messages, []);
 } finally {

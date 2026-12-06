@@ -54,9 +54,30 @@ export class SelectorStabilizer<T, S> {
   shouldNotify(nextInput: T): boolean {
     if (!this._hc || this._cs === undefined) return true;
     try {
-      return !this._eq(this._co, this._cs(nextInput));
+      const next = this._cs(nextInput);
+      return this.shouldNotifySelected(nextInput, next);
     } catch {
       return true;
     }
+  }
+
+  shouldNotifySelected(nextInput: T, nextSelected: S): boolean {
+    if (!this._hc || this._cs === undefined) return true;
+    const eq = this._eq;
+    if (eq(this._co, nextSelected)) {
+      this._hs = true;
+      this._si = nextInput;
+      this._ss = this._cs;
+      this._seq = eq;
+      this._so = this._co;
+      return false;
+    }
+    const stable = this._hs && eq(this._so, nextSelected) ? this._so : nextSelected;
+    this._hs = true;
+    this._si = nextInput;
+    this._ss = this._cs;
+    this._seq = eq;
+    this._so = stable;
+    return true;
   }
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { createChildScope, createScope } from '../packages/core/src/index.ts';
+import { createChildScope, createScope, shallowEqual } from '../packages/core/src/index.ts';
 import { createInspectableScope } from '../packages/core/src/devtools/index.ts';
-import { lens } from '../packages/core/src/optics/index.ts';
+import { focus, lens } from '../packages/core/src/optics/index.ts';
 import {
   attachInspector,
   createSyncBridge,
@@ -11,7 +11,11 @@ import {
   type StatePatch,
 } from '../packages/core/src/protocol/index.ts';
 import { resource } from '../packages/core/src/resource/index.ts';
-import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
+import {
+  createDeepStore,
+  createObjectStore,
+  createSelector,
+} from '../packages/core/src/store/index.ts';
 import { createDraft, createOptimisticLayer } from '../packages/core/src/tx/index.ts';
 
 function testHierarchyAndPeek(): void {
@@ -265,8 +269,199 @@ async function testResource(): Promise<void> {
   sc2.dispose();
 }
 
+function testShallowEqual(): void {
+  // Primitives, NaN, -0/+0
+  assert.equal(shallowEqual(1, 1), true);
+  assert.equal(shallowEqual(1, 2), false);
+  assert.equal(shallowEqual(NaN, NaN), true);
+  assert.equal(shallowEqual(-0, 0), false);
+  assert.equal(shallowEqual(null, null), true);
+  assert.equal(shallowEqual(null, {}), false);
+  assert.equal(shallowEqual(undefined, {}), false);
+
+  // Date
+  assert.equal(shallowEqual(new Date(1000), new Date(1000)), true);
+  assert.equal(shallowEqual(new Date(1000), new Date(2000)), false);
+  assert.equal(shallowEqual(new Date(NaN), new Date(NaN)), true);
+
+  // RegExp
+  assert.equal(shallowEqual(/abc/gi, /abc/gi), true);
+  assert.equal(shallowEqual(/abc/g, /abc/i), false);
+
+  // Map
+  assert.equal(
+    shallowEqual(
+      new Map([
+        ['a', 1],
+        ['b', 2],
+      ]),
+      new Map([
+        ['a', 1],
+        ['b', 2],
+      ]),
+    ),
+    true,
+  );
+  assert.equal(shallowEqual(new Map([['a', 1]]), new Map([['a', 2]])), false);
+  assert.equal(shallowEqual(new Map([['a', undefined]]), new Map([['b', undefined]])), false);
+  assert.equal(shallowEqual(new Map([['a', 1]]), new Map()), false);
+
+  // Set
+  assert.equal(shallowEqual(new Set([1, 2]), new Set([2, 1])), true);
+  assert.equal(shallowEqual(new Set([1, 2]), new Set([1, 3])), false);
+  assert.equal(shallowEqual(new Set([1]), new Set([1, 2])), false);
+
+  // Prototype mismatch
+  const nullProto = Object.create(null) as Record<string, number>;
+  nullProto.a = 1;
+  assert.equal(shallowEqual(nullProto, { a: 1 }), false);
+  class Box {
+    x: number;
+    constructor(x: number) {
+      this.x = x;
+    }
+  }
+  assert.equal(shallowEqual(new Box(1), { x: 1 }), false);
+  assert.equal(shallowEqual(new Box(1), new Box(1)), true);
+
+  // Plain objects & symbol keys
+  assert.equal(shallowEqual({ a: 1, b: 2 }, { a: 1, b: 2 }), true);
+  assert.equal(shallowEqual({ a: 1 }, { a: 1, b: 2 }), false);
+  const sym = Symbol('k');
+  const hidden = Symbol('h');
+  assert.equal(shallowEqual({ a: 1, [sym]: 2 }, { a: 1, [sym]: 2 }), true);
+  assert.equal(shallowEqual({ a: 1, [sym]: 2 }, { a: 1, [sym]: 3 }), false);
+  assert.equal(shallowEqual({ a: 1, [sym]: 2 }, { a: 1 }), false);
+  const o1 = { a: 1 };
+  const o2 = { a: 1 };
+  Object.defineProperty(o1, hidden, { value: 1, enumerable: false });
+  Object.defineProperty(o2, hidden, { value: 2, enumerable: false });
+  assert.equal(shallowEqual(o1, o2), true);
+
+  // .equals() protocol
+  const v1 = { id: 1, equals: (o: { id: number }) => o.id === 1 };
+  const v2 = { id: 1, equals: (o: { id: number }) => o.id === 1 };
+  const v3 = { id: 2, equals: (o: { id: number }) => o.id === 2 };
+  assert.equal(shallowEqual(v1, v2), true);
+  assert.equal(shallowEqual(v1, v3), false);
+}
+
+function testCreateSelector(): void {
+  const scope = createScope();
+  let sourceWatched = 0;
+  let sourceUnwatched = 0;
+  const selected = scope.atom<number>(0, {
+    onWatched: () => {
+      sourceWatched++;
+    },
+    onUnwatched: () => {
+      sourceUnwatched++;
+    },
+  });
+  const isSelected = createSelector(selected, scope);
+  assert.equal(sourceWatched, 0);
+
+  // Untracked read works without subscribing to source
+  assert.equal(isSelected(0).get(), true);
+  assert.equal(isSelected(1).get(), false);
+  assert.equal(sourceWatched, 0);
+
+  // Watch 50 keys; only old and new key should notify on change
+  const counts = Array.from({ length: 50 }, () => 0);
+  const unsubs = counts.map((_, idx) =>
+    isSelected(idx).subscribe(() => {
+      counts[idx]!++;
+    }),
+  );
+  assert.equal(sourceWatched, 1);
+  assert.strictEqual(isSelected(0), isSelected(0));
+
+  selected.set(7);
+  assert.equal(counts[0], 1);
+  assert.equal(counts[7], 1);
+  for (let i = 0; i < 50; i++) {
+    if (i !== 0 && i !== 7) assert.equal(counts[i], 0);
+  }
+  assert.equal(isSelected(0).peek(), false);
+  assert.equal(isSelected(7).peek(), true);
+
+  // Unwatching all keys prunes map and unsubscribes from source
+  for (const stop of unsubs) stop();
+  assert.equal(sourceUnwatched, 1);
+
+  // Source changes while unwatched; re-watching picks up latest value
+  const key7 = isSelected(7);
+  selected.set(12);
+  const seen: boolean[] = [];
+  const stopRewatch = scope.effect(() => {
+    seen.push(key7.get());
+  });
+  assert.deepEqual(seen, [false]);
+  selected.set(7);
+  assert.deepEqual(seen, [false, true]);
+  stopRewatch();
+  assert.equal(sourceUnwatched, 2);
+
+  // Overload createSelector(scope, source)
+  const isSelected2 = createSelector(scope, selected);
+  assert.equal(isSelected2(7).get(), true);
+  scope.dispose();
+}
+
+function testFocusTrieAndSetValue(): void {
+  const scope = createScope();
+  const root = scope.atom<{ a: { b: number }; arr: number[]; '0': string }>({
+    a: { b: 1 },
+    arr: [10, 20],
+    '0': 'str-key',
+  });
+  const ab1 = focus(root, 'a', 'b');
+  const ab2 = focus(root, 'a', 'b');
+  assert.strictEqual(ab1, ab2);
+
+  // String '0' vs number 0 are distinct in trie
+  const strKey = focus(root, '0');
+  const numKey = focus(root, 'arr', 0);
+  assert.notStrictEqual(strKey, numKey);
+  assert.equal(strKey.get(), 'str-key');
+  assert.equal(numKey.get(), 10);
+
+  // Zero-closure setValue fast path
+  ab1.setValue(42);
+  assert.equal(root.get().a.b, 42);
+  assert.equal(ab1.get(), 42);
+
+  // Fallback path during draft and optimistic layer
+  const draft = createDraft(scope);
+  draft.set(ab1, 99);
+  assert.equal(draft.get(ab1), 99);
+  draft.commit();
+  assert.equal(root.get().a.b, 99);
+
+  const layer = createOptimisticLayer(scope);
+  layer.update(ab1, (v) => v + 1);
+  assert.equal(ab1.get(), 100);
+  ab1.setValue(50);
+  assert.equal(ab1.get(), 51);
+  layer.revert();
+  assert.equal(ab1.get(), 50);
+
+  // Pruning when cache exceeds 256 unwatched paths
+  const wide = scope.atom<Record<string, number>>({});
+  for (let i = 0; i < 270; i++) {
+    focus(wide, `k${i}`);
+  }
+  const f = focus(wide, 'k269');
+  f.setValue(7);
+  assert.equal(wide.get().k269, 7);
+  scope.dispose();
+}
+
 export async function testCorePrimitives(): Promise<void> {
   testHierarchyAndPeek();
   testLensAndGraph();
+  testShallowEqual();
+  testCreateSelector();
+  testFocusTrieAndSetValue();
   await testResource();
 }

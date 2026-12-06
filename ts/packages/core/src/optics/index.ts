@@ -105,11 +105,18 @@ export type DeepValue<T, P extends readonly (string | number)[]> = P extends rea
   ? DeepValue<StepValue<T, K>, Rest>
   : T;
 
+interface FocusTrieNode {
+  sig: LensSignal<any, any> | undefined;
+  ch: Map<string | number, FocusTrieNode> | undefined;
+}
+
+interface FocusCacheRoot {
+  root: FocusTrieNode;
+  size: number;
+}
+
 const UNSET = /* @__PURE__ */ Symbol();
-const FOCUS_CACHE = /* @__PURE__ */ new WeakMap<
-  WritableSignal<any>,
-  Map<string, LensSignal<any, any>>
->();
+const FOCUS_CACHE = /* @__PURE__ */ new WeakMap<WritableSignal<any>, FocusCacheRoot>();
 const MAX_FOCUS_CACHE = 256;
 
 function clearTimer<K, V>(m: AtomMapImpl<K, V>, key: K): void {
@@ -310,14 +317,21 @@ export function createAtomMap<K, V>(
   return new AtomMapImpl<K, V>(resolveScope(a), b as (key: K) => V, c);
 }
 
-function encodePath(path: readonly (string | number)[]): string {
-  let out = '';
-  for (let i = 0; i < path.length; i++) {
-    const seg = path[i]!;
-    const str = String(seg);
-    out += (typeof seg === 'number' ? '#' : '$') + str.length + ':' + str + '\0';
+function pruneFocusTrie(node: FocusTrieNode, cache: FocusCacheRoot): void {
+  if (node.sig !== undefined && !(node.sig.flags & F_WATCHING)) {
+    node.sig = undefined;
+    cache.size--;
+    if (cache.size < MAX_FOCUS_CACHE) return;
   }
-  return out;
+  const ch = node.ch;
+  if (ch === undefined) return;
+  for (const [k, child] of ch) {
+    pruneFocusTrie(child, cache);
+    if (child.sig === undefined && (child.ch === undefined || child.ch.size === 0)) {
+      ch.delete(k);
+    }
+    if (cache.size < MAX_FOCUS_CACHE) return;
+  }
 }
 
 function getAt(root: unknown, path: readonly (string | number)[]): unknown {
@@ -399,7 +413,12 @@ class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritabl
   }
 
   setValue(value: V): void {
-    this._rt.set((source) => this._lens.set(source, value));
+    const rt = this._rt;
+    if (rt instanceof AtomNode && rt._scope._draft === undefined && rt._ext === undefined) {
+      rt.setValue(this._lens.set(rt._val, value));
+      return;
+    }
+    rt.set((source) => this._lens.set(source, value));
   }
 
   _projectUpdate(updater: (prev: V) => V): (source: S) => S {
@@ -440,29 +459,46 @@ export function focus<T extends object, V = unknown>(
   root: WritableSignal<T>,
   ...path: readonly (string | number)[]
 ): Atom<V> {
-  const key = encodePath(path);
   let cache = FOCUS_CACHE.get(root);
   if (cache !== undefined) {
-    const hit = cache.get(key);
-    if (hit !== undefined) return hit as LensSignal<T, V>;
+    let node: FocusTrieNode | undefined = cache.root;
+    for (let i = 0; i < path.length; i++) {
+      node = node.ch?.get(path[i]!);
+      if (node === undefined) break;
+    }
+    if (node !== undefined && node.sig !== undefined) {
+      return node.sig as LensSignal<T, V>;
+    }
   } else {
-    cache = new Map();
+    cache = { root: { sig: undefined, ch: undefined }, size: 0 };
     FOCUS_CACHE.set(root, cache);
   }
 
   if (cache.size >= MAX_FOCUS_CACHE) {
-    for (const [ck, cs] of cache) {
-      if (!(cs.flags & F_WATCHING)) {
-        cache.delete(ck);
-        if (cache.size < MAX_FOCUS_CACHE) break;
-      }
+    pruneFocusTrie(cache.root, cache);
+  }
+
+  let node = cache.root;
+  for (let i = 0; i < path.length; i++) {
+    const seg = path[i]!;
+    let ch = node.ch;
+    if (ch === undefined) {
+      ch = new Map();
+      node.ch = ch;
     }
+    let child = ch.get(seg);
+    if (child === undefined) {
+      child = { sig: undefined, ch: undefined };
+      ch.set(seg, child);
+    }
+    node = child;
   }
 
   const sig = new LensSignal<T, V>(root, {
     get: (source) => getAt(source, path) as V,
     set: (source, value) => setAt(source, path, value),
   });
-  cache.set(key, sig);
+  node.sig = sig;
+  cache.size++;
   return sig;
 }

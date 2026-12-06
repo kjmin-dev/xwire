@@ -4,10 +4,15 @@ import type { Readable, Writable } from 'svelte/store';
 import {
   defaultScope,
   type EqualityFn,
+  type FieldSubscribable,
   type ReactiveScope,
   type ReadableSignal,
   type WritableSignal,
 } from '@zwire/core';
+
+function isFieldSubscribable<T>(s: ReadableSignal<T>): s is FieldSubscribable<T> {
+  return typeof (s as Partial<FieldSubscribable<T>>).subscribeField === 'function';
+}
 
 /** A static value, or a getter read on every access to switch sources reactively. */
 export type MaybeGetter<T> = T | (() => T);
@@ -47,7 +52,6 @@ export function useStoreScope(override?: ReactiveScope): ReactiveScope {
 function tracker<T, Sig extends ReadableSignal<T>>(
   source: MaybeGetter<Sig>,
   scope: ReactiveScope,
-  createFilter?: (signal: Sig) => (next: T) => boolean,
 ): () => Sig {
   let active: Sig | undefined;
   let subscribe: (() => void) | undefined;
@@ -55,17 +59,7 @@ function tracker<T, Sig extends ReadableSignal<T>>(
     const signal = typeof source === 'function' ? source() : source;
     if (subscribe === undefined || signal !== active) {
       active = signal;
-      subscribe = createSubscriber((update) => {
-        const shouldNotify = createFilter?.(signal);
-        return scope.subscribe(
-          signal,
-          shouldNotify === undefined
-            ? update
-            : (next) => {
-                if (shouldNotify(next)) update();
-              },
-        );
-      });
+      subscribe = createSubscriber((update) => scope.subscribe(signal, update));
     }
     subscribe();
     return signal;
@@ -116,34 +110,46 @@ export function useSelector<T, S>(
   equals?: EqualityFn<S>,
   scope?: ReactiveScope,
 ): SignalRef<S> {
+  const activeScope = useStoreScope(scope);
   const eq = equals ?? Object.is;
   let has = false;
   let last: S;
-  const read = tracker<T, ReadableSignal<T>>(source, useStoreScope(scope), (signal) => {
-    let hasActive = false;
-    let activeVal: S;
-    try {
-      activeVal = selector(signal.get());
-      hasActive = true;
-    } catch {
-      // Initial selector error will be surfaced on read.
-    }
-    return (next) => {
-      try {
-        const nextSel = selector(next);
-        if (hasActive && eq(activeVal, nextSel)) return false;
-        activeVal = nextSel;
-        hasActive = true;
-        return true;
-      } catch {
-        hasActive = false;
-        return true;
-      }
-    };
-  });
+  let active: ReadableSignal<T> | undefined;
+  let subscribe: (() => void) | undefined;
+
   return {
     get current(): S {
-      const next = selector(read().get());
+      const signal = typeof source === 'function' ? source() : source;
+      if (subscribe === undefined || signal !== active) {
+        active = signal;
+        subscribe = createSubscriber((update) => {
+          if (isFieldSubscribable(signal)) {
+            return signal.subscribeField(selector, update, { equals: eq });
+          }
+          let hasActive = false;
+          let activeVal: S;
+          try {
+            activeVal = selector(signal.get());
+            hasActive = true;
+          } catch {
+            // Initial selector error will be surfaced on read.
+          }
+          return activeScope.subscribe(signal, (next) => {
+            try {
+              const nextSel = selector(next);
+              if (hasActive && eq(activeVal, nextSel)) return;
+              activeVal = nextSel;
+              hasActive = true;
+              update();
+            } catch {
+              hasActive = false;
+              update();
+            }
+          });
+        });
+      }
+      subscribe();
+      const next = selector(signal.get());
       if (has && eq(last, next)) return last;
       has = true;
       last = next;

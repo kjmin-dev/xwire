@@ -13,6 +13,14 @@ export interface ReadableSignal<T> {
   peek?(): T;
 }
 
+export interface FieldSubscribable<T> extends ReadableSignal<T> {
+  subscribeField<R>(
+    selector: (state: T) => R,
+    listener: Subscriber<R>,
+    options?: { readonly equals?: EqualityFn<R> },
+  ): Unsubscribe;
+}
+
 export interface WritableSignal<T> extends ReadableSignal<T> {
   set(next: T | ((prev: T) => T)): void;
   setValue?(value: T): void;

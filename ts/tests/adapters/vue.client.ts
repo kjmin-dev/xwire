@@ -441,6 +441,47 @@ try {
   assert.strictEqual(orphanRef.value, 42);
   assert.strictEqual(subLinkCount(orphanAtom), 0);
 
+  // useSelector with ObjectStore uses subscribeField (unrelated keys do not trigger re-eval)
+  {
+    const fScope = createScope();
+    const fStore = createObjectStore({ a: 1, b: 'init' }, fScope);
+    let selCalls = 0;
+    let renders = 0;
+    const fView = mountInto(
+      defineComponent({
+        setup() {
+          const a = useSelector(
+            fStore,
+            (s) => {
+              selCalls++;
+              return s.a;
+            },
+            undefined,
+            fScope,
+          );
+          return () => {
+            renders++;
+            return h('span', String(a.value));
+          };
+        },
+      }),
+    );
+    assert.strictEqual(fView.el.textContent, '1');
+    const baseRenders = renders;
+    const baseSelCalls = selCalls;
+    fStore.setKey('b', 'changed');
+    await nextTick();
+    assert.strictEqual(renders, baseRenders);
+    assert.strictEqual(selCalls, baseSelCalls);
+    fStore.setKey('a', 7);
+    await nextTick();
+    assert.strictEqual(fView.el.textContent, '7');
+    assert.strictEqual(renders, baseRenders + 1);
+    assert.ok(selCalls > baseSelCalls);
+    fView.unmount();
+    fScope.dispose();
+  }
+
   // Vue's development build must not have reported any warning (hydration mismatch, misuse, ...)
   assert.deepStrictEqual(diagnostics.messages, []);
 } finally {

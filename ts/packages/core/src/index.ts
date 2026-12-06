@@ -1,3 +1,4 @@
+export { shallowEqual } from './core/shallow.ts';
 export {
   atom,
   batch,
@@ -21,6 +22,7 @@ export type {
   EffectFn,
   EffectOptions,
   EqualityFn,
+  FieldSubscribable,
   ReactiveScope,
   ReadableSignal,
   ReadonlyAtom,

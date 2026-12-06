@@ -577,6 +577,76 @@ async function testClientHooksWithDom(): Promise<void> {
     });
     assert.strictEqual(subLinkCount(clientTitle), 0);
     assert.strictEqual(subLinkCount(clientClicks), 0);
+
+    // 7. SelectorStabilizer caches nextSel in shouldNotify so getSnapshot evaluates only once per change
+    {
+      let evals = 0;
+      const sel = (o: { x: number; y: number }): number => {
+        evals++;
+        return o.x * 2;
+      };
+      const cacheStab = new SelectorStabilizer<{ x: number; y: number }, number>(Object.is);
+      const s0 = { x: 1, y: 0 };
+      const out0 = cacheStab.getSnapshot(s0, sel, Object.is);
+      cacheStab.syncCommitted(sel, out0, Object.is);
+      assert.strictEqual(out0, 2);
+      assert.strictEqual(evals, 1);
+
+      const s1 = { x: 2, y: 0 };
+      assert.strictEqual(cacheStab.shouldNotify(s1), true);
+      assert.strictEqual(evals, 2);
+      const out1 = cacheStab.getSnapshot(s1, sel, Object.is);
+      assert.strictEqual(out1, 4);
+      // Must reuse cached result from shouldNotify without re-evaluating selector!
+      assert.strictEqual(evals, 2);
+    }
+
+    // 8. useSelector with ObjectStore uses subscribeField (unrelated keys do not trigger re-eval/re-render)
+    {
+      const fScope = createScope();
+      const fStore = createObjectStore({ a: 1, b: 'init' }, fScope);
+      let selCalls = 0;
+      let renders = 0;
+      const pickA = (s: { a: number; b: string }): number => {
+        selCalls++;
+        return s.a;
+      };
+      function FieldView(): ReactElement {
+        renders++;
+        const a = useSelector(fStore, pickA);
+        return createElement('span', { id: 'field-sel' }, String(a));
+      }
+      const fContainer = win.document.createElement('div');
+      win.document.body.appendChild(fContainer);
+      let fRoot!: ReturnType<typeof createRoot>;
+      await act(async () => {
+        fRoot = createRoot(fContainer as unknown as Element);
+        fRoot.render(createElement(ScopeProvider, { scope: fScope }, createElement(FieldView)));
+      });
+      assert.strictEqual(fContainer.textContent, '1');
+      const baseRenders = renders;
+      const baseSelCalls = selCalls;
+
+      // Mutating unrelated field 'b' must NOT re-evaluate selector or re-render
+      await act(async () => {
+        fStore.setKey('b', 'changed');
+      });
+      assert.strictEqual(renders, baseRenders);
+      assert.strictEqual(selCalls, baseSelCalls);
+
+      // Mutating selected field 'a' updates DOM and evaluates selector only once
+      await act(async () => {
+        fStore.setKey('a', 9);
+      });
+      assert.strictEqual(fContainer.textContent, '9');
+      assert.strictEqual(renders, baseRenders + 1);
+      assert.strictEqual(selCalls, baseSelCalls + 1);
+
+      await act(async () => {
+        fRoot.unmount();
+      });
+      fScope.dispose();
+    }
   } finally {
     for (const key of domKeys) {
       const desc = savedDescriptors.get(key);

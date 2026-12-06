@@ -180,6 +180,24 @@ function commitKeyAtom<T extends Record<string, any>>(
 ): void {
   const prevVer = atom._version;
   const hadEff = hasOwn(s._d, k);
+  if (atom._ext === undefined) {
+    const keepEff = !isDel;
+    s._del?.delete(k);
+    const effPresenceChanged = hadEff !== keepEff;
+    if (keepEff ? !hadEff || !Object.is((s._d as any)[k], value) : hadEff) {
+      mutateData(s, k, value, !keepEff);
+    }
+    s._cv++;
+    atom.setValue(value);
+    const effChanged = atom._version !== prevVer || effPresenceChanged;
+    if (effPresenceChanged && atom._version === prevVer) {
+      emitAtom(atom, atom._val);
+    }
+    if (effChanged) bumpRoot(s);
+    const onSW = s._sc._inst?.onStoreWrite;
+    if (onSW !== undefined) onSW(s, prevSnap, readCommittedSnapshot(s));
+    return;
+  }
   s._sy = true;
   try {
     atom.setValue(value);

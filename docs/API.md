@@ -73,6 +73,9 @@ Library signals implement `peek(): T`. It reads the current value, including any
 | `subscribe` | `subscribe<T>(signal: ReadableSignal<T>, listener: Subscriber<T>, scope?: ReactiveScope): Unsubscribe` | Subscribes to changes on any `ReadableSignal<T>`. An explicit `scope.subscribe` subscription is released when either its owner or its source scope is disposed. |
 | `batch` | `batch<R>(fn: () => R, scope?: ReactiveScope): R` | Coalesces writes into a single glitch-free flush upon outermost batch exit. Exception-safe: throwing subscribers never poison the queue or skip siblings. |
 | `untracked` | `untracked<R>(fn: () => R, scope?: ReactiveScope): R` | Evaluates `fn` without recording dependencies in any enclosing `computed()` or `effect()`. |
+| `shallowEqual` | `shallowEqual(a: unknown, b: unknown): boolean` | Zero-allocation shallow equality helper for primitives (`Object.is`), `Date`, `RegExp`, `Map`, `Set`, `.equals()` protocol, and plain objects (prototype + own string/symbol keys). |
+
+> **Duck-typed `FieldSubscribable<T>` protocol:** `@zwire/core` exports `type FieldSubscribable<T>` (`subscribeField(selector, listener, options?)`), implemented by `ObjectStore` and `DeepStore` so all UI adapters route `useSelector` through `O(1)` fine-grained field subscriptions.
 | `onWatched` | `onWatched(sig: ReadableSignal<any>, listener: WatchedHook): Unsubscribe` | Fires when `sig` transitions from 0 → ≥1 subscribers. May return a `CleanupFn` invoked on unwatch. |
 | `onUnwatched` | `onUnwatched(sig: ReadableSignal<any>, listener: UnwatchedHook): Unsubscribe` | Fires when `sig` transitions from ≥1 → 0 subscribers. |
 
@@ -159,7 +162,8 @@ TypeScript-specific fine-grained object and legacy deep-tree stores (tree-shakea
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `createObjectStore` | `createObjectStore<T extends Record<string, any>>(initial: T, scope?): ObjectStore<T>` / `createObjectStore(scope, initial): ObjectStore<T>` | Flat lazy-key store with `O(1)` swap-remove pruning and Lazy Copy-on-Write immutable snapshots for React `useSyncExternalStore`. Implements `Atom<T>` plus `setKey`, `deleteKey`, `field(key)` (composable with `OptimisticLayer`/`Draft`), and `subscribeField`. |
-| `createDeepStore` | `createDeepStore<T extends Record<string, any>>(initial: T, scope?): DeepStore<T>` / `createDeepStore(scope, initial): DeepStore<T>` | Opt-in deep auto-tracking `PathTrie` proxy store for migrating deeply nested legacy state trees. Implements `Atom<T>` plus `setKey`, `deleteKey`, `select`, and `subscribeField`. |
+| `createDeepStore` | `createDeepStore<T extends Record<string, any>>(initial: T, scope?): DeepStore<T>` / `createDeepStore(scope, initial): DeepStore<T>` | Opt-in deep auto-tracking `PathTrie` proxy store with lazy Copy-on-Write (`_sh`) for migrating deeply nested legacy state trees. Implements `Atom<T>` plus `setKey`, `deleteKey`, `select`, and `subscribeField`. |
+| `createSelector` | `createSelector<T>(source: ReadableSignal<T>, scope?): (key: T) => ReadableSignal<boolean>` / `createSelector(scope, source)` | `O(1)` incremental key-equality selector (Solid 2.0 pattern): notifies only the previously matched and newly matched keys on `source` changes, pruning unwatched keys automatically. |
 
 ---
 
