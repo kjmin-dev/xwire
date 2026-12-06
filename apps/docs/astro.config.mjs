@@ -63,6 +63,8 @@ export default defineConfig({
       customCss: ["./src/styles/site.css"],
       components: {
         Head: "./src/components/Head.astro",
+        Sidebar: "./src/components/Sidebar.astro",
+        PageTitle: "./src/components/PageTitle.astro",
       },
       routeMiddleware: "./src/route-data.ts",
       plugins: [
@@ -151,57 +153,125 @@ export default defineConfig({
       ],
       sidebar: [
         {
-          label: "Start",
-          translations: { ko: "시작하기" },
+          label: "Core & Guides",
+          translations: { ko: "코어 & 가이드" },
           items: [
-            { slug: "why-zwire", translations: { ko: "왜 zwire인가" } },
-            { slug: "getting-started", translations: { ko: "시작하기" } },
+            {
+              label: "Start",
+              translations: { ko: "시작하기" },
+              items: [
+                { slug: "why-zwire", translations: { ko: "왜 zwire인가" } },
+                { slug: "getting-started", translations: { ko: "시작하기" } },
+              ],
+            },
+            {
+              label: "Core Guides",
+              translations: { ko: "핵심 가이드" },
+              items: [{ autogenerate: { directory: "guides" } }],
+            },
           ],
-        },
-        {
-          label: "Guides",
-          translations: { ko: "핵심 가이드" },
-          items: [{ autogenerate: { directory: "guides" } }],
         },
         {
           label: "TypeScript",
-          items: [{ autogenerate: { directory: "typescript" } }],
-        },
-        {
-          label: "Rust",
-          items: [{ autogenerate: { directory: "rust" } }],
-        },
-        {
-          label: "Examples",
-          translations: { ko: "예제" },
           items: [
-            ...(preview
-              ? [{ label: "Live previews", translations: { ko: "라이브 프리뷰" }, link: preview }]
-              : []),
-            { autogenerate: { directory: "examples" } },
+            {
+              label: "Packages & Adapters",
+              translations: { ko: "패키지 & 어댑터" },
+              items: [{ autogenerate: { directory: "typescript" } }],
+            },
+            {
+              label: "TypeScript API",
+              translations: { ko: "TypeScript API" },
+              items: [
+                { slug: "reference/ts-core" },
+                { slug: "reference/ts-extensions" },
+                { slug: "reference/ts-adapters" },
+              ],
+            },
+            {
+              label: "Design & Examples",
+              translations: { ko: "설계 & 예제" },
+              items: [
+                { slug: "architecture/adr-002" },
+                { slug: "examples/adapter-orders" },
+                ...(preview
+                  ? [
+                      {
+                        label: "Live adapter boards",
+                        translations: { ko: "라이브 어댑터 보드" },
+                        link: `${preview.replace(/\/+$/, "")}/adapter-orders/vue/`,
+                      },
+                    ]
+                  : []),
+              ],
+            },
           ],
         },
         {
-          label: "Wire Protocol",
-          translations: { ko: "와이어 프로토콜" },
-          items: [{ autogenerate: { directory: "protocol" } }],
-        },
-        {
-          label: "API Reference",
-          translations: { ko: "API 레퍼런스" },
-          items: [{ autogenerate: { directory: "reference" } }],
-        },
-        {
-          label: "Architecture",
-          translations: { ko: "아키텍처" },
-          items: [{ autogenerate: { directory: "architecture" } }],
-        },
-        {
-          label: "Project",
-          translations: { ko: "프로젝트" },
+          label: "Rust",
           items: [
-            { autogenerate: { directory: "project" } },
-            { slug: "hosting", translations: { ko: "사이트 호스팅" } },
+            {
+              label: "Crates & Bridges",
+              translations: { ko: "크레이트 & 브릿지" },
+              items: [{ autogenerate: { directory: "rust" } }],
+            },
+            {
+              label: "Rust API & Guidelines",
+              translations: { ko: "Rust API & 가이드라인" },
+              items: [
+                { slug: "reference/rust" },
+                { slug: "architecture/rust-guidelines" },
+                { label: "docs.rs/zwire", link: "https://docs.rs/zwire" },
+              ],
+            },
+            {
+              label: "Cross-Language Examples",
+              translations: { ko: "교차 언어 예제" },
+              items: [
+                { slug: "examples/rust-ts-sync" },
+                { slug: "examples/wasm-orderbook" },
+                ...(preview
+                  ? [
+                      {
+                        label: "Live WASM order book",
+                        translations: { ko: "라이브 WASM 오더북" },
+                        link: `${preview.replace(/\/+$/, "")}/wasm-orderbook/`,
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ],
+        },
+        {
+          label: "Protocol & Arch",
+          translations: { ko: "프로토콜 & 아키텍처" },
+          items: [
+            {
+              label: "Wire Protocol",
+              translations: { ko: "와이어 프로토콜" },
+              items: [
+                { autogenerate: { directory: "protocol" } },
+                { slug: "reference/conformance" },
+              ],
+            },
+            {
+              label: "Architecture & Benchmarks",
+              translations: { ko: "아키텍처 & 벤치마크" },
+              items: [
+                { slug: "architecture/overview" },
+                { slug: "architecture/benchmarks" },
+                { slug: "architecture/adr-001" },
+              ],
+            },
+            {
+              label: "Project",
+              translations: { ko: "프로젝트" },
+              items: [
+                { autogenerate: { directory: "project" } },
+                { slug: "hosting", translations: { ko: "사이트 호스팅" } },
+              ],
+            },
           ],
         },
       ],

@@ -1,8 +1,13 @@
 ---
 import Default from "@astrojs/starlight/components/Head.astro";
+import { trackAccentCss, trackForPathname } from "../../scripts/tracks.ts";
+
+const track = trackForPathname(Astro.url.pathname);
+const accentCss = trackAccentCss(track);
 ---
 
 <Default {...Astro.props}><slot /></Default>
+<style is:inline set:html={accentCss} />
 <script>
   const blocks = document.querySelectorAll<HTMLElement>(".zwire-mermaid");
   if (blocks.length > 0) {

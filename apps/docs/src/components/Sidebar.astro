@@ -1,0 +1,31 @@
+---
+import Default from "@astrojs/starlight/components/Sidebar.astro";
+import { TRACKS, trackForPathname, trackHref } from "../../scripts/tracks.ts";
+
+const { locale, lang } = Astro.locals.starlightRoute;
+const activeTrack = trackForPathname(Astro.url.pathname);
+const localeKey = lang === "ko" ? "ko" : "en";
+---
+
+<nav
+  class="zw-tracks"
+  aria-label={localeKey === "ko" ? "문서 섹션 전환" : "Documentation tracks"}
+>
+  {
+    TRACKS.map((track) => {
+      const isActive = track.id === activeTrack;
+      return (
+        <a
+          class="zw-track-link"
+          data-track={track.id}
+          href={trackHref(track.id, locale)}
+          aria-current={isActive ? "true" : undefined}
+        >
+          <span class="zw-track-link__label">{track.label[localeKey]}</span>
+          <span class="zw-track-link__badge">{track.badge}</span>
+        </a>
+      );
+    })
+  }
+</nav>
+<Default {...Astro.props} />

@@ -17,6 +17,15 @@ export function plainMarkdown(body: string): string {
     .replace(/^import .* from ["'](@astrojs\/starlight\/components|.*\.astro)["'];$/gm, "")
     .replace(/^\{\/\*.*\*\/\}$/gm, "")
     .replace(/^\s*<Demo\s+[^/]*\/>$/gm, "")
+    .replace(
+      /^\s*<TrackCards(?:\s+[^/]*)?\/>$/gm,
+      [
+        "## Documentation Tracks",
+        "",
+        "- **TypeScript (`@zwire/*`, npm)**: [@zwire/core](/typescript/core/) · [UI Adapters](/typescript/react/) · [TypeScript API](/reference/ts-core/)",
+        "- **Rust (`zwire*`, crates.io)**: [zwire Facade](/rust/overview/) · [Rust API](/reference/rust/) · [docs.rs/zwire](https://docs.rs/zwire)",
+      ].join("\n"),
+    )
     .replace(/^<div class="demo-embed"><iframe data-demo="[^"]*"[^>]*><\/iframe><\/div>$/gm, "")
     .replace(
       /<div class="zwire-mermaid" data-mermaid="([^"]*)"><pre class="zwire-mermaid__fallback"><code>[\s\S]*?<\/code><\/pre><\/div>/g,
