@@ -202,7 +202,7 @@ Every hook takes an optional options object as its last parameter; `{ scope }` o
 
 `ScopeProvider` accepts an optional `scope`. Given one, it provides it and never disposes it. Without one it creates a scope under the enclosing scope, provides it, and disposes it when the provider unmounts; `mode` (`'client' | 'ssr'`) overrides the inherited mode. Misuse that cannot work throws an error prefixed with the package name, such as `[@zwire/react] ScopeProvider received a disposed scope`.
 
-Each adapter also ships subpaths that mirror `@zwire/core` subpaths: transaction hooks in [`/tx`](#75-transaction-hooks-zwirefwtx), and `useCollectionTopK(collection, k, scope?)` in `/hooks`, which subscribes to the Top-K view and returns a value in React, a ref in Vue, an accessor in Solid and a `current` ref in Svelte. Vue, Solid and Svelte accept getters for reactive collection or limit changes.
+Each adapter also ships subpaths that mirror `@zwire/core` subpaths: [`/tx`](#75-transaction-hooks-zwirefwtx), [`/collections`](#76-collection-hooks-zwirefwcollections), [`/resource`](#77-resource-hooks-zwirefwresource) and [`/protocol`](#78-hydration-zwirefwprotocol). Single-value hooks return a value in React, a ref in Vue, an accessor in Solid and a `current` ref in Svelte; Vue, Solid and Svelte accept getters for arguments that may change.
 
 ### 7.1 `@zwire/react`
 
@@ -270,6 +270,33 @@ Each adapter's `/tx` subpath imports `@zwire/core/tx`, so the hooks take no fact
 | `useOptimisticLayer` | `useOptimisticLayer(options?): { active, update, settle, revert }` | One component-held optimistic layer. The first `update(signal, updater)` opens it and `active` stays true until `settle(serverUpdate?)` or `revert()`; the next `update` opens a new layer. With no layer open, `settle(serverUpdate)` still runs `serverUpdate` in a batch. Unmounting reverts an open layer, after which `update` throws. The handle can be passed as the layer argument of `TransactionalCollection` mutations. |
 | `useOptimisticAction` | `useOptimisticAction(fn: (tx, ...args) => Promise<R> \| R, options?): { run, runAsync, pending, error, reset }` | Wraps `runOptimistic`: one layer per call, reverted on rejection or abort and settled atomically with `options.settle(result)` on success. `run(...args)` never throws and reports failures through `error`; `runAsync(...args)` returns the promise. `options.concurrency` is `'parallel'` (default, independent layers rebased in creation order), `'latest'` (a new call aborts those in flight) or `'drop'` (calls made while one is in flight join it). Calls keep running after unmount unless `options.abortOnUnmount` is set; disposing the scope always aborts. Aborts are not recorded as `error`. |
 | `useDraft` | `useDraft(options?: { base?, scope? }): { open, get, set, run, commit, discard }` | One component-held STM draft. `set` and `run` open it; `get(signal)` reads the draft while one is open and the live value otherwise, and is reactive to draft changes. `commit(options?)` and `discard()` close it, and unmounting discards an open draft. |
+
+### 7.6 Collection hooks (`@zwire/<fw>/collections`)
+
+Parameters are structural, so the hooks accept any collection exposing the matching view and add no runtime import of `@zwire/core/collections`. Only unfiltered Top-K views are cached by core, so the hooks keep one view per argument change. `options.filter` must be referentially stable in React (a new function builds a new view) and is fixed for the lifetime of the hook elsewhere.
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `useCollectionTopK` | `useCollectionTopK(collection, k, options?: { filter?, scope? })` | The first `k` rows in sort order (`Collection`, `QueryCollection`). |
+| `useCollectionRange` | `useCollectionRange(collection, offset, limit, options?: { filter?, scope? })` | The window of `limit` rows starting at `offset` (`QueryCollection`, `TransactionalCollection`). |
+| `useCollectionItem` | `useCollectionItem(collection, id, options?)` | One row by id, updating only when that row changes (`QueryCollection`). |
+| `useCollectionSize` | `useCollectionSize(collection, options?)` | The number of rows (`QueryCollection`). |
+
+### 7.7 Resource hooks (`@zwire/<fw>/resource`)
+
+The hooks read an existing `Resource<T>`; create it in a `scoped()` definition or at module level, not inside a component that may suspend. Subscribing starts a `lazy` resource.
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `useResource` | `useResource<T>(resource, options?): ResourceView<T>` | Never suspends. Exposes `status` (`'pending' \| 'refreshing' \| 'ready' \| 'error' \| 'disposed'`), `data` (the last successful value, kept while refreshing and after an error), `error`, `pending`, `refetch()` and `mutate(next)`. React returns a discriminated union, so checking `status` narrows `data`; Vue returns refs, Solid accessors and Svelte getters. |
+| `useSuspenseResource` | `useSuspenseResource<T>(resource, options?)` | React and Solid only. React returns `T`: it suspends on the initial load, throws a load error to the nearest error boundary, and returns the last value while refreshing. Solid returns `Accessor<T>` that shows the nearest `<Loading>` fallback on the initial load and sends a load error to `<Errored>`. |
+
+### 7.8 Hydration (`@zwire/<fw>/protocol`)
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `useHydrate` | `useHydrate(state: HydratedState \| undefined, options?): void` | Applies `hydrate(scope, state)` synchronously, before descendants read, and at most once per `(scope, state object)` pair. React applies the state present on the first render during that render and a later `state` object after commit. Vue accepts a ref or getter and Solid an accessor to apply later snapshots as they arrive. |
+| `HydrationBoundary` | `<HydrationBoundary state={state}>{children}</HydrationBoundary>` | React, Vue and Solid. Hydrates the scope provided by the enclosing `ScopeProvider`, for use when the provider and the hydration call share a component. In Svelte call `useHydrate(state, { scope: provideScope() })` instead. |
 
 ---
 

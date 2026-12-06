@@ -224,12 +224,26 @@ async function verifyRuntimeExportsAndSmoke() {
   if (SUPPORTS_SOLID) hookPackages.push('solid');
   await Promise.all(
     hookPackages.map(async (name) => {
-      const pkgName = `@zwire/${name}/hooks`;
-      expectedExports.push({
-        pkgName,
-        mod: await import(pkgName),
-        names: ['useCollectionTopK'],
-      });
+      const subpaths = {
+        collections: [
+          'useCollectionTopK',
+          'useCollectionRange',
+          'useCollectionItem',
+          'useCollectionSize',
+        ],
+        resource:
+          name === 'react' || name === 'solid'
+            ? ['useResource', 'useSuspenseResource']
+            : ['useResource'],
+        protocol: name === 'svelte' ? ['useHydrate'] : ['useHydrate', 'HydrationBoundary'],
+      };
+      const loaded = await Promise.all(
+        Object.entries(subpaths).map(async ([sub, names]) => {
+          const pkgName = `@zwire/${name}/${sub}`;
+          return { pkgName, mod: await import(pkgName), names };
+        }),
+      );
+      expectedExports.push(...loaded);
       const txName = `@zwire/${name}/tx`;
       expectedExports.push({
         pkgName: txName,

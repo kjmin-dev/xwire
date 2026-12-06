@@ -497,7 +497,25 @@ import {
 import { useOptimisticLayer as useVueLayer } from '@zwire/vue/tx';
 import { useOptimisticAction as useSolidAction } from '@zwire/solid/tx';
 import { useDraft as useSvelteDraft } from '@zwire/svelte/tx';
-import { useCollectionTopK } from '@zwire/vue/hooks';
+import { useCollectionTopK } from '@zwire/vue/collections';
+import {
+  useCollectionItem,
+  useCollectionRange,
+  useCollectionSize,
+} from '@zwire/react/collections';
+import { useCollectionRange as useSolidRange } from '@zwire/solid/collections';
+import { useCollectionItem as useSvelteItem } from '@zwire/svelte/collections';
+import { createQueryCollection, createTransactionalCollection } from '@zwire/core/collections';
+import { resource } from '@zwire/core/resource';
+import type { HydratedState } from '@zwire/core/protocol';
+import { useResource, useSuspenseResource, type ResourceView } from '@zwire/react/resource';
+import { useResource as useVueResource } from '@zwire/vue/resource';
+import { useSuspenseResource as useSolidSuspenseResource } from '@zwire/solid/resource';
+import { useResource as useSvelteResource } from '@zwire/svelte/resource';
+import { HydrationBoundary, useHydrate } from '@zwire/react/protocol';
+import { HydrationBoundary as VueHydrationBoundary } from '@zwire/vue/protocol';
+import { HydrationBoundary as SolidHydrationBoundary } from '@zwire/solid/protocol';
+import { useHydrate as useSvelteHydrate } from '@zwire/svelte/protocol';
 import SvelteScopeProvider from '@zwire/svelte/ScopeProvider.svelte';
 import {
   ScopeProvider,
@@ -545,7 +563,30 @@ const doubled: Computed<number> = computed(() => count.get() * 2, { scope });
 const nested = atom({ user: { name: 'Ada' } }, { scope });
 
 const col = createCollection({ scope, getId: (n: number) => n, compare: (a, b) => b - a });
-const leaders: Readonly<Ref<readonly number[]>> = useCollectionTopK(col, 5, scope);
+const leaders: Readonly<Ref<readonly number[]>> = useCollectionTopK(col, 5, { scope });
+const rows = createQueryCollection({ scope, getId: (n: number) => n, compare: (a, b) => a - b });
+const ledger = createTransactionalCollection({
+  scope,
+  getId: (n: number) => n,
+  compare: (a, b) => a - b,
+});
+const reactPage: readonly number[] = useCollectionRange(rows, 0, 10, { filter: (n) => n > 0 });
+const reactLedger: readonly number[] = useCollectionRange(ledger, 0, 10);
+const reactRow: number | undefined = useCollectionItem(rows, 1);
+const reactSize: number = useCollectionSize(rows);
+const solidPage: Accessor<readonly number[]> = useSolidRange(rows, () => 0, 10);
+const svelteRow: SignalRef<number | undefined> = useSvelteItem(rows, () => 1);
+const remote = resource(() => Promise.resolve('ok'), { scope, lazy: true });
+const reactRemote: ResourceView<string> = useResource(remote);
+const reactRemoteData: string | undefined =
+  reactRemote.status === 'ready' ? reactRemote.data : undefined;
+const reactSuspended: string = useSuspenseResource(remote);
+const vueRemoteData: ComputedRef<string | undefined> = useVueResource(remote).data;
+const solidSuspended: Accessor<string> = useSolidSuspenseResource(remote);
+const svelteRemotePending: boolean = useSvelteResource(() => remote).pending;
+const dehydrated: HydratedState = { count: 1 };
+useHydrate(dehydrated, { scope });
+useSvelteHydrate(dehydrated, { scope });
 const reactDraft: DraftHandle = useDraft({ scope, base: 'committed' });
 const reactLayer: OptimisticLayerHandle = useOptimisticLayer({ scope });
 reactLayer.update(count, (n) => n + 1);
@@ -588,7 +629,21 @@ export {
   ScopeContext,
   ScopeKey,
   SvelteScopeProvider,
+  HydrationBoundary,
+  SolidHydrationBoundary,
+  VueHydrationBoundary,
   leaders,
+  reactLedger,
+  reactPage,
+  reactRemoteData,
+  reactRow,
+  reactSize,
+  reactSuspended,
+  solidPage,
+  solidSuspended,
+  svelteRemotePending,
+  svelteRow,
+  vueRemoteData,
   reactActionResult,
   reactPending,
   solidPending,

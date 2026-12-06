@@ -854,6 +854,30 @@ function testProjectionAndReconcile(): void {
 }
 
 async function testAsyncErgonomics(): Promise<void> {
+  // A lazy resource's state stays observable through a scope other than its own
+  {
+    const owner = createScope();
+    const observer = createScope();
+    let finish!: (value: number) => void;
+    const lazy = resource(
+      () =>
+        new Promise<number>((res) => {
+          finish = res;
+        }),
+      { scope: owner, lazy: true },
+    );
+    const statuses: string[] = [];
+    const stop = observer.subscribe(lazy.state, (st) => statuses.push(st.status));
+    assert.strictEqual(lazy.state.peek().status, 'pending');
+    finish(1);
+    await new Promise((res) => setTimeout(res, 0));
+    assert.deepStrictEqual(statuses, ['ready']);
+    lazy.refetch();
+    assert.deepStrictEqual(statuses, ['ready', 'refreshing']);
+    stop();
+    owner.dispose();
+    observer.dispose();
+  }
   const scope = createScope();
 
   // 1. NotReady / isNotReady does NOT trigger onError

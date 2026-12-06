@@ -28,7 +28,7 @@ const COMPONENTS = {
   Managed: `
 <script>
   import { useAtom } from '$ADAPTER';
-  import { useCollectionTopK } from '$ADAPTER/hooks';
+  import { useCollectionTopK } from '$ADAPTER/collections';
   import { useDraft, useOptimisticAction, useOptimisticLayer } from '$ADAPTER/tx';
   let { count, rows, expose, actionFn, actionOptions, describe } = $props();
   const model = useAtom(count);
@@ -46,6 +46,52 @@ const COMPONENTS = {
   pending: action.pending,
   error: action.error,
 })}</span>
+`,
+  Flow: `
+<script>
+  import { useScoped, useSignal } from '$ADAPTER';
+  import {
+    useCollectionItem,
+    useCollectionRange,
+    useCollectionSize,
+    useCollectionTopK,
+  } from '$ADAPTER/collections';
+  import { useResource } from '$ADAPTER/resource';
+  let { orders, ledger, profile, expose, offset, describe, model } = $props();
+  const top = useCollectionTopK(orders, 2);
+  const page = useCollectionRange(orders, () => offset.value, 2);
+  const item = useCollectionItem(orders, 1);
+  const size = useCollectionSize(orders);
+  const rows = useCollectionRange(ledger, 0, 5);
+  const view = useResource(profile);
+  const title = useSignal(useScoped(model).title);
+  expose({
+    setOffset: (next) => { offset.value = next; },
+    refetch: view.refetch,
+    mutate: view.mutate,
+  });
+</script>
+<span>{describe({
+  top: top.current,
+  page: page.current,
+  item: item.current,
+  size: size.current,
+  ledger: rows.current,
+  status: view.status,
+  data: view.data,
+  error: view.error,
+  pending: view.pending,
+  title: title.current,
+})}</span>
+`,
+  Hydrator: `
+<script>
+  import { provideScope } from '$ADAPTER';
+  import { useHydrate } from '$ADAPTER/protocol';
+  let { state, scope = undefined, Child, childProps = {} } = $props();
+  useHydrate(state, { scope: provideScope(scope) });
+</script>
+<Child {...childProps} />
 `,
   ScopeProbe: `
 <script>

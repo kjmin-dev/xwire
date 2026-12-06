@@ -2761,22 +2761,24 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       budgetGzipBytes: 1500,
       budgetKind: 'delta',
     },
-    ...Object.entries({ react: 1000, vue: 1000, solid: 1000, svelte: 1000 }).map(([name, budgetGzipBytes]) => ({
-      id: `zwire_${name}_hooks`,
-      label: `@zwire/${name}/hooks`,
-      exportExpr: `export * from './packages/adapters/${name}/src/hooks.ts';`,
-      budgetGzipBytes,
-      budgetKind: 'delta' as const,
-    })),
     // Adapter subpaths are measured over core plus the core subpath they mirror.
-    ...['react', 'vue', 'solid', 'svelte'].map((name) => ({
-      id: `zwire_${name}_tx`,
-      label: `@zwire/${name}/tx`,
-      exportExpr: `export * from './packages/adapters/${name}/src/tx.ts';`,
-      budgetGzipBytes: 1300,
-      budgetKind: 'delta' as const,
-      deltaBaseExpr: `export * from './packages/core/src/tx/index.ts';`,
-    })),
+    ...(
+      [
+        ['tx', 1300, 'tx'],
+        ['collections', 500, 'collections'],
+        ['resource', 600, 'resource'],
+        ['protocol', 500, 'protocol'],
+      ] as const
+    ).flatMap(([sub, budgetGzipBytes, mirror]) =>
+      ['react', 'vue', 'solid', 'svelte'].map((name) => ({
+        id: `zwire_${name}_${sub}`,
+        label: `@zwire/${name}/${sub}`,
+        exportExpr: `export * from './packages/adapters/${name}/src/${sub}.ts';`,
+        budgetGzipBytes,
+        budgetKind: 'delta' as const,
+        deltaBaseExpr: `export * from './packages/core/src/${mirror}/index.ts';`,
+      })),
+    ),
   ];
 
   for (const sp of subpaths) {

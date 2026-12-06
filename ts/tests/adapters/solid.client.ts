@@ -1,10 +1,21 @@
 import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
-import { useCollectionTopK } from '@zwire/solid/hooks';
+import {
+  useCollectionItem,
+  useCollectionRange,
+  useCollectionSize,
+  useCollectionTopK,
+} from '@zwire/solid/collections';
+import { HydrationBoundary, useHydrate } from '@zwire/solid/protocol';
+import { useResource, useSuspenseResource } from '@zwire/solid/resource';
+import { resource } from '@zwire/core/resource';
+import { describeFlow, flowFixture, flowModel } from './flows.ts';
 import { useDraft, useOptimisticAction, useOptimisticLayer } from '@zwire/solid/tx';
 import { describeState, transactionFixture } from './transactions.ts';
 import {
   DEV,
+  Errored,
+  Loading,
   createComponent,
   createEffect,
   createMemo,
@@ -66,6 +77,12 @@ function own(child: () => SolidElement, mode?: 'client' | 'ssr'): SolidElement {
       return child();
     },
   });
+}
+
+async function settle(): Promise<void> {
+  flush();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  flush();
 }
 
 // The suite must exercise Solid's development build so its ownership diagnostics are active
@@ -428,6 +445,125 @@ try {
       /\[@zwire\/solid\] ScopeProvider received a disposed scope/,
     );
     outer.dispose();
+  }
+
+  // Collections, resources and hydration through the mirror subpaths
+  {
+    const flow = flowFixture(createScope());
+    const flowView = mount(() =>
+      provide(flow.scope, () =>
+        createComponent(HydrationBoundary, {
+          state: flow.state,
+          get children(): SolidElement {
+            return createComponent(() => {
+              const [offset, setOffset] = createSignal(0);
+              const top = useCollectionTopK(flow.orders, 2);
+              const page = useCollectionRange(flow.orders, offset, 2);
+              const item = useCollectionItem(flow.orders, 1);
+              const size = useCollectionSize(flow.orders);
+              const ledger = useCollectionRange(flow.ledger, 0, 5);
+              const remoteProfile = useResource(flow.profile);
+              const title = useSignal(useScoped(flowModel).title);
+              flow.expose({
+                setOffset,
+                refetch: remoteProfile.refetch,
+                mutate: remoteProfile.mutate,
+              });
+              return text(() =>
+                describeFlow({
+                  top: top(),
+                  page: page(),
+                  item: item(),
+                  size: size(),
+                  ledger: ledger(),
+                  status: remoteProfile.status(),
+                  data: remoteProfile.data(),
+                  error: remoteProfile.error(),
+                  pending: remoteProfile.pending(),
+                  title: title(),
+                }),
+              );
+            }, {});
+          },
+        }),
+      ),
+    );
+    await flow.exercise({
+      text: () => flowView.el.textContent,
+      async apply(change): Promise<void> {
+        change?.();
+        flush();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        flush();
+      },
+      async unmount(): Promise<void> {
+        flowView.dispose();
+      },
+    });
+    flow.scope.dispose();
+
+    // A later snapshot is applied when the accessor changes; the same object never twice
+    const hydScope = createScope();
+    const firstState = { title: 'one' };
+    const [incoming, setIncoming] = createSignal<{ title: string }>(firstState);
+    const hydView = mount(() =>
+      createComponent(() => {
+        useHydrate(incoming, { scope: hydScope });
+        const title = useSignal(flowModel(hydScope).title);
+        return text(title);
+      }, {}),
+    );
+    assert.strictEqual(hydView.el.textContent, 'one');
+    setIncoming({ title: 'two' });
+    flush();
+    assert.strictEqual(hydView.el.textContent, 'two');
+    setIncoming(firstState);
+    flush();
+    assert.strictEqual(hydView.el.textContent, 'two');
+    hydView.dispose();
+    hydScope.dispose();
+
+    // useSuspenseResource: <Loading> fallback on the first load, last value while refreshing,
+    // and a load error reaching <Errored>
+    const susScope = createScope();
+    const loads: { resolve(v: string): void; reject(e: unknown): void }[] = [];
+    const remote = resource(
+      () =>
+        new Promise<string>((resolve, reject) => {
+          loads.push({ resolve, reject });
+        }),
+      { scope: susScope, lazy: true },
+    );
+    const susView = mount(() =>
+      createComponent(Errored, {
+        fallback: (err: () => unknown) => text(() => `failed:${(err() as Error).message}`),
+        get children(): SolidElement {
+          return createComponent(Loading, {
+            fallback: 'loading',
+            get children(): SolidElement {
+              return createComponent(() => text(useSuspenseResource(remote)), {});
+            },
+          });
+        },
+      }),
+    );
+    await settle();
+    assert.strictEqual(susView.el.textContent, 'loading');
+    loads.shift()!.resolve('v1');
+    await settle();
+    assert.strictEqual(susView.el.textContent, 'v1');
+    remote.refetch();
+    await settle();
+    assert.strictEqual(susView.el.textContent, 'v1', 'refreshing keeps the last value');
+    loads.shift()!.resolve('v2');
+    await settle();
+    assert.strictEqual(susView.el.textContent, 'v2');
+    remote.refetch();
+    loads.shift()!.reject(new Error('down'));
+    await settle();
+    assert.strictEqual(susView.el.textContent, 'failed:down');
+    susView.dispose();
+    susScope.dispose();
   }
 
   // Solid's development build must not have reported any diagnostic (owned write, strict read, ...)

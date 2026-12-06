@@ -270,7 +270,7 @@ function useHydrate(state: HydratedState | undefined, options?: { scope?: Reacti
 ```
 
 * `hydrate(scope, state)` is applied synchronously, before descendants read, and once per `(scope, state object)` pair. Re-renders and StrictMode's double render do not re-apply it.
-* In React the state present at mount is applied during render so the first client render matches the server HTML. A later `state` identity is applied in a layout effect, because writing atoms that already have subscribers during render triggers React's cross-component update warning.
+* In React the state present at mount is applied during render so the first client render matches the server HTML. A later `state` identity is applied in an effect after commit, because writing atoms that already have subscribers during render triggers React's cross-component update warning. (A layout effect would warn during server rendering on React 18, and an insertion effect may not schedule updates.)
 * `HydrationBoundary` exists because a hook called in the component that renders `<ScopeProvider>` resolves the outer scope. Svelte has no boundary component: call `const scope = provideScope()` and then `useHydrate(state, { scope })` in the same component.
 
 ```tsx
@@ -340,15 +340,15 @@ Gates per PR: `mise run check`, `mise run build:ts` then `mise run check:docs`, 
 
 Tests extend the pattern in `ts/tests/adapters/transactions.ts`: one framework-neutral fixture per flow, exercised through each adapter's mounted component.
 
-Bundle budgets (gzip, measured as today's adapter rows are). The root stays at its current `1500` bytes. The subpath figures are provisional and get fixed by measurement in the PR that introduces them.
+Bundle budgets (gzip). The root is measured over core and stays at `1500` bytes (measured 444 to 992). Each subpath is measured over core plus the core subpath it mirrors.
 
 | Entry | Budget |
 | :--- | ---: |
 | `@zwire/<fw>` | 1500 |
 | `@zwire/<fw>/tx` | 1300 (measured 1074 to 1190, over core plus `@zwire/core/tx`) |
-| `@zwire/<fw>/collections` | 500 (provisional) |
-| `@zwire/<fw>/resource` | 600 (provisional) |
-| `@zwire/<fw>/protocol` | 500 (provisional) |
+| `@zwire/<fw>/collections` | 500 (measured 197 to 343) |
+| `@zwire/<fw>/resource` | 600 (measured 283 to 357) |
+| `@zwire/<fw>/protocol` | 500 (measured 141 to 300) |
 
 ---
 
@@ -356,8 +356,8 @@ Bundle budgets (gzip, measured as today's adapter rows are). The root stays at i
 
 | # | Item | Resolve in |
 | :--- | :--- | :--- |
-| O1 | How Solid's `useSuspenseResource` signals "not ready" to `<Loading>`. `solid-js@2.0.4` exports `Loading`, `NotReadyError`, `isPending`, and `latest`; the mechanism has not been prototyped. | PR 3 |
-| O2 | Whether the adapter root still fits `1500` bytes after `useScoped` and the optional-scope provider. | PR 1 |
+| O1 | Resolved in PR 3: Solid's `useSuspenseResource` is a memo that returns the pending promise, which Solid 2 treats as not ready; `<Loading>` and `<Errored>` behavior is covered by the Solid client suite. | Done |
+| O2 | Resolved in PR 1: the largest root (React) measures 992 bytes. | Done |
 | O3 | Add `getSignal` and `sizeSignal` to `TransactionalCollection` so item and size hooks accept it. | After v0.4.0 |
 | O4 | Optional inheritance for `scoped()` across nested scopes. | After v0.4.0 |
 | O5 | Suspense variants for Vue and Svelte once their async rendering APIs are stable. | After v0.4.0 |
