@@ -19,10 +19,21 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zwire_protocol::{WireCodec, WireError, WireValue};
+use zwire_protocol::{JsonError, WireCodec, WireError, WireValue};
 
 pub use de::from_wire;
 pub use ser::to_wire;
+
+/// Serializes any [`serde::Serialize`] value directly into canonical compact RFC-8259 JSON.
+pub fn to_wire_json<T: Serialize + ?Sized>(value: &T) -> Result<String, SerdeWireError> {
+    to_wire(value).map(|wire| wire.to_json())
+}
+
+/// Parses canonical RFC-8259 JSON and deserializes it into `T` via [`WireValue`].
+pub fn from_wire_json<T: DeserializeOwned>(json: &str) -> Result<T, SerdeWireError> {
+    let wire = WireValue::from_json(json)?;
+    from_wire(&wire)
+}
 
 /// Error returned when converting between `serde` types and [`WireValue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +74,15 @@ impl From<WireError> for SerdeWireError {
     }
 }
 
+impl From<JsonError> for SerdeWireError {
+    fn from(value: JsonError) -> Self {
+        Self {
+            message: value.to_string(),
+            wire: None,
+        }
+    }
+}
+
 impl serde::ser::Error for SerdeWireError {
     fn custom<T: fmt::Display>(msg: T) -> Self {
         Self::custom(msg)
@@ -94,6 +114,16 @@ impl<T> SerdeWire<T> {
     }
 }
 
+impl<T: Serialize> SerdeWire<T> {
+    /// Fallibly encodes the wrapped value into a [`WireValue`].
+    ///
+    /// Prefer this over [`WireCodec::to_wire`] when you want to observe serialization errors
+    /// instead of falling back to [`WireValue::Null`].
+    pub fn try_to_wire(&self) -> Result<WireValue, SerdeWireError> {
+        to_wire(&self.0)
+    }
+}
+
 impl<T> Deref for SerdeWire<T> {
     type Target = T;
 
@@ -114,6 +144,8 @@ impl<T> From<T> for SerdeWire<T> {
     }
 }
 
+/// [`WireCodec::to_wire`] is infallible and falls back to [`WireValue::Null`] if serialization
+/// fails; call [`SerdeWire::try_to_wire`] or [`to_wire`] when fallible validation is required.
 impl<T: Serialize + DeserializeOwned + 'static> WireCodec for SerdeWire<T> {
     fn to_wire(&self) -> WireValue {
         to_wire(&self.0).unwrap_or(WireValue::Null)
@@ -321,7 +353,10 @@ mod tests {
     use zwire::prelude::*;
     use zwire_protocol::WireError;
 
-    use super::{SerdeWire, SerdeWireError, from_wire, state_patch, to_wire, wire_value};
+    use super::{
+        SerdeWire, SerdeWireError, from_wire, from_wire_json, state_patch, to_wire, to_wire_json,
+        wire_value,
+    };
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     enum Kind {
@@ -486,11 +521,68 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_string_map_keys_out_of_range_and_missing_fields() {
+    fn supports_borrowed_deserialization_numeric_bool_map_keys_and_json_helpers() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Borrowed<'a> {
+            name: &'a str,
+            #[serde(borrow)]
+            tag: alloc::borrow::Cow<'a, str>,
+        }
+
+        let wire = WireValue::object([
+            ("name", WireValue::from("Ada")),
+            ("tag", WireValue::from("zero-copy")),
+        ]);
+        let decoded: Borrowed<'_> = from_wire(&wire).expect("borrowed deserialize");
+        assert_eq!(
+            decoded,
+            Borrowed {
+                name: "Ada",
+                tag: alloc::borrow::Cow::Borrowed("zero-copy"),
+            }
+        );
+        assert!(matches!(decoded.tag, alloc::borrow::Cow::Borrowed(_)));
+
+        let mut u32_map = BTreeMap::new();
+        u32_map.insert(7_u32, "seven".to_owned());
+        u32_map.insert(42_u32, "forty-two".to_owned());
+        let wire_u32 = to_wire(&u32_map).unwrap();
+        assert_eq!(
+            from_wire::<BTreeMap<u32, String>>(&wire_u32).unwrap(),
+            u32_map
+        );
+
+        let mut i64_map = BTreeMap::new();
+        i64_map.insert(i64::MIN, -1_i64);
+        i64_map.insert(i64::MAX, 1_i64);
+        let json_i64 = to_wire_json(&i64_map).unwrap();
+        assert_eq!(
+            from_wire_json::<BTreeMap<i64, i64>>(&json_i64).unwrap(),
+            i64_map
+        );
+
+        let mut bool_map = BTreeMap::new();
+        bool_map.insert(false, 0_u8);
+        bool_map.insert(true, 1_u8);
+        let json_bool = to_wire_json(&bool_map).unwrap();
+        assert_eq!(
+            from_wire_json::<BTreeMap<bool, u8>>(&json_bool).unwrap(),
+            bool_map
+        );
+
+        assert!(from_wire_json::<BTreeMap<u32, String>>("{invalid").is_err());
+
+        let wrapped = SerdeWire::new(u32_map);
+        assert_eq!(wrapped.try_to_wire().unwrap(), wire_u32);
+    }
+
+    #[test]
+    fn rejects_compound_map_keys_out_of_range_and_missing_fields() {
         let mut bad_map = BTreeMap::new();
-        bad_map.insert(1_i32, "one");
+        bad_map.insert((1_i32, 2_i32), "pair");
         let err = to_wire(&bad_map).unwrap_err();
-        assert!(format!("{err}").contains("string"));
+        assert!(format!("{err}").contains("map keys"));
+        assert!(SerdeWire::new(bad_map).try_to_wire().is_err());
 
         let huge = WireValue::Int(300);
         let overflow: Result<u8, SerdeWireError> = from_wire(&huge);

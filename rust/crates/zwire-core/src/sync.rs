@@ -30,7 +30,11 @@ mod extensions;
 use extensions::{BaseObserver, SyncOverlay};
 pub use extensions::{SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncReadVersion};
 
-type SyncEqFn = Arc<dyn Fn(&dyn Any, &dyn Any) -> bool + Send + Sync>;
+#[derive(Clone)]
+pub(super) enum SyncEqFn {
+    Static(fn(&dyn Any, &dyn Any) -> bool),
+    Custom(Arc<dyn Fn(&dyn Any, &dyn Any) -> bool + Send + Sync>),
+}
 type SyncComputeFn = Arc<dyn Fn(&SyncEvalContext<'_>, Option<&dyn Any>) -> SyncVal + Send + Sync>;
 type SyncEffectFn = Arc<dyn Fn(&dyn Any) + Send + Sync>;
 type SyncWatchedCallback = Arc<dyn Fn() -> Option<SyncCleanupFn> + Send + Sync>;
@@ -1244,33 +1248,39 @@ impl Default for SyncScope {
     }
 }
 
-fn default_sync_eq<T: PartialEq + Send + Sync + 'static>() -> SyncEqFn {
-    Arc::new(
-        |a: &dyn Any, b: &dyn Any| match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        },
-    )
+fn typed_sync_partial_eq<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
+    match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
 }
 
-fn ptr_only_sync_eq() -> SyncEqFn {
-    Arc::new(|_a: &dyn Any, _b: &dyn Any| false)
+fn default_sync_eq<T: PartialEq + Send + Sync + 'static>() -> SyncEqFn {
+    SyncEqFn::Static(typed_sync_partial_eq::<T>)
+}
+
+const fn ptr_only_sync_eq() -> SyncEqFn {
+    SyncEqFn::Static(|_a: &dyn Any, _b: &dyn Any| false)
 }
 
 fn wrap_sync_typed_eq<T: Send + Sync + 'static>(eq: SyncTypedEqFn<T>) -> SyncEqFn {
-    Arc::new(
-        move |a: &dyn Any, b: &dyn Any| match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+    SyncEqFn::Custom(Arc::new(move |a: &dyn Any, b: &dyn Any| {
+        match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
             (Some(x), Some(y)) => eq(x, y),
             _ => false,
-        },
-    )
+        }
+    }))
 }
 
+#[inline]
 fn sync_values_equal(eq: &SyncEqFn, a: &SyncVal, b: &SyncVal) -> bool {
     if Arc::ptr_eq(a, b) {
         return true;
     }
-    eq(&**a, &**b)
+    match eq {
+        SyncEqFn::Static(f) => f(&**a, &**b),
+        SyncEqFn::Custom(f) => f(&**a, &**b),
+    }
 }
 
 impl SyncScope {
@@ -2175,7 +2185,7 @@ impl SyncScope {
                         inner.write_epoch,
                         Arc::clone(&c.compute_fn),
                         c.val.clone(),
-                        Arc::clone(&c.eq),
+                        c.eq.clone(),
                     ),
                     _ => return Err(CoreError::Disposed),
                 }

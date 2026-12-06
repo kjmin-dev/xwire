@@ -445,3 +445,90 @@ fn detached_rank_search_preserves_order_across_splits_and_dense_gaps() {
     expected.sort_by_key(|&(id, score)| (score, id));
     assert_eq!(col.get_range(0, usize::MAX), expected);
 }
+
+#[test]
+fn reactive_collection_per_key_signals_and_filtered_top_k_prune_in_o1() {
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |e: &Entry| e.id, |a, b| a.score.cmp(&b.score));
+    col.upsert_many((0..200u32).map(|id| Entry {
+        id,
+        score: i32::try_from(id).unwrap() * 10,
+    }));
+
+    // Per-key O(1) get_signal & has_signal isolation
+    let k1_evals = Rc::new(Cell::new(0usize));
+    let k1_evals_c = Rc::clone(&k1_evals);
+    let k1_sig = col.get_signal(1);
+    let k1_has = col.has_signal(1);
+    let k1_derived = scope.computed(move |cx| {
+        k1_evals_c.set(k1_evals_c.get() + 1);
+        (cx.get(k1_sig).map(|e| e.score), cx.get(k1_has))
+    });
+    let _k1_sub = scope.subscribe(k1_derived, |_| {});
+    assert_eq!(scope.get(k1_derived), (Some(10), true));
+    assert_eq!(k1_evals.get(), 1);
+
+    // Filtered Top-3 (even IDs only) with O(1) boundary pruning
+    let pred_evals = Rc::new(Cell::new(0usize));
+    let pred_evals_c = Rc::clone(&pred_evals);
+    let ftop_calls = Rc::new(Cell::new(0usize));
+    let ftop_calls_c = Rc::clone(&ftop_calls);
+    let ftop = col.top_k_filtered_signal(3, move |e| {
+        pred_evals_c.set(pred_evals_c.get() + 1);
+        e.id % 2 == 0
+    });
+    let _ftop_sub = scope.subscribe(ftop, move |_| {
+        ftop_calls_c.set(ftop_calls_c.get() + 1);
+    });
+    assert_eq!(
+        scope
+            .get(ftop)
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 4]
+    );
+    let initial_pred_evals = pred_evals.get();
+
+    // Mutate unrelated high-score rows via upsert & small upsert_many ->
+    // 0 k1_derived evals, 0 ftop notifications, and O(1) predicate checks (no full scan).
+    col.upsert(Entry {
+        id: 150,
+        score: 1505,
+    });
+    col.upsert_many([
+        Entry {
+            id: 160,
+            score: 1605,
+        },
+        Entry {
+            id: 170,
+            score: 1705,
+        },
+    ]);
+    assert_eq!(k1_evals.get(), 1);
+    assert_eq!(ftop_calls.get(), 0);
+    assert!(
+        pred_evals.get() - initial_pred_evals <= 8,
+        "boundary pruning should only evaluate predicate on touched rows, not full scan"
+    );
+
+    // Mutate key 1 (odd ID -> rejected by even predicate, but triggers key 1 signal)
+    col.upsert(Entry { id: 1, score: 15 });
+    assert_eq!(scope.get(k1_derived), (Some(15), true));
+    assert_eq!(k1_evals.get(), 2);
+    assert_eq!(ftop_calls.get(), 0);
+
+    // Move an even ID inside Top-3 -> triggers ftop once!
+    col.upsert(Entry { id: 100, score: 5 });
+    assert_eq!(ftop_calls.get(), 1);
+    assert_eq!(
+        scope
+            .get(ftop)
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        vec![0, 100, 2]
+    );
+    assert!(col.dispose_top_k_signal(ftop));
+}

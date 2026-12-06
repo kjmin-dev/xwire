@@ -7,7 +7,7 @@ use core::cmp::Ordering;
 use core::marker::PhantomData;
 #[path = "reactive_index.rs"]
 mod reactive_index;
-use reactive_index::Index;
+use reactive_index::{BulkOutcome, Index, RowDelta};
 
 use zwire_collections::{AcceptAll, ItemFilter, TopKViewId};
 use zwire_core::internal::{
@@ -23,10 +23,40 @@ struct WatchedTopK {
     dirty_notified: Rc<Cell<bool>>,
 }
 
+struct WatchedFilteredTopK<T, K> {
+    k: usize,
+    predicate: Rc<dyn Fn(&T) -> bool>,
+    signal_id: NodeId,
+    watched: Rc<Cell<bool>>,
+    dirty: Rc<Cell<bool>>,
+    dirty_notified: Rc<Cell<bool>>,
+    boundary: Rc<RefCell<(usize, Option<(u128, K)>)>>,
+}
+
+impl<T, K> Clone for WatchedFilteredTopK<T, K> {
+    fn clone(&self) -> Self {
+        Self {
+            k: self.k,
+            predicate: Rc::clone(&self.predicate),
+            signal_id: self.signal_id,
+            watched: Rc::clone(&self.watched),
+            dirty: Rc::clone(&self.dirty),
+            dirty_notified: Rc::clone(&self.dirty_notified),
+            boundary: Rc::clone(&self.boundary),
+        }
+    }
+}
+
+enum DirtyTarget<T, K> {
+    TopK(TopKViewId, NodeId),
+    Filtered(WatchedFilteredTopK<T, K>),
+}
+
 /// Reactive bridge wrapping [`zwire_collections::Collection`] with [`zwire_core::Scope`].
 ///
-/// Exposes [`Self::top_k_signal`] as a first-class `F_EXTERNAL` reactive [`Computed<Vec<T>>`]
-/// with `O(1)` Top-K boundary pruning, batched single-pass materialization via core flush hooks,
+/// Exposes [`Self::top_k_signal`] and [`Self::top_k_filtered_signal`] as first-class `F_EXTERNAL`
+/// reactive [`Computed<Vec<T>>`] signals with `O(1)` Top-K boundary pruning, batched single-pass
+/// materialization via core flush hooks, `O(1)` per-key [`Self::get_signal`]/[`Self::has_signal`],
 /// and STM `Draft` compatibility.
 pub struct ReactiveCollection<T, K, IdFn, Cmp, Flt = AcceptAll>
 where
@@ -40,8 +70,10 @@ where
     inner: Rc<Index<T, K>>,
     policy_type: PhantomData<(IdFn, Cmp, Flt)>,
     views: Rc<RefCell<Vec<WatchedTopK>>>,
+    filtered_views: Rc<RefCell<Vec<WatchedFilteredTopK<T, K>>>>,
     cached_top_k: RefCell<BTreeMap<usize, Computed<Vec<T>>>>,
     query_revision: Cell<Option<Atom<u64>>>,
+    key_revisions: RefCell<BTreeMap<K, Atom<u64>>>,
     flush_token: u64,
     flush_scheduled: Rc<Cell<bool>>,
 }
@@ -111,8 +143,10 @@ where
             inner: Rc::new(Index::new(get_id, compare, filter)),
             policy_type: PhantomData,
             views: Rc::new(RefCell::new(Vec::new())),
+            filtered_views: Rc::new(RefCell::new(Vec::new())),
             cached_top_k: RefCell::new(BTreeMap::new()),
             query_revision: Cell::new(None),
+            key_revisions: RefCell::new(BTreeMap::new()),
             flush_token,
             flush_scheduled: Rc::new(Cell::new(false)),
         }
@@ -195,14 +229,35 @@ where
         self.query(|index| index.data.borrow().indexed_len())
     }
 
-    /// Tracks one row, including insertions and deletions.
-    pub fn get_signal(&self, id: K) -> Computed<Option<T>> {
-        self.query(move |col| col.get(&id))
+    fn key_revision_atom(&self, id: &K) -> Atom<u64> {
+        if let Some(&atom) = self.key_revisions.borrow().get(id)
+            && is_node_alive(&self.scope, atom.id())
+        {
+            return atom;
+        }
+        let atom = self.scope.atom(0u64);
+        self.key_revisions.borrow_mut().insert(id.clone(), atom);
+        atom
     }
 
-    /// Tracks membership independently of the current index filter.
+    /// Tracks one row in `O(1)` per write, including insertions and deletions.
+    pub fn get_signal(&self, id: K) -> Computed<Option<T>> {
+        let key_rev = self.key_revision_atom(&id);
+        let inner = Rc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(key_rev);
+            inner.get(&id)
+        })
+    }
+
+    /// Tracks membership in `O(1)` per write independently of the current index filter.
     pub fn has_signal(&self, id: K) -> Computed<bool> {
-        self.query(move |col| col.data.borrow().contains_key(&id))
+        let key_rev = self.key_revision_atom(&id);
+        let inner = Rc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(key_rev);
+            inner.data.borrow().contains_key(&id)
+        })
     }
 
     /// Rebuilds under a new comparator and filter. Returns false when a callback changed the
@@ -213,7 +268,8 @@ where
         filter: impl Fn(&T) -> bool + 'static,
     ) -> bool {
         if self.inner.reorder(compare, filter) {
-            self.notify_views();
+            self.mark_all_filtered_dirty();
+            self.notify_views_all();
             true
         } else {
             false
@@ -241,12 +297,86 @@ where
         sig
     }
 
-    /// Creates a first-class reactive [`Computed<Vec<T>>`] with an additional per-view predicate.
+    /// Creates a first-class reactive [`Computed<Vec<T>>`] with an additional per-view predicate
+    /// and re-entrancy-safe `O(1)` Top-K boundary pruning.
     pub fn top_k_filtered_signal<P>(&self, k: usize, predicate: P) -> Computed<Vec<T>>
     where
         P: Fn(&T) -> bool + 'static,
     {
-        self.query(move |index| index.filtered(k, &predicate))
+        self.prune_disposed_views();
+        let predicate: Rc<dyn Fn(&T) -> bool> = Rc::new(predicate);
+        let (initial, initial_boundary) = self.inner.filtered_snapshot(k, &*predicate);
+        let initial_len = initial.len();
+
+        let watched = Rc::new(Cell::new(false));
+        let dirty = Rc::new(Cell::new(false));
+        let dirty_notified = Rc::new(Cell::new(false));
+        let boundary = Rc::new(RefCell::new((initial_len, initial_boundary)));
+        let signal_id_cell: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
+
+        let poll_inner = Rc::clone(&self.inner);
+        let poll_pred = Rc::clone(&predicate);
+        let poll_dirty = Rc::clone(&dirty);
+        let poll_notified = Rc::clone(&dirty_notified);
+        let poll_boundary = Rc::clone(&boundary);
+        let poll_id = Rc::clone(&signal_id_cell);
+        let poll = Rc::new(move |sc: &Scope| {
+            if !poll_dirty.get() {
+                return;
+            }
+            let Some(sid) = poll_id.get() else {
+                return;
+            };
+            poll_dirty.set(false);
+            poll_notified.set(false);
+            let (next, next_boundary) = poll_inner.filtered_snapshot(k, &*poll_pred);
+            *poll_boundary.borrow_mut() = (next.len(), next_boundary);
+            update_external_silent(sc, sid, next);
+        });
+
+        let watch_inner = Rc::clone(&self.inner);
+        let watch_pred = Rc::clone(&predicate);
+        let watch_flag = Rc::clone(&watched);
+        let watch_dirty = Rc::clone(&dirty);
+        let watch_notified = Rc::clone(&dirty_notified);
+        let watch_boundary = Rc::clone(&boundary);
+        let watch_id = Rc::clone(&signal_id_cell);
+        let weak_sc = self.scope.downgrade();
+        let on_watched = Rc::new(move || -> Option<CleanupFn> {
+            watch_flag.set(true);
+            if watch_dirty.get()
+                && let (Some(sid), Some(sc_watch)) = (watch_id.get(), weak_sc.upgrade())
+            {
+                watch_dirty.set(false);
+                watch_notified.set(false);
+                let (next, next_boundary) = watch_inner.filtered_snapshot(k, &*watch_pred);
+                *watch_boundary.borrow_mut() = (next.len(), next_boundary);
+                update_external_silent(&sc_watch, sid, next);
+            }
+            let unw = Rc::clone(&watch_flag);
+            let unw_notified = Rc::clone(&watch_notified);
+            Some(Box::new(move || {
+                unw.set(false);
+                unw_notified.set(false);
+            }))
+        });
+
+        let eq: Rc<dyn Fn(&Vec<T>, &Vec<T>) -> bool> = Rc::new(|a, b| a == b);
+        let sig =
+            create_external_signal(&self.scope, initial, Some(eq), poll, Some(on_watched), None);
+        signal_id_cell.set(Some(sig.id()));
+
+        self.filtered_views.borrow_mut().push(WatchedFilteredTopK {
+            k,
+            predicate,
+            signal_id: sig.id(),
+            watched,
+            dirty,
+            dirty_notified,
+            boundary,
+        });
+
+        sig
     }
 
     /// Unregisters a previously created Top-K signal view and disposes its reactive node in the
@@ -266,8 +396,16 @@ where
         if let Some(view_id) = removed_view {
             self.inner.data.borrow_mut().unwatch_top_k(view_id);
         }
+        let removed_filtered = {
+            let mut fviews = self.filtered_views.borrow_mut();
+            fviews
+                .iter()
+                .position(|v| v.signal_id == target)
+                .map(|idx| fviews.swap_remove(idx))
+                .is_some()
+        };
         let disposed = self.scope.dispose(sig);
-        removed_view.is_some() || disposed
+        removed_view.is_some() || removed_filtered || disposed
     }
 
     fn prune_disposed_views(&self) {
@@ -287,6 +425,9 @@ where
                 .borrow_mut()
                 .retain(|_, sig| is_node_alive(&self.scope, sig.id()));
         }
+        self.filtered_views
+            .borrow_mut()
+            .retain(|v| is_node_alive(&self.scope, v.signal_id));
     }
 
     fn build_top_k_signal(&self, view_id: TopKViewId, initial: Vec<T>) -> Computed<Vec<T>> {
@@ -353,10 +494,15 @@ where
     /// Returns false if a reentrant policy callback changed the index during this edit.
     pub fn try_upsert(&self, item: T) -> bool {
         let version = self.inner.data.borrow().version();
-        if !self.inner.put(item, None, version) {
+        let Some((delta, rebuilt)) = self.inner.put(item, None, version) else {
             return false;
+        };
+        if rebuilt {
+            self.mark_all_filtered_dirty();
+        } else {
+            self.mark_filtered_delta(&delta);
         }
-        self.notify_views();
+        self.notify_views_delta(core::slice::from_ref(&delta));
         true
     }
 
@@ -377,11 +523,21 @@ where
         if items.len() == 1 {
             return self.try_upsert(items.pop().expect("one item"));
         }
-        if !self.inner.bulk(items) {
-            return false;
+        match self.inner.bulk(items) {
+            BulkOutcome::Aborted => false,
+            BulkOutcome::Incremental(deltas) => {
+                for delta in &deltas {
+                    self.mark_filtered_delta(delta);
+                }
+                self.notify_views_delta(&deltas);
+                true
+            }
+            BulkOutcome::Rebuilt => {
+                self.mark_all_filtered_dirty();
+                self.notify_views_all();
+                true
+            }
         }
-        self.notify_views();
-        true
     }
 
     /// Updates a snapshot of the item. Returns false if the key was absent or
@@ -416,8 +572,13 @@ where
             }
             collection.version()
         };
-        if self.inner.put(next, Some(id), version) {
-            self.notify_views();
+        if let Some((delta, rebuilt)) = self.inner.put(next, Some(id), version) {
+            if rebuilt {
+                self.mark_all_filtered_dirty();
+            } else {
+                self.mark_filtered_delta(&delta);
+            }
+            self.notify_views_delta(core::slice::from_ref(&delta));
             true
         } else {
             false
@@ -426,12 +587,10 @@ where
 
     /// Deletes an item by key.
     pub fn delete(&self, id: &K) -> Option<T> {
-        let removed = self.inner.data.borrow_mut().delete(id);
-        let removed = removed.map(|row| Rc::unwrap_or_clone(row.item));
-        if removed.is_some() {
-            self.notify_views();
-        }
-        removed
+        let (removed, delta) = self.inner.delete(id)?;
+        self.mark_filtered_delta(&delta);
+        self.notify_views_delta(core::slice::from_ref(&delta));
+        Some(removed)
     }
 
     /// Removes all items from the collection.
@@ -439,44 +598,202 @@ where
         let was_empty = self.inner.data.borrow().is_empty();
         if !was_empty {
             self.inner.clear();
-            self.notify_views();
+            self.mark_all_filtered_dirty();
+            self.notify_views_all();
         }
     }
 
-    fn notify_views(&self) {
-        if let Some(revision) = self.query_revision.get() {
-            let version = self.inner.data.borrow().version();
-            self.scope.batch(|| {
-                self.scope.set(revision, version);
-                self.notify_top_k();
-            });
-        } else {
+    fn mark_all_filtered_dirty(&self) {
+        for v in self.filtered_views.borrow().iter() {
+            if v.k > 0 {
+                v.dirty.set(true);
+            }
+        }
+    }
+
+    fn mark_filtered_delta(&self, delta: &RowDelta<T, K>) {
+        if self.filtered_views.borrow().is_empty() {
+            return;
+        }
+        // Snapshot view handles outside any borrow so reentrant predicates never panic.
+        let snapshot: Vec<WatchedFilteredTopK<T, K>> = self.filtered_views.borrow().clone();
+        for view in snapshot {
+            if view.dirty.get() || view.k == 0 {
+                continue;
+            }
+            let old_match = delta
+                .old
+                .as_ref()
+                .is_some_and(|r| r.indexed && (view.predicate)(&r.item));
+            let new_match = delta
+                .new
+                .as_ref()
+                .is_some_and(|r| r.indexed && (view.predicate)(&r.item));
+            if !old_match && !new_match {
+                continue;
+            }
+            let (len, boundary) = view.boundary.borrow().clone();
+            if len < view.k {
+                view.dirty.set(true);
+                continue;
+            }
+            let Some((b_rank, b_id)) = boundary else {
+                view.dirty.set(true);
+                continue;
+            };
+            let affects_old = old_match
+                && delta.old.as_ref().is_some_and(|r| {
+                    r.rank.cmp(&b_rank).then_with(|| r.id.cmp(&b_id)) != Ordering::Greater
+                });
+            let affects_new = new_match
+                && delta.new.as_ref().is_some_and(|r| {
+                    r.rank.cmp(&b_rank).then_with(|| r.id.cmp(&b_id)) == Ordering::Less
+                });
+            if affects_old || affects_new {
+                view.dirty.set(true);
+            }
+        }
+    }
+
+    fn collect_key_atoms_for_deltas(&self, deltas: &[RowDelta<T, K>]) -> Vec<Atom<u64>> {
+        let key_revs = self.key_revisions.borrow();
+        if key_revs.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for delta in deltas {
+            if let Some(old) = &delta.old
+                && let Some(&atom) = key_revs.get(&old.id)
+                && !out.contains(&atom)
+            {
+                out.push(atom);
+            }
+            if let Some(new) = &delta.new
+                && let Some(&atom) = key_revs.get(&new.id)
+                && !out.contains(&atom)
+            {
+                out.push(atom);
+            }
+        }
+        out
+    }
+
+    fn notify_views_delta(&self, deltas: &[RowDelta<T, K>]) {
+        let revision = self.query_revision.get();
+        let key_atoms = self.collect_key_atoms_for_deltas(deltas);
+        if revision.is_none() && key_atoms.is_empty() {
             self.notify_top_k();
+            return;
+        }
+        let version = self.inner.data.borrow().version();
+        self.scope.batch(|| {
+            if let Some(rev) = revision {
+                self.scope.set(rev, version);
+            }
+            for atom in key_atoms {
+                self.scope.set(atom, version);
+            }
+            self.notify_top_k();
+        });
+    }
+
+    fn notify_views_all(&self) {
+        let revision = self.query_revision.get();
+        let key_atoms: Vec<Atom<u64>> = {
+            let key_revs = self.key_revisions.borrow();
+            if key_revs.is_empty() {
+                Vec::new()
+            } else {
+                key_revs.values().copied().collect()
+            }
+        };
+        if revision.is_none() && key_atoms.is_empty() {
+            self.notify_top_k();
+            return;
+        }
+        let version = self.inner.data.borrow().version();
+        self.scope.batch(|| {
+            if let Some(rev) = revision {
+                self.scope.set(rev, version);
+            }
+            for atom in key_atoms {
+                self.scope.set(atom, version);
+            }
+            self.notify_top_k();
+        });
+    }
+
+    fn materialize_target(&self, target: DirtyTarget<T, K>) -> Option<(NodeId, Vec<T>)> {
+        match target {
+            DirtyTarget::TopK(vid, sid) => {
+                self.inner.materialize(vid, true).map(|rows| (sid, rows))
+            }
+            DirtyTarget::Filtered(view) => {
+                if !view.dirty.get() {
+                    return None;
+                }
+                view.dirty.set(false);
+                view.dirty_notified.set(false);
+                let (next, next_boundary) = self.inner.filtered_snapshot(view.k, &*view.predicate);
+                *view.boundary.borrow_mut() = (next.len(), next_boundary);
+                Some((view.signal_id, next))
+            }
         }
     }
 
     fn notify_top_k(&self) {
-        self.prune_disposed_views();
-        let dirty_watched: Vec<(TopKViewId, NodeId)> = {
-            let col = self.inner.data.borrow();
+        let mut first: Option<DirtyTarget<T, K>> = None;
+        let mut rest: Vec<DirtyTarget<T, K>> = Vec::new();
+        {
             let views = self.views.borrow();
-            views
-                .iter()
-                .filter(|v| v.watched.get() && col.is_view_dirty(v.view_id))
-                .map(|v| (v.view_id, v.signal_id))
-                .collect()
-        };
-
-        if dirty_watched.is_empty() {
-            return;
+            if !views.is_empty() {
+                let col = self.inner.data.borrow();
+                for v in views.iter() {
+                    if v.watched.get() && col.is_view_dirty(v.view_id) {
+                        let t = DirtyTarget::TopK(v.view_id, v.signal_id);
+                        if first.is_none() {
+                            first = Some(t);
+                        } else {
+                            rest.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let fviews = self.filtered_views.borrow();
+            for v in fviews.iter() {
+                if v.watched.get() && v.dirty.get() {
+                    let t = DirtyTarget::Filtered(v.clone());
+                    if first.is_none() {
+                        first = Some(t);
+                    } else {
+                        rest.push(t);
+                    }
+                }
+            }
         }
 
-        if batch_depth(&self.scope) == 0 {
-            let updates: Vec<_> = dirty_watched
-                .into_iter()
-                .filter_map(|(vid, sid)| self.inner.materialize(vid, true).map(|rows| (sid, rows)))
-                .collect();
+        let Some(first_target) = first else {
+            return;
+        };
 
+        if batch_depth(&self.scope) == 0 {
+            if rest.is_empty() {
+                if let Some((sid, next)) = self.materialize_target(first_target) {
+                    emit_external(&self.scope, sid, next);
+                }
+                return;
+            }
+            let mut updates = Vec::with_capacity(1 + rest.len());
+            if let Some(u) = self.materialize_target(first_target) {
+                updates.push(u);
+            }
+            for t in rest {
+                if let Some(u) = self.materialize_target(t) {
+                    updates.push(u);
+                }
+            }
             if updates.len() == 1 {
                 let (sid, next) = updates.into_iter().next().expect("len == 1");
                 emit_external(&self.scope, sid, next);
@@ -492,21 +809,26 @@ where
 
         // Inside an active batch: mark downstream pending once and coalesce materialization to
         // a single flush hook at batch end!
-        let to_propagate: Vec<NodeId> = {
+        let mut to_propagate: Vec<NodeId> = Vec::new();
+        {
             let col = self.inner.data.borrow();
             let views = self.views.borrow();
-            views
-                .iter()
-                .filter_map(|v| {
-                    if v.watched.get() && !v.dirty_notified.get() && col.is_view_dirty(v.view_id) {
-                        v.dirty_notified.set(true);
-                        Some(v.signal_id)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
+            for v in views.iter() {
+                if v.watched.get() && !v.dirty_notified.get() && col.is_view_dirty(v.view_id) {
+                    v.dirty_notified.set(true);
+                    to_propagate.push(v.signal_id);
+                }
+            }
+        }
+        {
+            let fviews = self.filtered_views.borrow();
+            for v in fviews.iter() {
+                if v.watched.get() && !v.dirty_notified.get() && v.dirty.get() {
+                    v.dirty_notified.set(true);
+                    to_propagate.push(v.signal_id);
+                }
+            }
+        }
         for sid in to_propagate {
             propagate_external(&self.scope, sid);
         }
@@ -515,6 +837,7 @@ where
             self.flush_scheduled.set(true);
             let inner = Rc::clone(&self.inner);
             let views = Rc::clone(&self.views);
+            let fviews = Rc::clone(&self.filtered_views);
             let scheduled = Rc::clone(&self.flush_scheduled);
             let weak_sc = self.scope.downgrade();
             schedule_flush_hook(
@@ -535,12 +858,31 @@ where
                             })
                             .collect()
                     };
-                    let updates: Vec<_> = watched
+                    let fwatched: Vec<WatchedFilteredTopK<T, K>> = {
+                        let fviews = fviews.borrow();
+                        fviews
+                            .iter()
+                            .filter_map(|v| {
+                                v.dirty_notified.set(false);
+                                (v.watched.get() && v.dirty.get()).then(|| v.clone())
+                            })
+                            .collect()
+                    };
+                    let mut updates: Vec<_> = watched
                         .into_iter()
                         .filter_map(|(sid, vid)| {
                             inner.materialize(vid, true).map(|rows| (sid, rows))
                         })
                         .collect();
+                    for fv in fwatched {
+                        if fv.dirty.get() {
+                            fv.dirty.set(false);
+                            let (next, next_boundary) =
+                                inner.filtered_snapshot(fv.k, &*fv.predicate);
+                            *fv.boundary.borrow_mut() = (next.len(), next_boundary);
+                            updates.push((fv.signal_id, next));
+                        }
+                    }
                     for (sid, next) in updates {
                         emit_external(&sc, sid, next);
                     }

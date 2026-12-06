@@ -407,7 +407,7 @@ impl WireValue {
 
     /// Serializes this value into deterministic compact RFC-8259 JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(64);
         self.write_json(&mut out);
         out
     }
@@ -421,7 +421,7 @@ impl WireValue {
             CloseObject,
         }
 
-        let mut stack = Vec::new();
+        let mut stack = Vec::with_capacity(16);
         stack.push(Frame::Value(self));
 
         while let Some(frame) = stack.pop() {
@@ -484,6 +484,7 @@ impl WireValue {
     /// Parses an RFC-8259 JSON string into a [`WireValue`].
     pub fn from_json(input: &str) -> Result<Self, JsonError> {
         let mut parser = JsonParser {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
             depth: 0,
@@ -504,25 +505,41 @@ fn is_signed_decimal(s: &str) -> bool {
 
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0C => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1F => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{b:04x}");
+                start = i + 1;
+                continue;
             }
-            c => out.push(c),
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -584,64 +601,72 @@ impl JsonParser<'_> {
         if self.bump() != Some(b'"') {
             return Err(self.err("expected '\"'"));
         }
-        let mut out = String::new();
-        while let Some(b) = self.bump() {
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = self.bump().ok_or_else(|| self.err("unterminated escape"))?;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'),
-                        b'f' => out.push('\u{0C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                // UTF-16 surrogate pair
-                                if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
-                                    return Err(self.err("expected low surrogate"));
-                                }
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(self.err("invalid low surrogate"));
-                                }
-                                let combined = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                let ch = char::from_u32(combined)
-                                    .ok_or_else(|| self.err("invalid unicode scalar"))?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(u32::from(code))
-                                    .ok_or_else(|| self.err("invalid unicode scalar"))?;
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err(self.err("invalid escape sequence")),
-                    }
+        let mut chunk_start = self.pos;
+        let mut out: Option<String> = None;
+        loop {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b == b'"' {
+                    let chunk = &self.input[chunk_start..self.pos];
+                    self.pos += 1;
+                    return Ok(if let Some(mut buf) = out {
+                        buf.push_str(chunk);
+                        buf
+                    } else {
+                        chunk.to_owned()
+                    });
                 }
-                c if c < 0x20 => return Err(self.err("unescaped control character in string")),
-                first => {
-                    // Valid UTF-8 slice directly from `&str` source
-                    let start = self.pos - 1;
-                    let width = utf8_char_width(first);
-                    let end = start + width;
-                    if end > self.bytes.len() {
-                        return Err(self.err("truncated UTF-8 sequence"));
-                    }
-                    let s = core::str::from_utf8(&self.bytes[start..end])
-                        .map_err(|_| self.err("invalid UTF-8"))?;
-                    out.push_str(s);
-                    self.pos = end;
+                if b == b'\\' || b < 0x20 {
+                    break;
                 }
+                self.pos += 1;
             }
+            let Some(b) = self.bump() else {
+                return Err(self.err("unterminated string"));
+            };
+            if b < 0x20 {
+                return Err(self.err("unescaped control character in string"));
+            }
+            let buf = out.get_or_insert_with(String::new);
+            let chunk_end = self.pos - 1;
+            if chunk_start < chunk_end {
+                buf.push_str(&self.input[chunk_start..chunk_end]);
+            }
+            let esc = self.bump().ok_or_else(|| self.err("unterminated escape"))?;
+            match esc {
+                b'"' => buf.push('"'),
+                b'\\' => buf.push('\\'),
+                b'/' => buf.push('/'),
+                b'b' => buf.push('\u{08}'),
+                b'f' => buf.push('\u{0C}'),
+                b'n' => buf.push('\n'),
+                b'r' => buf.push('\r'),
+                b't' => buf.push('\t'),
+                b'u' => {
+                    let code = self.parse_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // UTF-16 surrogate pair
+                        if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
+                            return Err(self.err("expected low surrogate"));
+                        }
+                        let low = self.parse_hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(self.err("invalid low surrogate"));
+                        }
+                        let combined = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        let ch = char::from_u32(combined)
+                            .ok_or_else(|| self.err("invalid unicode scalar"))?;
+                        buf.push(ch);
+                    } else {
+                        let ch = char::from_u32(u32::from(code))
+                            .ok_or_else(|| self.err("invalid unicode scalar"))?;
+                        buf.push(ch);
+                    }
+                }
+                _ => return Err(self.err("invalid escape sequence")),
+            }
+            chunk_start = self.pos;
         }
-        Err(self.err("unterminated string"))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, JsonError> {
@@ -801,18 +826,5 @@ impl JsonParser<'_> {
                 }
             }
         }
-    }
-}
-
-#[inline]
-const fn utf8_char_width(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first < 0xE0 {
-        2
-    } else if first < 0xF0 {
-        3
-    } else {
-        4
     }
 }

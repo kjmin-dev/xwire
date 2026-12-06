@@ -20,7 +20,11 @@ use crate::types::{
     NodeId, ScopeMode, Signal, Subscription, TypedEqFn, UnwatchedCallback, WatchedCallback,
 };
 
-type ErasedEqFn = Rc<dyn Fn(&dyn Any, &dyn Any) -> bool>;
+#[derive(Clone)]
+enum EqFn {
+    Static(fn(&dyn Any, &dyn Any) -> bool),
+    Custom(Rc<dyn Fn(&dyn Any, &dyn Any) -> bool>),
+}
 type ErasedComputeFn = Rc<dyn Fn(&EvalContext<'_>, Option<&dyn Any>) -> AnyVal>;
 type ErasedEffectFn = Rc<dyn Fn(&dyn Any)>;
 type ExternalPollFn = Rc<dyn Fn(&Scope)>;
@@ -56,14 +60,14 @@ fn run_unwatch_callback(callback: impl FnOnce()) {
 
 struct AtomData {
     val: AnyVal,
-    eq: ErasedEqFn,
+    eq: EqFn,
     ext: Option<AtomExt>,
     external_poll: Option<ExternalPollFn>,
 }
 
 struct ComputedData {
     val: Option<AnyVal>,
-    eq: ErasedEqFn,
+    eq: EqFn,
     compute_fn: ErasedComputeFn,
     deps: Option<u32>,
     cursor: Option<u32>,
@@ -834,33 +838,39 @@ impl Default for Scope {
     }
 }
 
-fn default_eq<T: PartialEq + 'static>() -> ErasedEqFn {
-    Rc::new(
-        |a: &dyn Any, b: &dyn Any| match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        },
-    )
+fn typed_partial_eq<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
+    match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
 }
 
-fn ptr_only_eq() -> ErasedEqFn {
-    Rc::new(|_a: &dyn Any, _b: &dyn Any| false)
+fn default_eq<T: PartialEq + 'static>() -> EqFn {
+    EqFn::Static(typed_partial_eq::<T>)
 }
 
-fn wrap_typed_eq<T: 'static>(eq: TypedEqFn<T>) -> ErasedEqFn {
-    Rc::new(
-        move |a: &dyn Any, b: &dyn Any| match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+const fn ptr_only_eq() -> EqFn {
+    EqFn::Static(|_a: &dyn Any, _b: &dyn Any| false)
+}
+
+fn wrap_typed_eq<T: 'static>(eq: TypedEqFn<T>) -> EqFn {
+    EqFn::Custom(Rc::new(move |a: &dyn Any, b: &dyn Any| {
+        match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
             (Some(x), Some(y)) => eq(x, y),
             _ => false,
-        },
-    )
+        }
+    }))
 }
 
-fn values_equal(eq: &ErasedEqFn, a: &AnyVal, b: &AnyVal) -> bool {
+#[inline]
+fn values_equal(eq: &EqFn, a: &AnyVal, b: &AnyVal) -> bool {
     if Rc::ptr_eq(a, b) {
         return true;
     }
-    eq(&**a, &**b)
+    match eq {
+        EqFn::Static(f) => f(&**a, &**b),
+        EqFn::Custom(f) => f(&**a, &**b),
+    }
 }
 
 impl Scope {
@@ -940,7 +950,7 @@ impl Scope {
     fn create_atom_inner<T: 'static>(
         &self,
         initial: T,
-        eq: ErasedEqFn,
+        eq: EqFn,
         key: Option<String>,
         on_watched: Option<WatchedCallback>,
         on_unwatched: Option<UnwatchedCallback>,
@@ -1040,7 +1050,7 @@ impl Scope {
     fn create_computed_inner<T: 'static>(
         &self,
         compute_fn: ErasedComputeFn,
-        eq: ErasedEqFn,
+        eq: EqFn,
         on_watched: Option<WatchedCallback>,
         on_unwatched: Option<UnwatchedCallback>,
     ) -> Computed<T> {
@@ -1118,16 +1128,78 @@ impl Scope {
     }
 
     fn read_raw(&self, id: NodeId) -> Result<AnyVal, CoreError> {
-        // Check active draft first
-        let (draft, is_atom, flags, ext_poll) = {
-            let inner = self.inner.borrow();
+        // Single-borrow fast path for plain atoms, clean watched computeds, and valid
+        // single-root unwatched computeds.
+        let mut pending_hooks = Vec::new();
+        let slow: Result<
+            AnyVal,
+            (
+                Option<Rc<dyn DraftInterceptor>>,
+                bool,
+                u16,
+                Option<ExternalPollFn>,
+            ),
+        > = {
+            let mut inner = self.inner.borrow_mut();
             let node = inner.node(id).ok_or(CoreError::Disposed)?;
-            let (is_atom, poll) = match &node.kind {
-                NodeKind::Atom(a) => (true, a.external_poll.clone()),
-                NodeKind::Computed(_) => (false, None),
-                NodeKind::Effect(_) => return Err(CoreError::Disposed),
-            };
-            (inner.draft.clone(), is_atom, node.flags, poll)
+            let flags = node.flags;
+            if let Some(d) = inner.draft.clone() {
+                let is_atom = match &node.kind {
+                    NodeKind::Atom(_) => true,
+                    NodeKind::Computed(_) => false,
+                    NodeKind::Effect(_) => return Err(CoreError::Disposed),
+                };
+                Err((Some(d), is_atom, flags, None))
+            } else {
+                match &node.kind {
+                    NodeKind::Atom(a) => {
+                        if let Some(poll) = a.external_poll.clone() {
+                            Err((None, true, flags, Some(poll)))
+                        } else {
+                            let val = Rc::clone(&a.val);
+                            if let Some(sub) = inner.active_sub {
+                                inner.link_dep_collect(id, sub, &mut pending_hooks);
+                            }
+                            Ok(val)
+                        }
+                    }
+                    NodeKind::Computed(c) => {
+                        let clean = if (flags & F_CHECK_MASK) == 0 {
+                            true
+                        } else if (flags & (F_DIRTY | F_PENDING)) == 0 {
+                            match c.root_dep {
+                                Some(rd) => {
+                                    c.root_epoch == inner.computed_disposals
+                                        && inner.node(rd).is_some_and(|rn| rn.version == c.root_ver)
+                                }
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if clean {
+                            let val = c.val.clone().ok_or(CoreError::Disposed)?;
+                            if let Some(sub) = inner.active_sub {
+                                inner.link_dep_collect(id, sub, &mut pending_hooks);
+                            }
+                            Ok(val)
+                        } else {
+                            Err((None, false, flags, None))
+                        }
+                    }
+                    NodeKind::Effect(_) => return Err(CoreError::Disposed),
+                }
+            }
+        };
+
+        let (draft, is_atom, flags, ext_poll) = match slow {
+            Ok(val) => {
+                if !pending_hooks.is_empty() {
+                    self.fire_pending_hooks(pending_hooks);
+                }
+                return Ok(val);
+            }
+            Err(parts) => parts,
         };
 
         if let Some(d) = draft {
@@ -1142,7 +1214,6 @@ impl Scope {
             if let Some(poll) = ext_poll {
                 self.untracked(|| poll(self));
             }
-            let mut pending_hooks = Vec::new();
             let val = {
                 let mut inner = self.inner.borrow_mut();
                 if let Some(sub) = inner.active_sub {
@@ -1159,35 +1230,8 @@ impl Scope {
             return Ok(val);
         }
 
-        // Computed node read with single-root unwatched O(1) fast path
-        let needs_pull = if (flags & F_CHECK_MASK) != 0 {
-            if (flags & (F_DIRTY | F_PENDING)) != 0 {
-                true
-            } else {
-                let inner = self.inner.borrow();
-                match inner.node(id) {
-                    Some(n) => match &n.kind {
-                        NodeKind::Computed(c) => match c.root_dep {
-                            Some(rd) => {
-                                c.root_epoch != inner.computed_disposals
-                                    || inner.node(rd).is_none_or(|rn| rn.version != c.root_ver)
-                            }
-                            None => true,
-                        },
-                        _ => return Err(CoreError::Disposed),
-                    },
-                    None => return Err(CoreError::Disposed),
-                }
-            }
-        } else {
-            false
-        };
+        self.pull(id, flags)?;
 
-        if needs_pull {
-            self.pull(id, flags)?;
-        }
-
-        let mut pending_hooks = Vec::new();
         let val = {
             let mut inner = self.inner.borrow_mut();
             if let Some(sub) = inner.active_sub {
@@ -1276,7 +1320,7 @@ impl Scope {
                         a.ext.is_some(),
                         Rc::clone(&a.val),
                         node.version,
-                        Rc::clone(&a.eq),
+                        a.eq.clone(),
                     ),
                     _ => return,
                 }
@@ -1313,18 +1357,22 @@ impl Scope {
                             if let Some(head) = subs_head {
                                 inner.propagate(id, head);
                             }
-                            Some((pv, inner.batch_depth == 0 && inner.qh.is_some()))
+                            let has_inst =
+                                !inner.inst_entries.is_empty() || !inner.write_captures.is_empty();
+                            Some((pv, inner.batch_depth == 0 && inner.qh.is_some(), has_inst))
                         }
                     }
                     _ => return,
                 }
             };
 
-            let Some((prev_ver, should_flush)) = commit else {
+            let Some((prev_ver, should_flush, has_inst)) = commit else {
                 continue;
             };
 
-            self.notify_write_instrumentation(id, &prev_val, &next_val, prev_ver);
+            if has_inst {
+                self.notify_write_instrumentation(id, &prev_val, &next_val, prev_ver);
+            }
             if should_flush {
                 self.flush_scope();
             }
@@ -1350,7 +1398,7 @@ impl Scope {
                     ext.base_ver,
                     Rc::clone(&a.val),
                     node.version,
-                    Rc::clone(&a.eq),
+                    a.eq.clone(),
                     ext.intents.clone(),
                 )
             };
@@ -1410,7 +1458,7 @@ impl Scope {
                 return;
             };
             match &node.kind {
-                NodeKind::Atom(a) => (Rc::clone(&a.val), Rc::clone(&a.eq)),
+                NodeKind::Atom(a) => (Rc::clone(&a.val), a.eq.clone()),
                 _ => return,
             }
         };
@@ -1894,7 +1942,7 @@ impl Scope {
                             prev_sub,
                             Rc::clone(&c.compute_fn),
                             c.val.clone(),
-                            Rc::clone(&c.eq),
+                            c.eq.clone(),
                         )
                     }
                     _ => return Err(CoreError::Disposed),
@@ -2886,7 +2934,7 @@ impl Scope {
             };
             match &n.kind {
                 NodeKind::Atom(a) => {
-                    let eq = Rc::clone(&a.eq);
+                    let eq = a.eq.clone();
                     let cur_eff = Rc::clone(&a.val);
                     if let Some(ext) = &a.ext {
                         (
@@ -3260,7 +3308,7 @@ impl Scope {
                 return false;
             };
             match &n.kind {
-                NodeKind::Atom(a) => (Rc::clone(&a.val), Rc::clone(&a.eq)),
+                NodeKind::Atom(a) => (Rc::clone(&a.val), a.eq.clone()),
                 _ => return false,
             }
         };
@@ -3285,7 +3333,7 @@ impl Scope {
                 return false;
             };
             match &n.kind {
-                NodeKind::Atom(a) => (Rc::clone(&a.val), Rc::clone(&a.eq)),
+                NodeKind::Atom(a) => (Rc::clone(&a.val), a.eq.clone()),
                 _ => return false,
             }
         };

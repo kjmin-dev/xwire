@@ -411,3 +411,92 @@ fn mutate_panic_preserves_index_invariants() {
     let ids: Vec<u32> = col.top_k_refs(3).into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![2, 3, 1]);
 }
+
+#[test]
+fn same_block_moves_and_upsert_many_preserve_order_and_top_k_pruning() {
+    let mut col = Collection::new(|r: &Row| r.id, |a, b| a.score.cmp(&b.score));
+    col.upsert_many((0..300u32).map(|id| Row {
+        id,
+        score: i32::try_from(id).unwrap() * 10,
+        active: true,
+        tag: format!("r{id}"),
+    }));
+    let top5 = col.watch_top_k(5);
+    assert!(!col.is_view_dirty(top5));
+
+    // Same-block move to head (pos == 0) and back right inside block 1 (rows ~128..256),
+    // strictly outside Top-5.
+    col.upsert(Row {
+        id: 140,
+        score: 1285,
+        active: true,
+        tag: "left".into(),
+    });
+    assert!(!col.is_view_dirty(top5));
+    col.upsert(Row {
+        id: 128,
+        score: 1275,
+        active: true,
+        tag: "head-left".into(),
+    });
+    assert!(!col.is_view_dirty(top5));
+    col.upsert(Row {
+        id: 128,
+        score: 1355,
+        active: true,
+        tag: "head-right".into(),
+    });
+    assert!(!col.is_view_dirty(top5));
+
+    // Non-empty upsert_many strictly outside Top-5 must keep top5 clean!
+    col.upsert_many([
+        Row {
+            id: 200,
+            score: 2005,
+            active: true,
+            tag: "b1".into(),
+        },
+        Row {
+            id: 210,
+            score: 2115,
+            active: true,
+            tag: "b2".into(),
+        },
+        Row {
+            id: 350,
+            score: 3500,
+            active: true,
+            tag: "b3".into(),
+        },
+    ]);
+    assert!(
+        !col.is_view_dirty(top5),
+        "upsert_many outside Top-5 boundary must not dirty watched Top-K view"
+    );
+
+    // Verify exact total sorted order across all blocks after same-block and batch moves.
+    let sorted: Vec<(i32, u32)> = col.iter_sorted().map(|r| (r.score, r.id)).collect();
+    let mut expected = sorted.clone();
+    expected.sort_unstable();
+    assert_eq!(sorted, expected);
+
+    // upsert_many touching an item inside Top-5 DOES dirty top5.
+    col.upsert_many([
+        Row {
+            id: 299,
+            score: 2999,
+            active: true,
+            tag: "outside".into(),
+        },
+        Row {
+            id: 250,
+            score: 5,
+            active: true,
+            tag: "inside".into(),
+        },
+    ]);
+    assert!(col.is_view_dirty(top5));
+    assert!(col.sync_view(top5));
+    let top_ids: Vec<u32> = col.view_items(top5).into_iter().map(|r| r.id).collect();
+    assert_eq!(top_ids, vec![0, 250, 1, 2, 3]);
+}

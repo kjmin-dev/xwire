@@ -93,8 +93,8 @@ Run `node ./bench/run_precision_bench.ts --check-bundles` or the same command wi
 | `@zwire/core { atom, computed, subscribe, batch }` | 10,152 | 3,807 | — | — | 3,950 standalone |
 | `@zwire/core (export *)` | 10,646 | 3,973 | — | — | 4,050 standalone |
 | `@zwire/core/tx` | 19,570 | 6,865 | 7,095 | +3,122 | 3,123 delta |
-| `@zwire/core/collections { createCollection }` | 17,509 | 6,248 | 6,480 | +2,507 | 2,509 delta |
-| `@zwire/core/collections (export *)` | 19,436 | 6,817 | 7,048 | +3,075 | 3,200 delta |
+| `@zwire/core/collections { createCollection }` | 18,185 | 6,507 | 6,740 | +2,767 | 2,790 delta |
+| `@zwire/core/collections (export *)` | 21,095 | 7,331 | 7,565 | +3,592 | 3,600 delta |
 | `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 11,941 | 4,450 | 4,680 | +707 | 768 delta |
 | `@zwire/core/protocol (export *)` | 17,190 | 6,385 | 6,589 | +2,616 | 2,662 delta |
 | `@zwire/core/store { createObjectStore }` | 16,466 | 5,873 | 6,100 | +2,127 | 2,140 delta |

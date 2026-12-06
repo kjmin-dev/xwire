@@ -189,8 +189,80 @@ async function testResource(): Promise<void> {
   await waiting.promise;
   count.set(2);
   assert.equal(once.read(), 1);
+  once.refetch();
+  await Promise.resolve();
+  assert.equal(once.read(), 2);
   once.dispose();
   ssr.dispose();
+
+  // initialValue (defined & undefined), refetch(), and mutate()
+  const sc2 = createScope();
+  const tag = sc2.atom('v1');
+  const pending: {
+    tag: string;
+    signal: AbortSignal;
+    resolve: (value: string) => void;
+    reject: (error: Error) => void;
+  }[] = [];
+  const seeded = resource(
+    (signal) => {
+      const t = tag.get();
+      return new Promise<string>((resolve, reject) => {
+        pending.push({ tag: t, signal, resolve, reject });
+      });
+    },
+    { scope: sc2, initialValue: 'hydrated' },
+  );
+  // Starts in 'refreshing' without Suspense throw
+  assert.deepEqual(seeded.state.peek(), { status: 'refreshing', value: 'hydrated' });
+  assert.equal(seeded.read(), 'hydrated');
+  assert.equal(pending.length, 1);
+
+  // mutate() aborts in-flight request and immediately updates to 'ready'
+  seeded.mutate((prev) => `${prev}:local`);
+  assert.equal(pending[0]!.signal.aborted, true);
+  assert.deepEqual(seeded.state.peek(), { status: 'ready', value: 'hydrated:local' });
+  assert.equal(seeded.read(), 'hydrated:local');
+
+  // refetch() starts a fresh load preserving mutated previous value and reactive deps
+  seeded.refetch();
+  assert.equal(pending.length, 2);
+  assert.deepEqual(seeded.state.peek(), { status: 'refreshing', value: 'hydrated:local' });
+  pending[1]!.reject(new Error('boom'));
+  await Promise.resolve();
+  assert.equal(seeded.state.peek().status, 'error');
+
+  // refetch() recovers from error state
+  seeded.refetch();
+  assert.equal(pending.length, 3);
+  pending[2]!.resolve('recovered');
+  await Promise.resolve();
+  assert.deepEqual(seeded.state.peek(), { status: 'ready', value: 'recovered' });
+
+  // Reactive dependency still tracked after refetch
+  tag.set('v2');
+  assert.equal(pending.length, 4);
+  assert.equal(pending[3]!.tag, 'v2');
+  seeded.mutate('direct');
+  assert.equal(pending[3]!.signal.aborted, true);
+  assert.equal(seeded.read(), 'direct');
+
+  // Post-dispose refetch & mutate are safe no-ops
+  seeded.dispose();
+  seeded.refetch();
+  seeded.mutate('ignored');
+  assert.equal(pending.length, 4);
+  assert.deepEqual(seeded.state.peek(), { status: 'disposed' });
+
+  // initialValue: undefined is respected via `'initialValue' in options`
+  const undefSeed = resource<string | undefined>(() => new Promise(() => {}), {
+    scope: sc2,
+    initialValue: undefined,
+  });
+  assert.deepEqual(undefSeed.state.peek(), { status: 'refreshing', value: undefined });
+  assert.equal(undefSeed.read(), undefined);
+  undefSeed.dispose();
+  sc2.dispose();
 }
 
 export async function testCorePrimitives(): Promise<void> {
