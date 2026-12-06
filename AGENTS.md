@@ -17,7 +17,7 @@
 | `ts/packages/adapters/{react,vue,solid,svelte}/` | Companion `@zwire/*` UI adapter packages (peer-depend on `@zwire/core`; subpaths mirror `@zwire/core/*` subpaths 1:1) |
 | `rust/crates/zwire{,-core,-tx,-collections,-protocol,-derive}/` | Zero-dep `#![forbid(unsafe_code)]` `#![no_std]` (`alloc`) Rust 1.100 workspace |
 | `bridges/{wasm,serde}/` | Optional dependency-bearing Rust bridge crates (`zwire-wasm` via `wasm-bindgen`, `zwire-serde` via `serde`) |
-| `examples/{rust-ts-sync,wasm-orderbook}/` | Live Rust ↔ TypeScript cross-language sync and React + Rust WASM order-book demos |
+| `examples/{rust-ts-sync,wasm-orderbook,adapter-orders}/` | Live Rust ↔ TypeScript cross-language sync, React + Rust WASM order book, and Vue / Solid / Svelte order boards |
 | `ts/tests/`, `ts/bench/`, `ts/scripts/`, `scripts/` | 27-suite Node/Bun tests, 15-run isolated benchmarks, dist & docs verifiers, monorepo release scripts |
 
 ## Core Invariants (Non-Negotiable)

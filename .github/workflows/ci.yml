@@ -215,6 +215,9 @@ jobs:
           rustup target add wasm32-unknown-unknown --toolchain 1.100.0
           mise run test:wasm
 
+      - name: Exercise the Vue, Solid and Svelte order boards
+        run: mise run test:adapter-examples
+
   verify-cross-platform:
     name: Verify Cross-Platform (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

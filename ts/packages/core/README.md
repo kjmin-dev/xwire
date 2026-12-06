@@ -19,13 +19,15 @@ For UI framework bindings, install the matching companion package alongside `@zw
 - Solid 2+: `npm install @zwire/solid`
 - Svelte 5.7+: `npm install @zwire/svelte`
 
+Each adapter mirrors the subpaths below (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) with hooks for optimistic mutations, lists, async resources and hydration. Define state once with `scoped((scope) => ...)` and read the instance for the active scope with the adapter's `useScoped()`.
+
 ---
 
 ## Tree-shakeable ESM subpaths
 
 | Subpath | Rust Parity | Exports |
 | :--- | :--- | :--- |
-| `@zwire/core` | `zwire-core` | `atom`, `computed`, `effect`, `subscribe`, `batch`, `untracked`, `createScope`, `createChildScope`, `defaultScope`, `onWatched`, `onUnwatched` |
+| `@zwire/core` | `zwire-core` | `atom`, `computed`, `effect`, `subscribe`, `batch`, `untracked`, `createScope`, `createChildScope`, `defaultScope`, `scoped`, `onWatched`, `onUnwatched` |
 | `@zwire/core/tx` | `zwire-tx` | `createOptimisticLayer`, `runOptimistic`, `createDraft`, `StmConflictError` |
 | `@zwire/core/collections` | `zwire-collections` | `createCollection` (2-level Chunked B-Tree + reactive `topK(k)`) |
 | `@zwire/core/protocol` | `zwire-protocol` | `hydratable`, `dehydrate`, `hydrate`, `fromExternalSource`, `createSyncBridge`, `attachInspector` |
