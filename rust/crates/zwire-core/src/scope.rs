@@ -16,9 +16,9 @@ use crate::internal::{
     AnyVal, AtomExt, DraftInterceptor, LayerIntentRecord, ScopeInstrumentation, WriteCaptureFn,
 };
 use crate::types::{
-    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
-    NodeId, OwnerId, ScopeMode, Signal, Subscription, TypedEqFn, UnwatchedCallback, WatchOptions,
-    WatchedCallback,
+    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, GraphNodeInfo,
+    GraphNodeKind, GraphNodeState, HookGuard, NodeId, OwnerId, ScopeMode, Signal, Subscription,
+    TypedEqFn, UnwatchedCallback, WatchOptions, WatchedCallback,
 };
 
 const NONE: u32 = u32::MAX;
@@ -409,10 +409,14 @@ pub(crate) struct ScopeInner {
     flush_hooks: VecDeque<(u64, Rc<dyn Fn()>)>,
     keyed: BTreeMap<String, NodeId>,
     keyed_rev: BTreeMap<NodeId, String>,
+    labels: BTreeMap<NodeId, String>,
     hydrated: BTreeMap<String, AnyVal>,
     write_captures: Vec<(u64, WriteCaptureFn)>,
     inst_entries: Vec<InstEntry>,
     extensions: Option<BTreeMap<core::any::TypeId, AnyVal>>,
+    dispose_cleanups: Vec<CleanupFn>,
+    scheduler: Option<Rc<dyn Fn(Box<dyn FnOnce()>)>>,
+    sched_pending: bool,
 }
 
 impl ScopeInner {
@@ -447,10 +451,14 @@ impl ScopeInner {
             flush_hooks: VecDeque::new(),
             keyed: BTreeMap::new(),
             keyed_rev: BTreeMap::new(),
+            labels: BTreeMap::new(),
             hydrated: BTreeMap::new(),
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
             extensions: None,
+            dispose_cleanups: Vec::new(),
+            scheduler: None,
+            sched_pending: false,
         }
     }
 
@@ -1287,6 +1295,76 @@ impl Scope {
         }
     }
 
+    /// Creates a reactive scope with a custom flush scheduler.
+    ///
+    /// When the outermost batch completes with pending effects or flush hooks, `scheduler` is
+    /// invoked with a flush thunk instead of draining synchronously. Call [`Self::flush`] to
+    /// drain pending work synchronously at any time.
+    pub fn with_scheduler(
+        mode: ScopeMode,
+        scheduler: impl Fn(Box<dyn FnOnce()>) + 'static,
+    ) -> Self {
+        let sc = Self::with_mode(mode);
+        sc.inner.borrow_mut().scheduler = Some(Rc::new(scheduler));
+        sc
+    }
+
+    /// Creates an isolated child scope that inherits this scope's mode and scheduler.
+    ///
+    /// Disposing the parent cascades to the child via a [`WeakScope`] (preventing `Rc` cycles).
+    /// Disposing the child early is safe and leaves the parent unaffected.
+    pub fn child_scope(&self) -> Self {
+        let (mode, scheduler, parent_disposed) = {
+            let inner = self.inner.borrow();
+            (inner.mode, inner.scheduler.clone(), inner.disposed)
+        };
+        let child = Self::with_mode(mode);
+        child.inner.borrow_mut().scheduler = scheduler;
+        if parent_disposed {
+            child.dispose_scope();
+            return child;
+        }
+        let weak_child = child.downgrade();
+        self.on_dispose(move || {
+            if let Some(c) = weak_child.upgrade() {
+                c.dispose_scope();
+            }
+        });
+        child
+    }
+
+    /// Registers a LIFO teardown callback invoked when [`Self::dispose_scope`] runs.
+    ///
+    /// If the scope is already disposed, `f` runs immediately outside any internal borrow.
+    pub fn on_dispose(&self, f: impl FnOnce() + 'static) {
+        let already = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.disposed {
+                true
+            } else {
+                inner.dispose_cleanups.push(Box::new(f));
+                return;
+            }
+        };
+        if already {
+            self.untracked(f);
+        }
+    }
+
+    /// Synchronously drains any pending scheduled effects and flush hooks on this scope.
+    pub fn flush(&self) {
+        let has_work = {
+            let mut inner = self.inner.borrow_mut();
+            inner.sched_pending = false;
+            !inner.disposed
+                && inner.batch_depth == 0
+                && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
+        };
+        if has_work {
+            self.flush_scope_now();
+        }
+    }
+
     /// Returns this scope's execution mode.
     #[inline]
     pub fn mode(&self) -> ScopeMode {
@@ -1303,7 +1381,7 @@ impl Scope {
 
     /// Creates a writable [`Atom<T>`] using `T::eq` for change suppression.
     pub fn atom<T: PartialEq + 'static>(&self, initial: T) -> Atom<T> {
-        self.create_atom_inner(initial, default_eq::<T>(), None, None, None)
+        self.create_atom_inner(initial, default_eq::<T>(), None, None, None, None)
     }
 
     /// Creates a writable [`Atom<T>`] with custom [`AtomOptions<T>`].
@@ -1319,6 +1397,7 @@ impl Scope {
             initial,
             eq,
             options.key,
+            options.label,
             options.on_watched,
             options.on_unwatched,
         )
@@ -1338,6 +1417,7 @@ impl Scope {
             initial,
             eq,
             options.key,
+            options.label,
             options.on_watched,
             options.on_unwatched,
         )
@@ -1348,6 +1428,7 @@ impl Scope {
         initial: T,
         eq: EqFn,
         key: Option<String>,
+        label: Option<String>,
         on_watched: Option<WatchedCallback>,
         on_unwatched: Option<UnwatchedCallback>,
     ) -> Atom<T> {
@@ -1390,6 +1471,9 @@ impl Scope {
             }
             inner.keyed_rev.insert(id, k);
         }
+        if let Some(l) = label {
+            inner.labels.insert(id, l);
+        }
 
         Atom::from_id(id)
     }
@@ -1402,6 +1486,7 @@ impl Scope {
         self.create_computed_inner(
             Rc::new(move |cx, _prev| ValSlot::from_value(f(cx))),
             default_eq::<T>(),
+            None,
             None,
             None,
         )
@@ -1418,6 +1503,7 @@ impl Scope {
                 ValSlot::from_value(f(cx, typed_prev))
             }),
             default_eq::<T>(),
+            None,
             None,
             None,
         )
@@ -1439,6 +1525,7 @@ impl Scope {
                 ValSlot::from_value(f(cx, typed_prev))
             }),
             eq,
+            options.label,
             options.on_watched,
             options.on_unwatched,
         )
@@ -1448,6 +1535,7 @@ impl Scope {
         &self,
         compute_fn: ErasedComputeFn,
         eq: EqFn,
+        label: Option<String>,
         on_watched: Option<WatchedCallback>,
         on_unwatched: Option<UnwatchedCallback>,
     ) -> Computed<T> {
@@ -1474,6 +1562,9 @@ impl Scope {
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
             inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+        }
+        if let Some(l) = label {
+            inner.labels.insert(id, l);
         }
 
         Computed::from_id(id)
@@ -2627,6 +2718,7 @@ impl Scope {
             {
                 inner.keyed.remove(&old_key);
             }
+            inner.labels.remove(&id);
 
             let slot = &mut inner.nodes[id.index as usize];
             let disposed = slot.node.take();
@@ -2656,6 +2748,124 @@ impl Scope {
     /// Returns `true` if [`Self::dispose_scope`] has been called on this scope.
     pub fn is_disposed(&self) -> bool {
         self.inner.borrow().disposed
+    }
+
+    /// Returns a point-in-time snapshot of all live nodes in this scope's reactive graph.
+    ///
+    /// Internal backing subscriptions created by [`Self::effect`] are excluded so each user effect
+    /// is reported once with [`GraphNodeKind::Effect`].
+    pub fn inspect_graph(&self) -> Vec<GraphNodeInfo> {
+        let inner = self.inner.borrow();
+        if inner.disposed {
+            return Vec::new();
+        }
+        let sid = inner.scope_id;
+        let mut result = Vec::new();
+        for (idx, slot) in inner.nodes.iter().enumerate() {
+            let Some(node) = slot.node.as_ref() else {
+                continue;
+            };
+            let id = NodeId {
+                scope_id: sid,
+                index: idx as u32,
+                generation: slot.generation,
+            };
+            if let NodeKind::Effect(eff) = &node.kind
+                && eff.dep_link != NONE
+                && let Some(link) = inner
+                    .links
+                    .get(eff.dep_link as usize)
+                    .and_then(Option::as_ref)
+                && inner
+                    .node(link.dep_id(sid))
+                    .is_some_and(|dep| (dep.flags & F_USER_EFFECT) != 0)
+            {
+                continue;
+            }
+            let kind = match &node.kind {
+                NodeKind::Atom(_) => GraphNodeKind::Atom,
+                NodeKind::Computed(_) => {
+                    if (node.flags & F_USER_EFFECT) != 0 {
+                        GraphNodeKind::Effect
+                    } else {
+                        GraphNodeKind::Computed
+                    }
+                }
+                NodeKind::Effect(_) => GraphNodeKind::Subscription,
+            };
+            let state = if (node.flags & F_DISPOSED) != 0 {
+                GraphNodeState::Disposed
+            } else if (node.flags & F_ERROR) != 0 {
+                GraphNodeState::Error
+            } else if (node.flags & F_DIRTY) != 0 {
+                GraphNodeState::Dirty
+            } else if (node.flags & F_PENDING) != 0 {
+                GraphNodeState::Pending
+            } else {
+                GraphNodeState::Clean
+            };
+            let mut dependencies = Vec::new();
+            match &node.kind {
+                NodeKind::Atom(_) => {}
+                NodeKind::Computed(comp) => {
+                    let mut cur = comp.deps;
+                    while cur != NONE {
+                        if let Some(link) = inner.links.get(cur as usize).and_then(Option::as_ref) {
+                            dependencies.push(link.dep_id(sid));
+                            cur = link.next_dep;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                NodeKind::Effect(eff) => {
+                    if eff.dep_link != NONE
+                        && let Some(link) = inner
+                            .links
+                            .get(eff.dep_link as usize)
+                            .and_then(Option::as_ref)
+                    {
+                        dependencies.push(link.dep_id(sid));
+                    }
+                }
+            }
+            let mut subscribers = Vec::new();
+            let is_user_effect = (node.flags & F_USER_EFFECT) != 0;
+            let mut sub_cur = node.subs_head;
+            while sub_cur != NONE {
+                if let Some(link) = inner.links.get(sub_cur as usize).and_then(Option::as_ref) {
+                    let sub_id = link.sub_id(sid);
+                    let skip = is_user_effect
+                        && inner
+                            .node(sub_id)
+                            .is_some_and(|s| matches!(s.kind, NodeKind::Effect(_)));
+                    if !skip {
+                        subscribers.push(sub_id);
+                    }
+                    sub_cur = link.next_sub;
+                } else {
+                    break;
+                }
+            }
+            let optimistic_layers = match &node.kind {
+                NodeKind::Atom(atom) => atom
+                    .ext
+                    .as_ref()
+                    .map_or_default(|ext| ext.intents.iter().map(|i| i.layer_seq).collect()),
+                NodeKind::Computed(_) | NodeKind::Effect(_) => Vec::new(),
+            };
+            result.push(GraphNodeInfo {
+                id,
+                kind,
+                label: inner.labels.get(&id).cloned(),
+                state,
+                version: node.version,
+                dependencies,
+                subscribers,
+                optimistic_layers,
+            });
+        }
+        result
     }
 
     /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
@@ -2710,26 +2920,49 @@ impl Scope {
             }
         });
 
-        let (remaining_hooks, flush_hooks, write_captures, inst_entries, hydrated) = {
+        let (
+            remaining_hooks,
+            flush_hooks,
+            write_captures,
+            inst_entries,
+            hydrated,
+            dispose_cleanups,
+            scheduler,
+        ) = {
             let mut inner = self.inner.borrow_mut();
             inner.qh = None;
             inner.qt = None;
+            inner.sched_pending = false;
             let flush_hooks = core::mem::take(&mut inner.flush_hooks);
             let write_captures = core::mem::take(&mut inner.write_captures);
             let inst_entries = core::mem::take(&mut inner.inst_entries);
             inner.keyed.clear();
             inner.keyed_rev.clear();
+            inner.labels.clear();
             let hydrated = core::mem::take(&mut inner.hydrated);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
+            let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);
+            let scheduler = inner.scheduler.take();
             (
                 remaining_hooks,
                 flush_hooks,
                 write_captures,
                 inst_entries,
                 hydrated,
+                dispose_cleanups,
+                scheduler,
             )
         };
-        drop((flush_hooks, write_captures, inst_entries, hydrated));
+        drop((
+            flush_hooks,
+            write_captures,
+            inst_entries,
+            hydrated,
+            scheduler,
+        ));
+        for cleanup in dispose_cleanups.into_iter().rev() {
+            self.untracked(|| run_unwatch_callback(cleanup));
+        }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
                 self.untracked(|| run_unwatch_callback(cleanup));
@@ -3804,6 +4037,31 @@ impl Scope {
     }
 
     pub(crate) fn flush_scope(&self) {
+        let scheduled = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(sched) = inner.scheduler.clone() {
+                if inner.sched_pending {
+                    return;
+                }
+                inner.sched_pending = true;
+                Some(sched)
+            } else {
+                None
+            }
+        };
+        if let Some(sched) = scheduled {
+            let weak = self.downgrade();
+            sched(Box::new(move || {
+                if let Some(sc) = weak.upgrade() {
+                    sc.flush();
+                }
+            }));
+            return;
+        }
+        self.flush_scope_now();
+    }
+
+    fn flush_scope_now(&self) {
         let (prev_sub, prev_dp) = {
             let mut inner = self.inner.borrow_mut();
             inner.batch_depth += 1;

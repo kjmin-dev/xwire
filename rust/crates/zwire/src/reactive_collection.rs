@@ -219,6 +219,36 @@ where
         self.query(move |col| col.window(offset, limit))
     }
 
+    /// Derives a reactive aggregate over all indexed rows in sort order.
+    pub fn aggregate_signal<R>(&self, reducer: impl Fn(&[T]) -> R + 'static) -> Computed<R>
+    where
+        R: PartialEq + 'static,
+    {
+        self.query(move |col| {
+            let rows = col.window(0, usize::MAX);
+            reducer(&rows)
+        })
+    }
+
+    /// Groups all indexed rows into a sorted [`BTreeMap<G, Vec<T>>`] preserving index order within
+    /// each group.
+    pub fn group_by_signal<G>(
+        &self,
+        key_of: impl Fn(&T) -> G + 'static,
+    ) -> Computed<BTreeMap<G, Vec<T>>>
+    where
+        G: Ord + 'static,
+    {
+        self.query(move |col| {
+            let mut groups: BTreeMap<G, Vec<T>> = BTreeMap::new();
+            for row in col.window(0, usize::MAX) {
+                let key = key_of(&row);
+                groups.entry(key).or_default().push(row);
+            }
+            groups
+        })
+    }
+
     /// Tracks the number of stored rows.
     pub fn len_signal(&self) -> Computed<usize> {
         self.query(|index| index.data.borrow().len())

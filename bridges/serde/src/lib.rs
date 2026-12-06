@@ -124,6 +124,25 @@ impl<T: Serialize> SerdeWire<T> {
     }
 }
 
+impl<T: DeserializeOwned> SerdeWire<T> {
+    /// Fallibly decodes a [`WireValue`] into `SerdeWire<T>`, preserving full [`SerdeWireError`].
+    pub fn try_from_wire(value: &WireValue) -> Result<Self, SerdeWireError> {
+        from_wire::<T>(value).map(Self)
+    }
+}
+
+impl<T: Serialize> Serialize for SerdeWire<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for SerdeWire<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self)
+    }
+}
+
 impl<T> Deref for SerdeWire<T> {
     type Target = T;
 
@@ -369,6 +388,137 @@ pub mod state_patch {
             &["key", "value", "origin", "txId"],
             PatchVisitor,
         )
+    }
+}
+
+/// `#[serde(with = "zwire_serde::state_patch_batch")]` helper module for `Vec<StatePatch>`.
+pub mod state_patch_batch {
+    use alloc::vec::Vec;
+    use core::fmt;
+    use serde::de::{DeserializeSeed, SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+    use zwire_protocol::StatePatch;
+
+    use super::state_patch;
+
+    struct PatchRef<'a>(&'a StatePatch);
+
+    impl serde::Serialize for PatchRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            state_patch::serialize(self.0, serializer)
+        }
+    }
+
+    struct PatchSeed;
+
+    impl<'de> DeserializeSeed<'de> for PatchSeed {
+        type Value = StatePatch;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<StatePatch, D::Error> {
+            state_patch::deserialize(deserializer)
+        }
+    }
+
+    /// Serializes a slice of [`StatePatch`] values as a JSON array in canonical key order.
+    pub fn serialize<S: Serializer>(
+        patches: &[StatePatch],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(patches.len()))?;
+        for patch in patches {
+            seq.serialize_element(&PatchRef(patch))?;
+        }
+        seq.end()
+    }
+
+    /// Deserializes a `Vec<StatePatch>` strictly validating every element.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<StatePatch>, D::Error> {
+        struct BatchVisitor;
+
+        impl<'de> Visitor<'de> for BatchVisitor {
+            type Value = Vec<StatePatch>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence of StatePatch objects")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<StatePatch>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(patch) = seq.next_element_seed(PatchSeed)? {
+                    out.push(patch);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(BatchVisitor)
+    }
+}
+
+/// `#[serde(with = "zwire_serde::hydrated_state")]` helper module for [`HydratedState`](zwire_protocol::HydratedState).
+pub mod hydrated_state {
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+    use core::fmt;
+    use serde::de::{DeserializeSeed, MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+    use zwire_protocol::{HydratedState, WireValue};
+
+    use super::wire_value::{WireValueRef, deserialize as deserialize_wire};
+
+    struct WireSeed;
+
+    impl<'de> DeserializeSeed<'de> for WireSeed {
+        type Value = WireValue;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<WireValue, D::Error> {
+            deserialize_wire(deserializer)
+        }
+    }
+
+    /// Serializes a [`HydratedState`] map with canonical wire integer rules.
+    pub fn serialize<S: Serializer>(
+        state: &HydratedState,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(state.len()))?;
+        for (k, v) in state {
+            map.serialize_entry(k, &WireValueRef(v))?;
+        }
+        map.end()
+    }
+
+    /// Deserializes a [`HydratedState`] map.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HydratedState, D::Error> {
+        struct StateVisitor;
+
+        impl<'de> Visitor<'de> for StateVisitor {
+            type Value = HydratedState;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a HydratedState object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<HydratedState, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value_seed(WireSeed)?;
+                    out.insert(key, value);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(StateVisitor)
     }
 }
 
@@ -683,6 +833,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn supports_128bit_batch_hydrated_state_and_serde_wire_traits() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct BigNums {
+            a: i128,
+            b: u128,
+            c: i128,
+        }
+        let nums = BigNums {
+            a: i128::MIN,
+            b: u128::MAX,
+            c: 42,
+        };
+        let wire = to_wire(&nums).unwrap();
+        assert_eq!(from_wire::<BigNums>(&wire).unwrap(), nums);
+
+        let wrapped = SerdeWire::new(nums);
+        let w2 = to_wire(&wrapped).unwrap();
+        assert_eq!(SerdeWire::<BigNums>::try_from_wire(&w2).unwrap(), wrapped);
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Envelope {
+            #[serde(with = "crate::state_patch_batch")]
+            batch: Vec<zwire_protocol::StatePatch>,
+            #[serde(with = "crate::hydrated_state")]
+            snapshot: zwire_protocol::HydratedState,
+        }
+
+        let mut snapshot = BTreeMap::new();
+        snapshot.insert("k".to_owned(), WireValue::Int(1));
+        let env = Envelope {
+            batch: vec![zwire_protocol::StatePatch {
+                key: "k".to_owned(),
+                value: WireValue::Int(2),
+                origin: zwire_protocol::PatchOrigin::Remote,
+                tx_id: "tx9".to_owned(),
+            }],
+            snapshot,
+        };
+        let json = to_wire_json(&env).unwrap();
+        assert_eq!(from_wire_json::<Envelope>(&json).unwrap(), env);
     }
 }
 

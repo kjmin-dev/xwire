@@ -8,6 +8,7 @@ import {
   getCommittedVersion,
   linkDep,
   propagate,
+  resolveDepNode,
   resolveScope,
   runBatch,
   scheduleFlushHook,
@@ -16,6 +17,7 @@ import {
 } from '../core/internal.ts';
 import type {
   Computed,
+  ComputedOptions,
   ReactiveScope,
   Subscriber,
   Unsubscribe,
@@ -1929,4 +1931,77 @@ export function createTransactionalCollection<T, K = number>(
       });
     },
   };
+}
+
+export interface AggregateOptions<A> extends ComputedOptions<A> {
+  scope?: ReactiveScope;
+}
+
+export interface GroupByOptions<T, G> extends ComputedOptions<ReadonlyMap<G, readonly T[]>> {
+  scope?: ReactiveScope;
+}
+
+const ALL_ROWS_LIMIT = 0x7fffffff;
+
+function defaultGroupMapEq<T, G>(
+  prev: ReadonlyMap<G, readonly T[]>,
+  next: ReadonlyMap<G, readonly T[]>,
+): boolean {
+  if (prev === next) return true;
+  if (prev.size !== next.size) return false;
+  for (const [key, prevRows] of prev) {
+    const nextRows = next.get(key);
+    if (nextRows === undefined || prevRows.length !== nextRows.length) return false;
+    for (let i = 0; i < prevRows.length; i++) {
+      if (!Object.is(prevRows[i], nextRows[i])) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Derives a reactive aggregate value over all indexed rows of a `QueryCollection` or
+ * `TransactionalCollection`. Tree-shakeable when unused.
+ */
+export function createAggregate<T, A>(
+  collection: Pick<QueryCollection<T, any>, 'range'>,
+  reducer: (items: readonly T[]) => A,
+  options?: AggregateOptions<A>,
+): Computed<A> {
+  const rows = collection.range(0, ALL_ROWS_LIMIT);
+  const scope = resolveScope(options?.scope ?? resolveDepNode(rows)?._scope);
+  return new ComputedNode<A>(scope, () => reducer(rows.get()), options);
+}
+
+/**
+ * Groups all indexed rows of a `QueryCollection` or `TransactionalCollection` into a
+ * `ReadonlyMap<G, readonly T[]>`, preserving collection sort order within each group.
+ */
+export function createGroupBy<T, G>(
+  collection: Pick<QueryCollection<T, any>, 'range'>,
+  keyOf: (item: T) => G,
+  options?: GroupByOptions<T, G>,
+): Computed<ReadonlyMap<G, readonly T[]>> {
+  const rows = collection.range(0, ALL_ROWS_LIMIT);
+  const scope = resolveScope(options?.scope ?? resolveDepNode(rows)?._scope);
+  const equals = options?.equals ?? defaultGroupMapEq;
+  return new ComputedNode<ReadonlyMap<G, readonly T[]>>(
+    scope,
+    () => {
+      const list = rows.get();
+      const map = new Map<G, T[]>();
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!;
+        const key = keyOf(item);
+        let bucket = map.get(key);
+        if (bucket === undefined) {
+          bucket = [];
+          map.set(key, bucket);
+        }
+        bucket.push(item);
+      }
+      return map;
+    },
+    options ? { ...options, equals } : { equals },
+  );
 }

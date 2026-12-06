@@ -360,6 +360,26 @@ impl WireValue {
         Self::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
     }
 
+    #[doc(hidden)]
+    pub const fn __derive_object_new() -> BTreeMap<String, Self> {
+        BTreeMap::new()
+    }
+
+    #[doc(hidden)]
+    pub fn __derive_insert(map: &mut BTreeMap<String, Self>, key: &str, value: Self) {
+        map.insert(key.to_owned(), value);
+    }
+
+    #[doc(hidden)]
+    pub const fn __derive_vec_new() -> Vec<Self> {
+        Vec::new()
+    }
+
+    #[doc(hidden)]
+    pub fn __derive_string(s: &str) -> Self {
+        Self::String(s.to_owned())
+    }
+
     /// Returns true for a JSON null.
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)

@@ -15,6 +15,8 @@ export interface PersistenceOptions {
 
 export interface LocalStorageOptions extends PersistenceOptions {
   storage?: Pick<Storage, 'getItem' | 'setItem'>;
+  /** Listen to `storage` events on `globalThis` to synchronize across browser tabs (default: false). */
+  syncTabs?: boolean;
 }
 
 export interface IndexedDbOptions extends PersistenceOptions {
@@ -70,7 +72,34 @@ export function createLocalStorageAdapter(options: LocalStorageOptions): SyncAda
         return () => {};
       }
       if (snapshot.length) listener(snapshot);
-      return () => {};
+      if (options.syncTabs !== true || typeof globalThis.addEventListener !== 'function') {
+        return () => {};
+      }
+      const expectedStorage = options.storage;
+      const onStorage = (event: Event): void => {
+        const se = event as StorageEvent;
+        if (se.key !== options.key) return;
+        if (
+          expectedStorage !== undefined &&
+          se.storageArea != null &&
+          se.storageArea !== expectedStorage
+        ) {
+          return;
+        }
+        if (se.newValue === null || se.newValue === undefined) return;
+        let patches: StatePatch[];
+        try {
+          patches = load(se.newValue, version, options);
+        } catch (error) {
+          report(options.onError, error);
+          return;
+        }
+        if (patches.length) listener(patches);
+      };
+      globalThis.addEventListener('storage', onStorage);
+      return () => {
+        globalThis.removeEventListener('storage', onStorage);
+      };
     },
     push(patches) {
       try {

@@ -52,6 +52,15 @@ impl Serializer for WireSerializer {
         Ok(v.to_wire())
     }
 
+    fn serialize_i128(self, v: i128) -> Result<WireValue, SerdeWireError> {
+        const MAX_SAFE: i128 = (1_i128 << 53) - 1;
+        if (-MAX_SAFE..=MAX_SAFE).contains(&v) {
+            Ok(WireValue::Int(v as i64))
+        } else {
+            Ok(WireValue::String(v.to_string()))
+        }
+    }
+
     fn serialize_u8(self, v: u8) -> Result<WireValue, SerdeWireError> {
         Ok(v.to_wire())
     }
@@ -66,6 +75,15 @@ impl Serializer for WireSerializer {
 
     fn serialize_u64(self, v: u64) -> Result<WireValue, SerdeWireError> {
         Ok(v.to_wire())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<WireValue, SerdeWireError> {
+        const MAX_SAFE: u128 = (1_u128 << 53) - 1;
+        if v <= MAX_SAFE {
+            Ok(WireValue::Int(v as i64))
+        } else {
+            Ok(WireValue::String(v.to_string()))
+        }
     }
 
     fn serialize_f32(self, v: f32) -> Result<WireValue, SerdeWireError> {
@@ -413,6 +431,9 @@ impl Serializer for WireKeySerializer {
     fn serialize_i64(self, v: i64) -> Result<String, SerdeWireError> {
         Ok(v.to_string())
     }
+    fn serialize_i128(self, v: i128) -> Result<String, SerdeWireError> {
+        Ok(v.to_string())
+    }
     fn serialize_u8(self, v: u8) -> Result<String, SerdeWireError> {
         Ok(v.to_string())
     }
@@ -423,6 +444,9 @@ impl Serializer for WireKeySerializer {
         Ok(v.to_string())
     }
     fn serialize_u64(self, v: u64) -> Result<String, SerdeWireError> {
+        Ok(v.to_string())
+    }
+    fn serialize_u128(self, v: u128) -> Result<String, SerdeWireError> {
         Ok(v.to_string())
     }
     fn serialize_f32(self, _v: f32) -> Result<String, SerdeWireError> {

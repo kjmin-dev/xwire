@@ -27,6 +27,12 @@ pub(super) struct SyncOverlay {
     intents: Vec<(u64, Transform)>,
 }
 
+impl SyncOverlay {
+    pub(super) fn layer_ids(&self) -> Vec<u64> {
+        self.intents.iter().map(|(id, _)| *id).collect()
+    }
+}
+
 /// Immutable, generation-checked atom snapshot used by sync companions.
 #[derive(Clone)]
 pub struct SyncAtomSnapshot {
