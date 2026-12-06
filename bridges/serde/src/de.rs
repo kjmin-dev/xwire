@@ -513,6 +513,9 @@ pub(crate) fn deserialize_wire_value<'de, D: Deserializer<'de>>(
         }
 
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<WireValue, E> {
+            if !v.is_finite() {
+                return Err(de::Error::custom("non-finite float is not valid wire JSON"));
+            }
             Ok(WireValue::Float(v))
         }
 
@@ -537,7 +540,7 @@ pub(crate) fn deserialize_wire_value<'de, D: Deserializer<'de>>(
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireValue, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
             while let Some(elem) = seq.next_element_seed(WireValueSeed)? {
                 out.push(elem);
             }
