@@ -7,29 +7,30 @@
 //! predicates `id`, `sort_key`, and `filter` run under the index lock without ever acquiring
 //! [`SyncScope`]'s lock), and `top_k_signal` returns a direct [`SyncSignal<Vec<T>>`] without an
 //! intermediate `SyncComputed` wrapper.
+//!
+//! Top-K signals are refreshed with versioned publications (see `sync_top_k`): each refresh is
+//! an immutable `(view version, rows)` pair that the arena accepts only if it is newer than what
+//! the signal already holds, so racing writers, unwatched readers, and new subscribers can never
+//! regress a signal or miss a committed write.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock};
 
 use zwire_collections::{AcceptAll, ItemFilter, KeyedCollection, TopKViewId};
-use zwire_core::{SyncAtom, SyncAtomOptions, SyncScope, SyncSignal, WeakSyncScope};
+use zwire_core::{SyncAtom, SyncScope, SyncSignal, WeakSyncScope};
+
+use crate::sync_top_k::{DirtyView, TopKView};
 
 type ArcIdFn<T, K> = Box<dyn Fn(&Arc<T>) -> K + Send + Sync>;
 type ArcSkFn<T, S> = Box<dyn Fn(&Arc<T>) -> S + Send + Sync>;
 type ArcFltFn<T> = Box<dyn Fn(&Arc<T>) -> bool + Send + Sync>;
-
-struct WatchedPureTopK<T: Send + Sync + 'static> {
-    view_id: TopKViewId,
-    atom: SyncAtom<Vec<T>>,
-    watched: Arc<AtomicBool>,
-    published_ver: Arc<AtomicU64>,
-}
+type SyncPureIndex<T, K, S> =
+    KeyedCollection<Arc<T>, K, S, ArcIdFn<T, K>, ArcSkFn<T, S>, ArcFltFn<T>>;
 
 struct SyncPureState<T, K, S>
 where
@@ -37,8 +38,8 @@ where
     K: Send + Sync + 'static,
     S: Send + Sync + 'static,
 {
-    index: KeyedCollection<Arc<T>, K, S, ArcIdFn<T, K>, ArcSkFn<T, S>, ArcFltFn<T>>,
-    views: Vec<WatchedPureTopK<T>>,
+    index: SyncPureIndex<T, K, S>,
+    views: Vec<Arc<TopKView<T>>>,
     cached_top_k: BTreeMap<usize, SyncAtom<Vec<T>>>,
 }
 
@@ -52,59 +53,26 @@ where
     state: RwLock<SyncPureState<T, K, S>>,
 }
 
-type DirtyPureUpdate<T> = (TopKViewId, SyncAtom<Vec<T>>, Arc<AtomicU64>, u64, Vec<T>);
-
-#[inline]
-fn advance_version(published_ver: &AtomicU64, target: u64) -> bool {
-    let mut cur = published_ver.load(AtomicOrdering::Acquire);
-    while target > cur {
-        match published_ver.compare_exchange_weak(
-            cur,
-            target,
-            AtomicOrdering::AcqRel,
-            AtomicOrdering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
-    false
-}
-
-fn publish_view_snapshot<T, F>(
-    scope: &SyncScope,
-    atom: SyncAtom<Vec<T>>,
-    published_ver: &AtomicU64,
-    mut ver: u64,
-    mut snapshot: Vec<T>,
-    silent: bool,
-    mut read_latest: F,
-) where
+impl<T, K, S> SyncPureInner<T, K, S>
+where
     T: Clone + PartialEq + Send + Sync + 'static,
-    F: FnMut() -> Option<(u64, Vec<T>)>,
+    K: Ord + Clone + Send + Sync + 'static,
+    S: Ord + Copy + Send + Sync + 'static,
 {
-    if !advance_version(published_ver, ver) {
-        return;
-    }
-    loop {
-        if silent {
-            zwire_core::internal::sync_update_external_silent(scope, atom, snapshot);
-        } else {
-            scope.set(atom, snapshot);
+    /// Returns the view's current `(version, rows)` unless its atom already holds them.
+    fn pending_view(&self, view: &TopKView<T>) -> Option<(u64, Vec<T>)> {
+        let id = view.view_id();
+        {
+            let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let version = state.index.view_version(id)?;
+            if !state.index.is_view_dirty(id) && view.holds(version) {
+                return None;
+            }
         }
-        let latest_pub = published_ver.load(AtomicOrdering::Acquire);
-        if latest_pub == ver {
-            break;
-        }
-        let Some((cur_ver, cur_snap)) = read_latest() else {
-            break;
-        };
-        if cur_ver <= ver {
-            break;
-        }
-        let _ = advance_version(published_ver, cur_ver);
-        ver = cur_ver;
-        snapshot = cur_snap;
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.index.sync_view(id);
+        let version = state.index.view_version(id)?;
+        (!view.holds(version)).then(|| (version, state.index.view_mapped(id, |r| (**r).clone())))
     }
 }
 
@@ -285,16 +253,10 @@ where
 
     /// Inserts or replaces an item and incrementally updates any affected watched Top-K signals.
     pub fn upsert(&self, item: T) {
-        let dirty = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.index.upsert(Arc::new(item));
-            collect_dirty_watched(&mut state)
-        };
-        self.publish_dirty(dirty);
+        self.mutate(|index| {
+            index.upsert(Arc::new(item));
+            Some(())
+        });
     }
 
     /// Inserts or replaces a batch of items and updates any affected watched Top-K signals.
@@ -306,16 +268,10 @@ where
         if batch.is_empty() {
             return;
         }
-        let dirty = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.index.upsert_many(batch);
-            collect_dirty_watched(&mut state)
-        };
-        self.publish_dirty(dirty);
+        self.mutate(|index| {
+            index.upsert_many(batch);
+            Some(())
+        });
     }
 
     /// Updates a detached snapshot and migrates changed keys. Returns `false` if the
@@ -326,62 +282,36 @@ where
         };
         let next = Arc::new(f(&original));
         let next_id = (self.id)(&next);
-        let (dirty, _removed) = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !state
-                .index
-                .get(id)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &original))
-            {
-                return false;
+        self.mutate(|index| {
+            if !index.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &original)) {
+                return None;
             }
-            let removed = if &next_id == id {
+            // The displaced row is returned so its payload drops after the lock is released.
+            let displaced = if &next_id == id {
                 None
             } else {
-                state.index.delete(id)
+                index.delete(id)
             };
-            state.index.upsert(next);
-            (collect_dirty_watched(&mut state), removed)
-        };
-        self.publish_dirty(dirty);
-        true
+            index.upsert(next);
+            Some(displaced)
+        })
+        .is_some()
     }
 
     /// Deletes an item by key, returning the removed `Arc<T>` payload if present.
     pub fn delete(&self, id: &K) -> Option<Arc<T>> {
-        let (removed, dirty) = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            let removed = state.index.delete(id)?;
-            let dirty = collect_dirty_watched(&mut state);
-            (removed, dirty)
-        };
-        self.publish_dirty(dirty);
-        Some(removed)
+        self.mutate(|index| index.delete(id))
     }
 
     /// Removes all items from the collection.
     pub fn clear(&self) {
-        let dirty = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.index.is_empty() {
-                return;
+        self.mutate(|index| {
+            if index.is_empty() {
+                return None;
             }
-            state.index.clear();
-            collect_dirty_watched(&mut state)
-        };
-        self.publish_dirty(dirty);
+            index.clear();
+            Some(())
+        });
     }
 
     /// Creates (or returns a cached live) first-class reactive [`SyncSignal<Vec<T>>`] tracking
@@ -405,111 +335,26 @@ where
                 return atom.as_signal();
             }
 
-            let (view_id, initial, init_ver) = {
+            let (view_id, rows, version) = {
                 let mut state = self
                     .inner
                     .state
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
                 let view_id = state.index.watch_top_k(k);
-                let initial = state.index.view_mapped(view_id, |r| (**r).clone());
-                let init_ver = state.index.view_version(view_id).unwrap_or(0);
-                (view_id, initial, init_ver)
+                let rows = state.index.view_mapped(view_id, |r| (**r).clone());
+                let version = state.index.view_version(view_id).unwrap_or(0);
+                (view_id, rows, version)
             };
 
-            let watched = Arc::new(AtomicBool::new(false));
-            let published_ver = Arc::new(AtomicU64::new(init_ver));
-            let atom_slot: Arc<OnceLock<SyncAtom<Vec<T>>>> = Arc::new(OnceLock::new());
-
-            let watch_flag = Arc::clone(&watched);
-            let watch_pub = Arc::clone(&published_ver);
-            let watch_slot = Arc::clone(&atom_slot);
-            let watch_inner: Weak<SyncPureInner<T, K, S>> = Arc::downgrade(&self.inner);
-
-            let unwatch_flag = Arc::clone(&watched);
-
-            let view_atom = self.scope.atom_with_eq(
-                initial,
-                SyncAtomOptions::new()
-                    .on_watched(move || {
-                        watch_flag.store(true, AtomicOrdering::SeqCst);
-                        if let Some(inner) = watch_inner.upgrade()
-                            && let Some(sc) = inner.scope.upgrade()
-                            && let Some(&atom) = watch_slot.get()
-                        {
-                            let maybe_next = {
-                                let mut state =
-                                    inner.state.write().unwrap_or_else(PoisonError::into_inner);
-                                let synced = state.index.sync_view(view_id);
-                                let ver = state.index.view_version(view_id).unwrap_or(0);
-                                if synced || ver > watch_pub.load(AtomicOrdering::Acquire) {
-                                    Some((ver, state.index.view_mapped(view_id, |r| (**r).clone())))
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((ver, snap)) = maybe_next {
-                                publish_view_snapshot(
-                                    &sc,
-                                    atom,
-                                    &watch_pub,
-                                    ver,
-                                    snap,
-                                    false,
-                                    || {
-                                        let state = inner
-                                            .state
-                                            .read()
-                                            .unwrap_or_else(PoisonError::into_inner);
-                                        let cur_ver = state.index.view_version(view_id)?;
-                                        Some((
-                                            cur_ver,
-                                            state.index.view_mapped(view_id, |r| (**r).clone()),
-                                        ))
-                                    },
-                                );
-                            }
-                        }
-                        None
-                    })
-                    .on_unwatched(move || {
-                        unwatch_flag.store(false, AtomicOrdering::Release);
-                    }),
-            );
-            let _ = atom_slot.set(view_atom);
-
-            let poll_inner: Weak<SyncPureInner<T, K, S>> = Arc::downgrade(&self.inner);
-            let poll_pub = Arc::clone(&published_ver);
-            self.scope.set_external_poller(view_atom, move || {
-                let Some(inner) = poll_inner.upgrade() else {
-                    return;
-                };
-                let is_dirty = {
-                    let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
-                    state.index.is_view_dirty(view_id)
-                };
-                if !is_dirty {
-                    return;
-                }
-                let maybe_next = {
-                    let mut state = inner.state.write().unwrap_or_else(PoisonError::into_inner);
-                    if state.index.sync_view(view_id) {
-                        let ver = state.index.view_version(view_id).unwrap_or(0);
-                        Some((ver, state.index.view_mapped(view_id, |r| (**r).clone())))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((ver, snap)) = maybe_next
-                    && let Some(sc) = inner.scope.upgrade()
-                {
-                    publish_view_snapshot(&sc, view_atom, &poll_pub, ver, snap, true, || {
-                        let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
-                        let cur_ver = state.index.view_version(view_id)?;
-                        Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
-                    });
-                }
+            let weak = Arc::downgrade(&self.inner);
+            let view = TopKView::create(&self.scope, view_id, version, rows, move |view| {
+                let inner = weak.upgrade()?;
+                let scope = inner.scope.upgrade()?;
+                let (version, rows) = inner.pending_view(view)?;
+                Some((scope, version, rows))
             });
+            let view_atom = view.atom();
 
             let existing = {
                 let mut state = self
@@ -521,12 +366,7 @@ where
                     state.index.unwatch_top_k(view_id);
                     Some(prev)
                 } else {
-                    state.views.push(WatchedPureTopK {
-                        view_id,
-                        atom: view_atom,
-                        watched,
-                        published_ver,
-                    });
+                    state.views.push(view);
                     state.cached_top_k.insert(k, view_atom);
                     None
                 }
@@ -559,8 +399,8 @@ where
             let removed = state
                 .views
                 .iter()
-                .position(|v| v.atom.id() == target)
-                .map(|idx| state.views.swap_remove(idx).view_id);
+                .position(|v| v.atom().id() == target)
+                .map(|idx| state.views.swap_remove(idx).view_id());
             if let Some(view_id) = removed {
                 state.index.unwatch_top_k(view_id);
             }
@@ -577,7 +417,7 @@ where
                 .state
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            state.views.iter().map(|v| v.atom.id()).collect()
+            state.views.iter().map(|v| v.atom().id()).collect()
         };
         let dead_ids: Vec<zwire_core::NodeId> = candidate_ids
             .into_iter()
@@ -593,8 +433,8 @@ where
             .unwrap_or_else(PoisonError::into_inner);
         let removed: Vec<TopKViewId> = state
             .views
-            .extract_if(.., |v| dead_ids.contains(&v.atom.id()))
-            .map(|v| v.view_id)
+            .extract_if(.., |v| dead_ids.contains(&v.atom().id()))
+            .map(|v| v.view_id())
             .collect();
         for vid in removed {
             state.index.unwatch_top_k(vid);
@@ -604,15 +444,25 @@ where
             .retain(|_, atom| !dead_ids.contains(&atom.id()));
     }
 
-    fn publish_dirty(&self, dirty: Vec<DirtyPureUpdate<T>>) {
-        for (view_id, atom, pub_ver, ver, snap) in dirty {
-            let inner = &self.inner;
-            publish_view_snapshot(&self.scope, atom, &pub_ver, ver, snap, false, || {
-                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
-                let cur_ver = state.index.view_version(view_id)?;
-                Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
-            });
+    /// Applies `mutate` under the index write lock. When it reports a change (`Some`), publishes
+    /// every affected watched view after the lock is released.
+    fn mutate<R>(
+        &self,
+        mutate: impl FnOnce(&mut SyncPureIndex<T, K, S>) -> Option<R>,
+    ) -> Option<R> {
+        let (out, dirty) = {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let out = mutate(&mut state.index)?;
+            (out, collect_dirty_watched(&mut state))
+        };
+        for (view, version, rows) in dirty {
+            view.publish(&self.scope, version, rows, false);
         }
+        Some(out)
     }
 }
 
@@ -625,8 +475,10 @@ where
     SkFn: Fn(&T) -> S + Send + Sync + 'static,
     Flt: ItemFilter<T> + Send + Sync + 'static,
 {
+    /// Leaves every surviving Top-K signal holding the final rows: once the index is gone, an
+    /// unwatched signal can no longer be refreshed on read.
     fn drop(&mut self) {
-        let pending = {
+        let pending: Vec<DirtyView<T>> = {
             let mut state = self
                 .inner
                 .state
@@ -634,38 +486,36 @@ where
                 .unwrap_or_else(PoisonError::into_inner);
             let state = &mut *state;
             let mut out = Vec::new();
-            for v in &state.views {
-                if state.index.sync_view(v.view_id) {
-                    let ver = state.index.view_version(v.view_id).unwrap_or(0);
-                    let snap = state.index.view_mapped(v.view_id, |r| (**r).clone());
-                    out.push((v.view_id, v.atom, Arc::clone(&v.published_ver), ver, snap));
+            for view in &state.views {
+                let id = view.view_id();
+                state.index.sync_view(id);
+                let version = state.index.view_version(id).unwrap_or(0);
+                if !view.holds(version) {
+                    let rows = state.index.view_mapped(id, |r| (**r).clone());
+                    out.push((Arc::clone(view), version, rows));
                 }
             }
             out
         };
-        for (view_id, atom, pub_ver, ver, snap) in pending {
-            let inner = &self.inner;
-            publish_view_snapshot(&self.scope, atom, &pub_ver, ver, snap, true, || {
-                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
-                let cur_ver = state.index.view_version(view_id)?;
-                Some((cur_ver, state.index.view_mapped(view_id, |r| (**r).clone())))
-            });
+        for (view, version, rows) in pending {
+            view.publish(&self.scope, version, rows, true);
         }
     }
 }
 
-fn collect_dirty_watched<T, K, S>(state: &mut SyncPureState<T, K, S>) -> Vec<DirtyPureUpdate<T>>
+fn collect_dirty_watched<T, K, S>(state: &mut SyncPureState<T, K, S>) -> Vec<DirtyView<T>>
 where
-    T: Clone + Send + Sync + 'static,
+    T: Clone + PartialEq + Send + Sync + 'static,
     K: Ord + Clone + Send + Sync + 'static,
     S: Ord + Copy + Send + Sync + 'static,
 {
     let mut dirty = Vec::new();
-    for v in &state.views {
-        if v.watched.load(AtomicOrdering::Acquire) && state.index.sync_view(v.view_id) {
-            let ver = state.index.view_version(v.view_id).unwrap_or(0);
-            let snap = state.index.view_mapped(v.view_id, |r| (**r).clone());
-            dirty.push((v.view_id, v.atom, Arc::clone(&v.published_ver), ver, snap));
+    for view in &state.views {
+        let id = view.view_id();
+        if view.is_watched() && state.index.sync_view(id) {
+            let version = state.index.view_version(id).unwrap_or(0);
+            let rows = state.index.view_mapped(id, |r| (**r).clone());
+            dirty.push((Arc::clone(view), version, rows));
         }
     }
     dirty

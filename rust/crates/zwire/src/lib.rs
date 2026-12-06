@@ -51,6 +51,8 @@ pub use sync_pure_reactive_collection::SyncPureReactiveCollection;
 #[cfg(all(feature = "sync", feature = "collections"))]
 mod sync_reactive_collection;
 #[cfg(all(feature = "sync", feature = "collections"))]
+mod sync_top_k;
+#[cfg(all(feature = "sync", feature = "collections"))]
 pub use sync_reactive_collection::SyncReactiveCollection;
 
 #[cfg(all(feature = "tx", feature = "collections"))]

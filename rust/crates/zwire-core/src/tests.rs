@@ -1845,6 +1845,56 @@ fn sync_scope_p0_concurrency_and_algorithm_regressions() {
 
 #[cfg(feature = "sync")]
 #[test]
+fn sync_versioned_external_publish_is_monotonic_and_never_skips_subscribers() {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::internal::sync_publish_external_versioned as publish;
+    use crate::{SyncAtomOptions, SyncScope};
+
+    let scope = SyncScope::new();
+    let atom = scope.atom_with_eq(vec![0], SyncAtomOptions::new());
+    let gate = AtomicU64::new(0);
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&commits);
+    let _observer = scope.observe_commits(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+    });
+    let base_version = || scope.atom_snapshot(atom.id()).unwrap().base_version();
+
+    // A quiet refresh of an unwatched atom installs a committed revision without reporting it.
+    assert!(publish(&scope, atom, &gate, 2, vec![2], true));
+    assert_eq!((scope.get(atom), base_version()), (vec![2], 1));
+    assert_eq!(commits.load(Ordering::Relaxed), 0);
+
+    // An older or repeated version never overwrites the newer snapshot.
+    assert!(!publish(&scope, atom, &gate, 1, vec![1], false));
+    assert!(!publish(&scope, atom, &gate, 2, vec![9], false));
+    assert_eq!(scope.get(atom), vec![2]);
+
+    // A quiet refresh that finds a subscriber notifies it like a regular write.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _sub = scope.subscribe(atom, move |v: &Vec<i32>| {
+        sink.lock().unwrap().push(v.clone());
+    });
+    assert!(publish(&scope, atom, &gate, 3, vec![3], true));
+    assert_eq!(*seen.lock().unwrap(), [vec![3]]);
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+
+    // An equal value advances the gate without a write or a notification.
+    assert!(publish(&scope, atom, &gate, 4, vec![3], false));
+    assert!(!publish(&scope, atom, &gate, 4, vec![4], false));
+    assert_eq!((scope.get(atom), base_version()), (vec![3], 2));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    assert!(scope.dispose(atom));
+    assert!(!publish(&scope, atom, &gate, 5, vec![5], false));
+    assert_eq!(gate.load(Ordering::Relaxed), 4);
+}
+
+#[cfg(feature = "sync")]
+#[test]
 fn sync_nested_stale_evaluation_never_validates_an_uncommitted_value() {
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
